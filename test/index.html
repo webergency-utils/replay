@@ -1,0 +1,1484 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>@webergency-utils/replay — Session Playback Viewer</title>
+    <style>
+        :root {
+            --bg-body: #090d16;
+            --bg-surface: #0f172a;
+            --bg-card: #111827;
+            --bg-elevated: #172033;
+            --border-subtle: #1e293b;
+            --border-strong: #334155;
+            --text-primary: #f8fafc;
+            --text-secondary: #cbd5e1;
+            --text-muted: #94a3b8;
+            --accent-sky: #38bdf8;
+            --accent-blue: #2563eb;
+            --accent-emerald: #10b981;
+            --accent-amber: #f59e0b;
+            --accent-red: #ef4444;
+        }
+        * {
+            box-sizing: border-box;
+        }
+        html, body {
+            margin: 0;
+            padding: 0;
+            height: 100%;
+            background-color: var(--bg-body);
+            color: var(--text-primary);
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            line-height: 1.45;
+        }
+        button, input, select {
+            font-family: inherit;
+        }
+        code {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            background-color: rgba(56, 189, 248, 0.12);
+            color: #7dd3fc;
+            padding: 2px 5px;
+            border-radius: 4px;
+            font-size: 0.9em;
+        }
+
+        /* Full-width App Shell */
+        .app-shell {
+            display: flex;
+            flex-direction: column;
+            min-height: 100vh;
+        }
+
+        /* Top Bar */
+        .top-bar {
+            position: sticky;
+            top: 0;
+            z-index: 50;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
+            padding: 12px 20px;
+            background-color: rgba(15, 23, 42, 0.96);
+            border-bottom: 1px solid var(--border-subtle);
+            backdrop-filter: blur(10px);
+        }
+        .brand {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            margin-right: 6px;
+        }
+        .brand-title {
+            font-size: 15px;
+            font-weight: 800;
+            color: var(--accent-sky);
+            letter-spacing: -0.01em;
+        }
+        .brand-tag {
+            font-size: 10px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            padding: 2px 7px;
+            border-radius: 999px;
+            background-color: rgba(16, 185, 129, 0.14);
+            border: 1px solid rgba(16, 185, 129, 0.45);
+            color: #6ee7b7;
+        }
+        .bar-field {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 12px;
+            color: var(--text-muted);
+        }
+        .bar-input {
+            padding: 6px 10px;
+            border-radius: 7px;
+            border: 1px solid var(--border-strong);
+            background-color: var(--bg-body);
+            color: var(--text-primary);
+            font-size: 12px;
+        }
+        .bar-input:focus {
+            outline: none;
+            border-color: var(--accent-sky);
+            box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.2);
+        }
+        .btn {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            padding: 6px 13px;
+            border-radius: 7px;
+            border: 1px solid var(--border-strong);
+            background-color: #1e293b;
+            color: var(--text-primary);
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: background-color 140ms ease, border-color 140ms ease;
+        }
+        .btn:hover:not(:disabled) {
+            background-color: #334155;
+            border-color: #64748b;
+        }
+        .btn:disabled {
+            opacity: 0.45;
+            cursor: not-allowed;
+        }
+        .btn-primary {
+            background-color: var(--accent-blue);
+            border-color: #3b82f6;
+            color: #ffffff;
+        }
+        .btn-primary:hover:not(:disabled) {
+            background-color: #1d4ed8;
+            border-color: #60a5fa;
+        }
+        .record-link {
+            margin-left: auto;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            padding: 6px 13px;
+            border-radius: 7px;
+            font-size: 12px;
+            font-weight: 700;
+            text-decoration: none;
+            background-color: rgba(56, 189, 248, 0.14);
+            border: 1px solid var(--accent-sky);
+            color: #7dd3fc;
+            transition: background-color 140ms ease, color 140ms ease;
+        }
+        .record-link:hover {
+            background-color: rgba(56, 189, 248, 0.28);
+            color: #ffffff;
+        }
+
+        /* Main Split Workspace */
+        .workspace {
+            display: grid;
+            grid-template-columns: 350px 1fr;
+            flex: 1;
+            min-height: 0;
+        }
+
+        /* Left Sidebar: Sessions List */
+        .sidebar {
+            background-color: var(--bg-surface);
+            border-right: 1px solid var(--border-subtle);
+            display: flex;
+            flex-direction: column;
+            min-height: calc(100vh - 56px);
+            max-height: calc(100vh - 56px);
+            position: sticky;
+            top: 56px;
+        }
+        .sidebar-header {
+            padding: 12px 14px;
+            border-bottom: 1px solid var(--border-subtle);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .sidebar-title {
+            font-size: 13px;
+            font-weight: 700;
+            color: var(--text-primary);
+        }
+        .sidebar-count {
+            font-size: 11px;
+            color: var(--text-muted);
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        }
+        .sidebar-status {
+            padding: 8px 14px;
+            font-size: 11px;
+            color: var(--text-muted);
+            border-bottom: 1px solid var(--border-subtle);
+            background-color: rgba(9, 13, 22, 0.5);
+        }
+        .sidebar-status.is-error {
+            color: #fca5a5;
+            background-color: rgba(127, 29, 29, 0.35);
+        }
+        .sessions-list {
+            flex: 1;
+            overflow-y: auto;
+            padding: 10px;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .session-card {
+            width: 100%;
+            text-align: left;
+            background-color: var(--bg-card);
+            border: 1px solid var(--border-subtle);
+            border-radius: 10px;
+            padding: 10px 12px;
+            color: var(--text-primary);
+            cursor: pointer;
+            transition: border-color 140ms ease, background-color 140ms ease;
+        }
+        .session-card:hover {
+            border-color: var(--accent-sky);
+            background-color: var(--bg-elevated);
+        }
+        .session-card.is-selected {
+            border-color: var(--accent-sky);
+            background-color: rgba(56, 189, 248, 0.12);
+            box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.3);
+        }
+        .session-card-top {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .session-id {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 11.5px;
+            font-weight: 700;
+            color: var(--accent-sky);
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .reason-badge {
+            flex-shrink: 0;
+            font-size: 10px;
+            font-weight: 700;
+            padding: 1px 6px;
+            border-radius: 999px;
+            border: 1px solid var(--border-strong);
+            background-color: #1e293b;
+            color: var(--text-secondary);
+        }
+        .reason-badge.is-stop {
+            border-color: rgba(16, 185, 129, 0.5);
+            background-color: rgba(16, 185, 129, 0.14);
+            color: #6ee7b7;
+        }
+        .reason-badge.is-active {
+            border-color: rgba(245, 158, 11, 0.5);
+            background-color: rgba(245, 158, 11, 0.14);
+            color: #fcd34d;
+        }
+        .session-subline {
+            margin-top: 4px;
+            font-size: 11px;
+            color: var(--text-muted);
+            display: flex;
+            justify-content: space-between;
+            gap: 8px;
+        }
+        .session-chips {
+            margin-top: 7px;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 5px;
+        }
+        .meta-chip {
+            font-size: 10.5px;
+            padding: 2px 6px;
+            border-radius: 5px;
+            background-color: rgba(15, 23, 42, 0.9);
+            border: 1px solid var(--border-subtle);
+            color: var(--text-secondary);
+        }
+
+        /* Main Stage + Tabs */
+        .main-content {
+            padding: 18px 22px 32px 22px;
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+            min-width: 0;
+        }
+        .stage-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+        }
+        .stage-title {
+            font-size: 15px;
+            font-weight: 700;
+            color: var(--text-primary);
+            margin: 0;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+        .stage-meta {
+            font-size: 12px;
+            color: var(--text-muted);
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        }
+        .player-stage {
+            width: 100%;
+            height: 56vh;
+            min-height: 440px;
+            background-color: #060911;
+            border: 1px solid var(--border-strong);
+            border-radius: 12px;
+            overflow: hidden;
+            position: relative;
+            box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+        }
+        .stage-placeholder {
+            height: 100%;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            text-align: center;
+            gap: 8px;
+            padding: 24px;
+            color: var(--text-muted);
+            font-size: 13px;
+        }
+
+        /* Inspector Tabs */
+        .inspector-panel {
+            background-color: var(--bg-surface);
+            border: 1px solid var(--border-subtle);
+            border-radius: 12px;
+            overflow: hidden;
+        }
+        .tab-bar {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            padding: 8px 12px 0 12px;
+            background-color: rgba(9, 13, 22, 0.65);
+            border-bottom: 1px solid var(--border-subtle);
+            flex-wrap: wrap;
+        }
+        .tab-btn {
+            border: 1px solid transparent;
+            border-bottom: none;
+            border-radius: 8px 8px 0 0;
+            padding: 8px 14px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            background-color: transparent;
+            color: var(--text-muted);
+            display: inline-flex;
+            align-items: center;
+            gap: 7px;
+            transition: color 140ms ease, background-color 140ms ease;
+        }
+        .tab-btn:hover {
+            color: var(--text-primary);
+        }
+        .tab-btn.is-active {
+            background-color: var(--bg-surface);
+            border-color: var(--border-subtle);
+            color: var(--accent-sky);
+            margin-bottom: -1px;
+            padding-bottom: 9px;
+        }
+        .tab-badge {
+            font-size: 10.5px;
+            padding: 1px 7px;
+            border-radius: 999px;
+            background-color: #1e293b;
+            color: var(--text-secondary);
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        }
+        .tab-badge.has-items {
+            background-color: rgba(56, 189, 248, 0.18);
+            border: 1px solid rgba(56, 189, 248, 0.45);
+            color: #7dd3fc;
+        }
+        .tab-pane {
+            display: none;
+            padding: 16px;
+        }
+        .tab-pane.is-active {
+            display: block;
+        }
+        .meta-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+            gap: 12px;
+        }
+        .meta-box {
+            background-color: var(--bg-body);
+            border: 1px solid var(--border-subtle);
+            border-radius: 9px;
+            padding: 12px;
+            min-width: 0;
+        }
+        .meta-box h4 {
+            margin: 0 0 8px 0;
+            font-size: 11px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.05em;
+            color: var(--accent-sky);
+        }
+        .json-pre {
+            margin: 0;
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            font-size: 11.5px;
+            color: var(--text-secondary);
+            white-space: pre-wrap;
+            word-break: break-word;
+            max-height: 260px;
+            overflow-y: auto;
+        }
+
+        /* Pages Timeline & Requests Table */
+        .timeline-list {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+        .timeline-item {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            padding: 10px 12px;
+            border-radius: 8px;
+            background-color: var(--bg-body);
+            border: 1px solid var(--border-subtle);
+            font-size: 12px;
+        }
+        .timeline-url {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            color: #93c5fd;
+            word-break: break-all;
+        }
+        .table-wrap {
+            width: 100%;
+            overflow-x: auto;
+        }
+        .data-table {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 12px;
+        }
+        .data-table th,
+        .data-table td {
+            text-align: left;
+            padding: 9px 10px;
+            border-bottom: 1px solid var(--border-subtle);
+            vertical-align: middle;
+        }
+        .data-table th {
+            font-size: 11px;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            color: var(--text-muted);
+            background-color: rgba(9, 13, 22, 0.6);
+            white-space: nowrap;
+        }
+        .data-table td {
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            color: var(--text-secondary);
+            word-break: break-all;
+        }
+        .data-table tbody tr:hover {
+            background-color: rgba(30, 41, 59, 0.35);
+        }
+        .data-table td.col-nowrap {
+            white-space: nowrap;
+            word-break: normal;
+        }
+        .method-pill,
+        .status-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 700;
+            letter-spacing: 0.03em;
+            white-space: nowrap;
+        }
+        .method-get {
+            background-color: rgba(56, 189, 248, 0.16);
+            border: 1px solid rgba(56, 189, 248, 0.45);
+            color: #7dd3fc;
+        }
+        .method-post {
+            background-color: rgba(168, 85, 247, 0.18);
+            border: 1px solid rgba(168, 85, 247, 0.45);
+            color: #d8b4fe;
+        }
+        .method-put,
+        .method-patch {
+            background-color: rgba(245, 158, 11, 0.16);
+            border: 1px solid rgba(245, 158, 11, 0.45);
+            color: #fcd34d;
+        }
+        .method-delete {
+            background-color: rgba(239, 68, 68, 0.16);
+            border: 1px solid rgba(239, 68, 68, 0.45);
+            color: #fca5a5;
+        }
+        .method-other {
+            background-color: #1e293b;
+            border: 1px solid var(--border-strong);
+            color: var(--text-secondary);
+        }
+        .status-2xx {
+            background-color: rgba(16, 185, 129, 0.16);
+            border: 1px solid rgba(16, 185, 129, 0.45);
+            color: #6ee7b7;
+        }
+        .status-3xx {
+            background-color: rgba(245, 158, 11, 0.16);
+            border: 1px solid rgba(245, 158, 11, 0.45);
+            color: #fcd34d;
+        }
+        .status-err {
+            background-color: rgba(239, 68, 68, 0.16);
+            border: 1px solid rgba(239, 68, 68, 0.5);
+            color: #fca5a5;
+        }
+        .rel-time {
+            color: var(--text-muted);
+        }
+        .req-error-text {
+            color: #fca5a5;
+        }
+        .req-muted {
+            color: #64748b;
+        }
+        .empty-note {
+            color: var(--text-muted);
+            font-size: 12.5px;
+            padding: 12px 4px;
+        }
+
+        /* Console Inspector Controls & Level Badges */
+        .console-toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-bottom: 12px;
+        }
+        .console-filter-group {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+        .filter-btn {
+            border: 1px solid var(--border-strong);
+            border-radius: 999px;
+            padding: 4px 11px;
+            font-size: 11px;
+            font-weight: 600;
+            cursor: pointer;
+            background-color: var(--bg-body);
+            color: var(--text-muted);
+            transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+        }
+        .filter-btn:hover {
+            color: var(--text-primary);
+            border-color: #64748b;
+        }
+        .filter-btn.is-active {
+            background-color: rgba(56, 189, 248, 0.16);
+            border-color: var(--accent-sky);
+            color: #7dd3fc;
+        }
+        .console-summary {
+            font-size: 11px;
+            color: var(--text-muted);
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        }
+        .level-badge {
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            padding: 2px 8px;
+            border-radius: 999px;
+            font-size: 10.5px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.04em;
+            white-space: nowrap;
+        }
+        .level-error {
+            background-color: rgba(239, 68, 68, 0.16);
+            border: 1px solid rgba(239, 68, 68, 0.5);
+            color: #fca5a5;
+        }
+        .level-warn {
+            background-color: rgba(245, 158, 11, 0.16);
+            border: 1px solid rgba(245, 158, 11, 0.5);
+            color: #fcd34d;
+        }
+        .level-info {
+            background-color: rgba(56, 189, 248, 0.16);
+            border: 1px solid rgba(56, 189, 248, 0.45);
+            color: #7dd3fc;
+        }
+        .level-log {
+            background-color: rgba(148, 163, 184, 0.14);
+            border: 1px solid rgba(148, 163, 184, 0.4);
+            color: #cbd5e1;
+        }
+        .level-debug {
+            background-color: rgba(168, 85, 247, 0.16);
+            border: 1px solid rgba(168, 85, 247, 0.48);
+            color: #d8b4fe;
+        }
+        .data-table td.console-msg-cell {
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            white-space: pre-wrap;
+            word-break: break-word;
+            color: var(--text-primary);
+            line-height: 1.5;
+        }
+
+        @media (max-width: 960px) {
+            .workspace {
+                grid-template-columns: 1fr;
+            }
+            .sidebar {
+                position: static;
+                min-height: auto;
+                max-height: 320px;
+                border-right: none;
+                border-bottom: 1px solid var(--border-subtle);
+            }
+        }
+    </style>
+</head>
+<body>
+    <div class="app-shell">
+        <!-- Top Bar -->
+        <header class="top-bar">
+            <div class="brand">
+                <span class="brand-title">@webergency-utils/replay</span>
+                <span class="brand-tag">Playback Viewer</span>
+            </div>
+
+            <label class="bar-field">
+                projectKey
+                <input id="cfg-project-key" class="bar-input" type="text" value="proj_test_local" style="width: 140px;" />
+            </label>
+
+            <label class="bar-field">
+                endPoint
+                <input id="cfg-endpoint" class="bar-input" type="text" value="http://localhost:4000/api/replay" style="width: 240px;" />
+            </label>
+
+            <label class="bar-field">
+                userId
+                <input id="cfg-user-filter" class="bar-input" type="text" placeholder="(optional filter)" style="width: 135px;" />
+            </label>
+
+            <button id="btn-refresh-sessions" class="btn btn-primary" type="button">
+                ↻ Refresh Sessions
+            </button>
+
+            <a class="record-link" href="./record.html" target="_blank" rel="noopener">
+                Open Recorded Demo Page → ./record.html
+            </a>
+        </header>
+
+        <!-- Main Workspace -->
+        <div class="workspace">
+            <!-- Left Sidebar: Recorded Sessions -->
+            <aside class="sidebar">
+                <div class="sidebar-header">
+                    <span class="sidebar-title">Recorded Sessions</span>
+                    <span id="sessions-count" class="sidebar-count">0 loaded</span>
+                </div>
+                <div id="sidebar-status" class="sidebar-status">
+                    Fetching sessions from server...
+                </div>
+                <div id="sessions-list" class="sessions-list"></div>
+            </aside>
+
+            <!-- Right Main Stage & Inspector Tabs -->
+            <main class="main-content">
+                <div class="stage-header">
+                    <h1 class="stage-title">
+                        <span>Replay Stage</span>
+                        <span id="active-session-label" class="stage-meta">No session selected</span>
+                    </h1>
+                    <span id="active-chunks-label" class="stage-meta"></span>
+                </div>
+
+                <div id="player-stage" class="player-stage">
+                    <div class="stage-placeholder">
+                        <strong>Select a recorded session from the left sidebar</strong>
+                        <span>Or open <code>./record.html</code> in another tab, record interactions, stop, and click <strong>Refresh Sessions</strong>.</span>
+                    </div>
+                </div>
+
+                <!-- Tabbed Session Inspector -->
+                <section class="inspector-panel">
+                    <div class="tab-bar" role="tablist">
+                        <button class="tab-btn is-active" type="button" data-tab="metadata" role="tab" aria-selected="true">
+                            Metadata / Browser / Device
+                        </button>
+                        <button class="tab-btn" type="button" data-tab="pages" role="tab" aria-selected="false">
+                            Pages
+                            <span id="badge-pages" class="tab-badge">0</span>
+                        </button>
+                        <button class="tab-btn" type="button" data-tab="requests" role="tab" aria-selected="false">
+                            Network Requests
+                            <span id="badge-requests" class="tab-badge">(0)</span>
+                        </button>
+                        <button class="tab-btn" type="button" data-tab="console" role="tab" aria-selected="false">
+                            Console
+                            <span id="badge-console" class="tab-badge">(0)</span>
+                        </button>
+                    </div>
+
+                    <div id="tab-metadata" class="tab-pane is-active">
+                        <div class="meta-grid">
+                            <div class="meta-box">
+                                <h4>Session &amp; Metadata</h4>
+                                <pre id="meta-session-pre" class="json-pre">Select a session to inspect metadata.</pre>
+                            </div>
+                            <div class="meta-box">
+                                <h4>Browser &amp; Device</h4>
+                                <pre id="meta-device-pre" class="json-pre">—</pre>
+                            </div>
+                            <div class="meta-box">
+                                <h4>Chunks &amp; Decoded Frame Stats</h4>
+                                <pre id="meta-chunks-pre" class="json-pre">—</pre>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div id="tab-pages" class="tab-pane">
+                        <div id="pages-timeline" class="empty-note">Select a session to inspect SPA page navigations.</div>
+                    </div>
+
+                    <div id="tab-requests" class="tab-pane">
+                        <div id="requests-container" class="empty-note">Select a session to inspect captured network requests.</div>
+                    </div>
+
+                    <div id="tab-console" class="tab-pane">
+                        <div id="console-container" class="empty-note">Select a session to inspect captured console logs.</div>
+                    </div>
+                </section>
+            </main>
+        </div>
+    </div>
+
+    <script type="module">
+        import {
+            ReplayPlayer,
+            decompressReplayFrame,
+            decodeReplayFrame
+        } from '../frontend/dist/index.js';
+
+        const cfgProjectKeyEl = document.getElementById('cfg-project-key');
+        const cfgEndpointEl = document.getElementById('cfg-endpoint');
+        const cfgUserFilterEl = document.getElementById('cfg-user-filter');
+        const btnRefresh = document.getElementById('btn-refresh-sessions');
+
+        const sessionsCountEl = document.getElementById('sessions-count');
+        const sidebarStatusEl = document.getElementById('sidebar-status');
+        const sessionsListEl = document.getElementById('sessions-list');
+
+        const activeSessionLabelEl = document.getElementById('active-session-label');
+        const activeChunksLabelEl = document.getElementById('active-chunks-label');
+        const playerStageEl = document.getElementById('player-stage');
+
+        const metaSessionPre = document.getElementById('meta-session-pre');
+        const metaDevicePre = document.getElementById('meta-device-pre');
+        const metaChunksPre = document.getElementById('meta-chunks-pre');
+        const pagesTimelineEl = document.getElementById('pages-timeline');
+        const requestsContainerEl = document.getElementById('requests-container');
+        const consoleContainerEl = document.getElementById('console-container');
+        const badgePagesEl = document.getElementById('badge-pages');
+        const badgeRequestsEl = document.getElementById('badge-requests');
+        const badgeConsoleEl = document.getElementById('badge-console');
+
+        let activePlayer = null;
+        let selectedSessionId = null;
+        let activeConsoleLogs = [];
+        let activeConsoleBaseTs = null;
+        let activeConsoleFilter = 'all';
+
+        // Tab switching
+        const tabButtons = document.querySelectorAll('.tab-btn');
+        const tabPanes = {
+            metadata: document.getElementById('tab-metadata'),
+            pages: document.getElementById('tab-pages'),
+            requests: document.getElementById('tab-requests'),
+            console: document.getElementById('tab-console')
+        };
+
+        tabButtons.forEach((btn) => {
+            btn.addEventListener('click', () => {
+                const target = btn.getAttribute('data-tab');
+                if (!target || !tabPanes[target]) return;
+
+                tabButtons.forEach((b) => {
+                    const active = b === btn;
+                    b.classList.toggle('is-active', active);
+                    b.setAttribute('aria-selected', String(active));
+                });
+
+                Object.entries(tabPanes).forEach(([key, pane]) => {
+                    pane.classList.toggle('is-active', key === target);
+                });
+            });
+        });
+
+        function getNormalizedEndpoint() {
+            return cfgEndpointEl.value.trim().replace(/\/+$/, '');
+        }
+
+        function setSidebarStatus(message, isError = false) {
+            sidebarStatusEl.textContent = message;
+            sidebarStatusEl.classList.toggle('is-error', isError);
+        }
+
+        function formatDuration(ms) {
+            if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '—';
+            if (ms < 1000) return `${Math.round(ms)}ms`;
+            const sec = ms / 1000;
+            if (sec < 60) return `${sec.toFixed(1)}s`;
+            const min = Math.floor(sec / 60);
+            const rem = Math.round(sec % 60);
+            return `${min}m ${rem}s`;
+        }
+
+        function formatTimestamp(ts) {
+            if (!ts) return '—';
+            const d = new Date(ts);
+            if (Number.isNaN(d.getTime())) return String(ts);
+            return d.toLocaleString();
+        }
+
+        function base64ToUint8Array(base64) {
+            const binaryStr = window.atob(base64);
+            const len = binaryStr.length;
+            const bytes = new Uint8Array(len);
+            for (let i = 0; i < len; i++) {
+                bytes[i] = binaryStr.charCodeAt(i);
+            }
+            return bytes;
+        }
+
+        function destroyActivePlayer() {
+            if (activePlayer) {
+                try {
+                    activePlayer.destroy();
+                } catch {
+                    // Ignore player cleanup error
+                }
+                activePlayer = null;
+            }
+        }
+
+        function setStageMessage(title, detail = '') {
+            destroyActivePlayer();
+            playerStageEl.innerHTML = '';
+            const wrapper = document.createElement('div');
+            wrapper.className = 'stage-placeholder';
+
+            const strong = document.createElement('strong');
+            strong.textContent = title;
+            wrapper.appendChild(strong);
+
+            if (detail) {
+                const span = document.createElement('span');
+                span.textContent = detail;
+                wrapper.appendChild(span);
+            }
+            playerStageEl.appendChild(wrapper);
+        }
+
+        function renderPagesTimeline(pages) {
+            pagesTimelineEl.innerHTML = '';
+            const list = Array.isArray(pages) ? pages : [];
+            badgePagesEl.textContent = String(list.length);
+
+            if (!list.length) {
+                const note = document.createElement('div');
+                note.className = 'empty-note';
+                note.textContent = 'No SPA page navigations recorded for this session.';
+                pagesTimelineEl.appendChild(note);
+                return;
+            }
+
+            const container = document.createElement('div');
+            container.className = 'timeline-list';
+
+            for (const p of list) {
+                const row = document.createElement('div');
+                row.className = 'timeline-item';
+
+                const left = document.createElement('div');
+                const trigger = document.createElement('span');
+                trigger.className = 'meta-chip';
+                trigger.textContent = p.trigger || 'navigation';
+                trigger.style.marginRight = '8px';
+
+                const urlSpan = document.createElement('span');
+                urlSpan.className = 'timeline-url';
+                urlSpan.textContent = p.url || p.path || '—';
+
+                left.appendChild(trigger);
+                left.appendChild(urlSpan);
+
+                if (p.title) {
+                    const titleSpan = document.createElement('span');
+                    titleSpan.style.color = '#94a3b8';
+                    titleSpan.style.marginLeft = '8px';
+                    titleSpan.textContent = `(${p.title})`;
+                    left.appendChild(titleSpan);
+                }
+
+                const right = document.createElement('span');
+                right.style.color = '#94a3b8';
+                right.style.fontFamily = 'ui-monospace, SFMono-Regular, Menlo, monospace';
+                right.style.fontSize = '11px';
+                right.textContent = formatTimestamp(p.ts || p.timestamp);
+
+                row.appendChild(left);
+                row.appendChild(right);
+                container.appendChild(row);
+            }
+
+            pagesTimelineEl.appendChild(container);
+        }
+
+        function formatRelativeTime(ts, baseTs) {
+            if (typeof ts !== 'number' || !Number.isFinite(ts)) return '—';
+            if (typeof baseTs !== 'number' || !Number.isFinite(baseTs)) return formatTimestamp(ts);
+            const deltaSec = Math.max(0, (ts - baseTs) / 1000);
+            return `+${deltaSec.toFixed(1)}s`;
+        }
+
+        function parseTimestampMs(value) {
+            if (typeof value === 'number' && Number.isFinite(value)) return value;
+            if (typeof value === 'string' && value.length > 0) {
+                const parsed = Date.parse(value);
+                if (Number.isFinite(parsed)) return parsed;
+            }
+            return null;
+        }
+
+        function getMethodPillClass(method) {
+            const upper = String(method || 'GET').toUpperCase();
+            if (upper === 'GET') return 'method-pill method-get';
+            if (upper === 'POST') return 'method-pill method-post';
+            if (upper === 'PUT') return 'method-pill method-put';
+            if (upper === 'PATCH') return 'method-pill method-patch';
+            if (upper === 'DELETE') return 'method-pill method-delete';
+            return 'method-pill method-other';
+        }
+
+        function getStatusBadgeClass(status, ok) {
+            if (typeof status === 'number') {
+                if (status >= 200 && status < 300) return 'status-badge status-2xx';
+                if (status >= 300 && status < 400) return 'status-badge status-3xx';
+                return 'status-badge status-err';
+            }
+            return ok ? 'status-badge status-2xx' : 'status-badge status-err';
+        }
+
+        function renderRequestsTable(requests, sessionStartedAt = null) {
+            requestsContainerEl.innerHTML = '';
+            const list = Array.isArray(requests) ? requests : [];
+            badgeRequestsEl.textContent = `(${list.length})`;
+            badgeRequestsEl.classList.toggle('has-items', list.length > 0);
+
+            if (!list.length) {
+                const note = document.createElement('div');
+                note.className = 'empty-note';
+                note.textContent = 'No network requests captured across chunks.';
+                requestsContainerEl.appendChild(note);
+                return;
+            }
+
+            const sorted = [...list].sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
+            const startedMs = parseTimestampMs(sessionStartedAt);
+            const firstReqTs = typeof sorted[0]?.ts === 'number' ? sorted[0].ts : null;
+            const baseTs = startedMs !== null ? startedMs : firstReqTs;
+
+            const wrap = document.createElement('div');
+            wrap.className = 'table-wrap';
+
+            const table = document.createElement('table');
+            table.className = 'data-table';
+
+            const thead = document.createElement('thead');
+            const headRow = document.createElement('tr');
+            for (const col of ['Time', 'Method', 'Status', 'URL', 'Duration (ms)', 'Error']) {
+                const th = document.createElement('th');
+                th.textContent = col;
+                headRow.appendChild(th);
+            }
+            thead.appendChild(headRow);
+            table.appendChild(thead);
+
+            const tbody = document.createElement('tbody');
+            for (const req of sorted) {
+                const tr = document.createElement('tr');
+
+                const tdTs = document.createElement('td');
+                tdTs.className = 'col-nowrap rel-time';
+                tdTs.textContent = formatRelativeTime(req.ts, baseTs);
+                if (req.ts) {
+                    tdTs.title = formatTimestamp(req.ts);
+                }
+
+                const tdMethod = document.createElement('td');
+                tdMethod.className = 'col-nowrap';
+                const method = String(req.method || 'GET').toUpperCase();
+                const methodPill = document.createElement('span');
+                methodPill.className = getMethodPillClass(method);
+                methodPill.textContent = method;
+                tdMethod.appendChild(methodPill);
+
+                const tdStatus = document.createElement('td');
+                tdStatus.className = 'col-nowrap';
+                const statusBadge = document.createElement('span');
+                statusBadge.className = getStatusBadgeClass(req.status, req.ok === true);
+                statusBadge.textContent = req.status !== undefined && req.status !== null ? String(req.status) : '0';
+                tdStatus.appendChild(statusBadge);
+
+                const tdUrl = document.createElement('td');
+                tdUrl.textContent = req.url || '—';
+
+                const tdDur = document.createElement('td');
+                tdDur.className = 'col-nowrap';
+                tdDur.textContent = typeof req.durationMs === 'number' ? `${Math.round(req.durationMs)} ms` : '—';
+
+                const tdErr = document.createElement('td');
+                if (req.error) {
+                    tdErr.className = 'req-error-text';
+                    tdErr.textContent = String(req.error);
+                } else {
+                    tdErr.className = 'req-muted';
+                    tdErr.textContent = '—';
+                }
+
+                tr.append(tdTs, tdMethod, tdStatus, tdUrl, tdDur, tdErr);
+                tbody.appendChild(tr);
+            }
+            table.appendChild(tbody);
+            wrap.appendChild(table);
+            requestsContainerEl.appendChild(wrap);
+        }
+
+        function getConsoleLevelBadgeClass(level) {
+            const norm = String(level || 'log').toLowerCase();
+            if (norm === 'error') return 'level-badge level-error';
+            if (norm === 'warn') return 'level-badge level-warn';
+            if (norm === 'info') return 'level-badge level-info';
+            if (norm === 'debug') return 'level-badge level-debug';
+            return 'level-badge level-log';
+        }
+
+        function matchesConsoleFilter(entry, filterKey) {
+            const norm = String(entry.level || 'log').toLowerCase();
+            if (filterKey === 'all') return true;
+            if (filterKey === 'log_info') return norm === 'log' || norm === 'info';
+            return norm === filterKey;
+        }
+
+        function renderConsoleView() {
+            consoleContainerEl.innerHTML = '';
+            const total = activeConsoleLogs.length;
+
+            if (!total) {
+                const note = document.createElement('div');
+                note.className = 'empty-note';
+                note.textContent = 'No console logs captured across chunks.';
+                consoleContainerEl.appendChild(note);
+                return;
+            }
+
+            const filters = [
+                { key: 'all', label: 'All' },
+                { key: 'error', label: 'error' },
+                { key: 'warn', label: 'warn' },
+                { key: 'log_info', label: 'log/info' },
+                { key: 'debug', label: 'debug' }
+            ];
+
+            const filtered = activeConsoleLogs.filter((entry) => matchesConsoleFilter(entry, activeConsoleFilter));
+
+            const toolbar = document.createElement('div');
+            toolbar.className = 'console-toolbar';
+
+            const btnGroup = document.createElement('div');
+            btnGroup.className = 'console-filter-group';
+
+            for (const f of filters) {
+                const count = activeConsoleLogs.filter((entry) => matchesConsoleFilter(entry, f.key)).length;
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'filter-btn' + (activeConsoleFilter === f.key ? ' is-active' : '');
+                btn.textContent = `${f.label} (${count})`;
+                btn.addEventListener('click', () => {
+                    activeConsoleFilter = f.key;
+                    renderConsoleView();
+                });
+                btnGroup.appendChild(btn);
+            }
+
+            const summary = document.createElement('span');
+            summary.className = 'console-summary';
+            summary.textContent = `Showing ${filtered.length} of ${total}`;
+
+            toolbar.append(btnGroup, summary);
+            consoleContainerEl.appendChild(toolbar);
+
+            if (!filtered.length) {
+                const empty = document.createElement('div');
+                empty.className = 'empty-note';
+                empty.textContent = 'No console entries match the selected level filter.';
+                consoleContainerEl.appendChild(empty);
+                return;
+            }
+
+            const wrap = document.createElement('div');
+            wrap.className = 'table-wrap';
+
+            const table = document.createElement('table');
+            table.className = 'data-table';
+
+            const thead = document.createElement('thead');
+            const headRow = document.createElement('tr');
+            for (const col of ['Time', 'Level', 'Message']) {
+                const th = document.createElement('th');
+                th.textContent = col;
+                headRow.appendChild(th);
+            }
+            thead.appendChild(headRow);
+            table.appendChild(thead);
+
+            const tbody = document.createElement('tbody');
+            for (const entry of filtered) {
+                const tr = document.createElement('tr');
+
+                const tdTs = document.createElement('td');
+                tdTs.className = 'col-nowrap rel-time';
+                tdTs.textContent = formatRelativeTime(entry.ts, activeConsoleBaseTs);
+                if (entry.ts) {
+                    tdTs.title = formatTimestamp(entry.ts);
+                }
+
+                const tdLevel = document.createElement('td');
+                tdLevel.className = 'col-nowrap';
+                const levelText = String(entry.level || 'log').toLowerCase();
+                const levelBadge = document.createElement('span');
+                levelBadge.className = getConsoleLevelBadgeClass(levelText);
+                levelBadge.textContent = levelText;
+                tdLevel.appendChild(levelBadge);
+
+                const tdMsg = document.createElement('td');
+                tdMsg.className = 'console-msg-cell';
+                const messageText =
+                    typeof entry.message === 'string' && entry.message.length > 0
+                        ? entry.message
+                        : Array.isArray(entry.args) && entry.args.length > 0
+                            ? entry.args.join(' ')
+                            : '—';
+                tdMsg.textContent = messageText;
+
+                tr.append(tdTs, tdLevel, tdMsg);
+                tbody.appendChild(tr);
+            }
+
+            table.appendChild(tbody);
+            wrap.appendChild(table);
+            consoleContainerEl.appendChild(wrap);
+        }
+
+        function renderConsoleTable(consoleLogs, sessionStartedAt = null) {
+            const list = Array.isArray(consoleLogs) ? consoleLogs : [];
+            const sorted = [...list].sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
+            const startedMs = parseTimestampMs(sessionStartedAt);
+            const firstLogTs = typeof sorted[0]?.ts === 'number' ? sorted[0].ts : null;
+
+            activeConsoleLogs = sorted;
+            activeConsoleBaseTs = startedMs !== null ? startedMs : firstLogTs;
+            activeConsoleFilter = 'all';
+
+            badgeConsoleEl.textContent = `(${sorted.length})`;
+            badgeConsoleEl.classList.toggle('has-items', sorted.length > 0);
+            renderConsoleView();
+        }
+
+        function renderSessionList(items, total) {
+            sessionsCountEl.textContent = `${items.length} of ${total}`;
+            sessionsListEl.innerHTML = '';
+
+            if (!items.length) {
+                const empty = document.createElement('div');
+                empty.className = 'empty-note';
+                empty.style.padding = '16px 8px';
+                empty.textContent = 'No sessions found for the current filter. Open ./record.html, record a session, and click Refresh Sessions.';
+                sessionsListEl.appendChild(empty);
+                return;
+            }
+
+            for (const s of items) {
+                const card = document.createElement('button');
+                card.type = 'button';
+                card.className = 'session-card' + (s.sessionId === selectedSessionId ? ' is-selected' : '');
+
+                const top = document.createElement('div');
+                top.className = 'session-card-top';
+
+                const idEl = document.createElement('span');
+                idEl.className = 'session-id';
+                idEl.textContent = s.sessionId;
+                idEl.title = s.sessionId;
+
+                const reason = s.endReason || 'active';
+                const reasonEl = document.createElement('span');
+                reasonEl.className = 'reason-badge' + (reason === 'stop' ? ' is-stop' : reason === 'active' ? ' is-active' : '');
+                reasonEl.textContent = reason;
+
+                top.appendChild(idEl);
+                top.appendChild(reasonEl);
+
+                const sub = document.createElement('div');
+                sub.className = 'session-subline';
+                const startedSpan = document.createElement('span');
+                startedSpan.textContent = formatTimestamp(s.startedAt);
+                const durSpan = document.createElement('span');
+                durSpan.textContent = formatDuration(s.durationMs);
+                sub.appendChild(startedSpan);
+                sub.appendChild(durSpan);
+
+                const chips = document.createElement('div');
+                chips.className = 'session-chips';
+
+                const vpText = s.viewport ? `${s.viewport.w}×${s.viewport.h}` : '—';
+                const browserText = s.browser
+                    ? `${s.browser.name}${s.browser.version ? ' ' + s.browser.version : ''}`
+                    : '—';
+                const pagesLen = Array.isArray(s.pages) ? s.pages.length : 0;
+
+                const chipValues = [
+                    `user: ${s.userId || 'anon'}`,
+                    `chunks: ${s.chunkCount ?? 0}`,
+                    `vp: ${vpText}`,
+                    `browser: ${browserText}`,
+                    `pages: ${pagesLen}`
+                ];
+                if (typeof s.consoleLogCount === 'number') {
+                    chipValues.push(`console: ${s.consoleLogCount}`);
+                }
+
+                for (const val of chipValues) {
+                    const chip = document.createElement('span');
+                    chip.className = 'meta-chip';
+                    chip.textContent = val;
+                    chips.appendChild(chip);
+                }
+
+                card.append(top, sub, chips);
+
+                card.addEventListener('click', () => {
+                    selectedSessionId = s.sessionId;
+                    sessionsListEl.querySelectorAll('.session-card').forEach((el) => el.classList.remove('is-selected'));
+                    card.classList.add('is-selected');
+                    void loadAndPlaySession(s.sessionId);
+                });
+
+                sessionsListEl.appendChild(card);
+            }
+        }
+
+        async function refreshSessions() {
+            const endPoint = getNormalizedEndpoint();
+            const projectKey = cfgProjectKeyEl.value.trim();
+            const userIdFilter = cfgUserFilterEl.value.trim();
+
+            if (!endPoint || !projectKey) {
+                setSidebarStatus('projectKey and endPoint are required.', true);
+                return;
+            }
+
+            const params = new URLSearchParams({
+                projectKey,
+                limit: '50'
+            });
+            if (userIdFilter) {
+                params.set('userId', userIdFilter);
+            }
+
+            const url = `${endPoint}/sessions?${params.toString()}`;
+            btnRefresh.disabled = true;
+            setSidebarStatus(`Loading ${url}...`);
+
+            try {
+                const res = await fetch(url);
+                if (!res.ok) {
+                    const errText = await res.text();
+                    throw new Error(`HTTP ${res.status}: ${errText}`);
+                }
+                const data = await res.json();
+                const items = Array.isArray(data.items) ? data.items : [];
+                const total = typeof data.total === 'number' ? data.total : items.length;
+                renderSessionList(items, total);
+                setSidebarStatus(`Loaded ${items.length} session(s) at ${new Date().toLocaleTimeString()}`);
+            } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                setSidebarStatus(`Failed to load sessions: ${msg}`, true);
+            } finally {
+                btnRefresh.disabled = false;
+            }
+        }
+
+        async function loadAndPlaySession(sessionId) {
+            const endPoint = getNormalizedEndpoint();
+            const projectKey = cfgProjectKeyEl.value.trim();
+            const url = `${endPoint}/sessions/${encodeURIComponent(sessionId)}?projectKey=${encodeURIComponent(projectKey)}`;
+
+            activeSessionLabelEl.textContent = sessionId;
+            activeChunksLabelEl.textContent = 'Loading...';
+            setStageMessage(`Loading session ${sessionId}...`, url);
+
+            try {
+                const res = await fetch(url);
+                if (!res.ok) {
+                    const errText = await res.text();
+                    throw new Error(`HTTP ${res.status}: ${errText}`);
+                }
+
+                const payload = await res.json();
+                const session = payload.session || {};
+                const chunks = Array.isArray(payload.chunks) ? payload.chunks : [];
+
+                const allConsoleLogs = chunks.flatMap((c) => Array.isArray(c.consoleLogs) ? c.consoleLogs : []);
+
+                metaSessionPre.textContent = JSON.stringify({
+                    sessionId: session.sessionId,
+                    projectKey: session.projectKey,
+                    userId: session.userId ?? null,
+                    startedAt: session.startedAt,
+                    endedAt: session.endedAt ?? null,
+                    durationMs: session.durationMs ?? null,
+                    endReason: session.endReason ?? null,
+                    chunkCount: session.chunkCount ?? chunks.length,
+                    consoleLogCount: session.consoleLogCount ?? allConsoleLogs.length,
+                    metadata: session.metadata ?? {}
+                }, null, 2);
+
+                metaDevicePre.textContent = JSON.stringify({
+                    viewport: session.viewport ?? null,
+                    screen: session.screen ?? null,
+                    browser: session.browser ?? null,
+                    device: session.device ?? null
+                }, null, 2);
+
+                renderPagesTimeline(session.pages);
+
+                const allRequests = chunks.flatMap((c) => Array.isArray(c.requests) ? c.requests : []);
+                renderRequestsTable(allRequests, session.startedAt);
+                renderConsoleTable(allConsoleLogs, session.startedAt);
+
+                const binaryChunks = chunks
+                    .filter((c) => typeof c.chunkGzBase64 === 'string' && c.chunkGzBase64.length > 0)
+                    .map((c) => base64ToUint8Array(c.chunkGzBase64));
+
+                if (!binaryChunks.length) {
+                    metaChunksPre.textContent = '0 binary chunks stored for this session.';
+                    activeChunksLabelEl.textContent = '0 chunks';
+                    setStageMessage('No chunks recorded for this session yet.');
+                    return;
+                }
+
+                // Decode chunk summaries for inspection
+                let totalEvents = 0;
+                let totalGzBytes = 0;
+                let totalRawBytes = 0;
+                const frameSummaries = [];
+
+                for (let i = 0; i < binaryChunks.length; i++) {
+                    const gzBytes = binaryChunks[i];
+                    totalGzBytes += gzBytes.byteLength;
+                    totalRawBytes += chunks[i]?.rawBytes ?? 0;
+
+                    try {
+                        const rawJson = await decompressReplayFrame(gzBytes);
+                        const decoded = decodeReplayFrame(rawJson);
+                        const evCount = Array.isArray(decoded.events) ? decoded.events.length : 0;
+                        totalEvents += evCount;
+                        frameSummaries.push({
+                            frameNumber: chunks[i]?.frameNumber ?? i + 1,
+                            gzBytes: gzBytes.byteLength,
+                            rawBytes: chunks[i]?.rawBytes ?? rawJson.length,
+                            events: evCount
+                        });
+                    } catch (decodeErr) {
+                        frameSummaries.push({
+                            frameNumber: chunks[i]?.frameNumber ?? i + 1,
+                            gzBytes: gzBytes.byteLength,
+                            decodeNote: decodeErr instanceof Error ? decodeErr.message : String(decodeErr)
+                        });
+                    }
+                }
+
+                metaChunksPre.textContent = JSON.stringify({
+                    chunkCount: binaryChunks.length,
+                    totalEvents,
+                    totalGzBytes,
+                    totalRawBytes,
+                    frames: frameSummaries
+                }, null, 2);
+
+                activeChunksLabelEl.textContent = `${binaryChunks.length} chunk(s) · ${totalEvents} events · ${(totalGzBytes / 1024).toFixed(1)} KB gz`;
+
+                destroyActivePlayer();
+                playerStageEl.innerHTML = '';
+
+                activePlayer = new ReplayPlayer(playerStageEl, binaryChunks, {
+                    autoPlay: true,
+                    controls: true,
+                    scaleMode: 'fit'
+                });
+
+                await activePlayer.ready;
+            } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                activeChunksLabelEl.textContent = 'Error';
+                setStageMessage('Failed to load session', msg);
+            }
+        }
+
+        btnRefresh.addEventListener('click', () => {
+            void refreshSessions();
+        });
+
+        cfgUserFilterEl.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+                void refreshSessions();
+            }
+        });
+
+        // Initial load
+        void refreshSessions();
+    </script>
+</body>
+</html>
