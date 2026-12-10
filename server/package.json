@@ -1,0 +1,23 @@
+{
+  "name": "@webergency-utils/replay-server",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@liqd-js/mongodb-model": "latest",
+    "@webergency-utils/server": "latest",
+    "@webergency-utils/typechecker": "latest",
+    "dotenv": "latest"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "latest",
+    "typescript": "^6.0.3"
+  }
+}
