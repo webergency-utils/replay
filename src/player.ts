@@ -1,0 +1,3008 @@
+import
+{
+    OP_NAMES,
+    STYLE_PROP_KEYS,
+    cloneVisualStyleRecord,
+    createReplayDecodeContext,
+    decompressReplayFrame,
+    forEachExt,
+    ingestContiguousReplayFrame,
+    parseReplayRecordingInput,
+    resetReplayDecodeContext
+}
+    from './codec';
+import
+{
+    DEFAULT_FLAW_REEL_POST_ROLL_MS,
+    DEFAULT_FLAW_REEL_PRE_ROLL_MS,
+    DEFAULT_INPUT_PIN_COALESCE_MS,
+    INTERACTIVE_TAGS,
+    REPLAY_FLAW_KIND,
+    REPLAY_FLAW_PRIORITY,
+    SAFE_STAGE_TAGS
+}
+    from './constants';
+import { resolveEffectiveStyleRecord } from './scanner';
+import
+{
+    StateFolder,
+    insertReplayEventSorted,
+    interpolateAnimationKeyframeAt
+}
+    from './state-folder';
+import
+{
+    resolveAssetUrl,
+    rewriteCssUrls,
+    sanitizeFontFaceCss
+}
+    from './styles';
+import type { ResolveAssetUrlOptions } from './styles';
+import type
+{
+    DecodedReplayFrame,
+    FlawReelWindow,
+    ReplayAnimationEvent,
+    ReplayBinaryInput,
+    ReplayDecodeContext,
+    ReplayErrorEvent,
+    ReplayEvent,
+    ReplayFlawEvent,
+    ReplayFrameInput,
+    ReplayPlayerOptions,
+    ReplayRecording,
+    VisualBox,
+    VisualStyleRecord
+}
+    from './types';
+
+export type { FlawReelWindow };
+
+type BoxRectTuple          = readonly [ number, number, number, number ];
+type RenderedBoxCacheTuple = readonly [ HTMLElement, VisualBox, boolean, string, boolean, string ];
+type ScrollWriteTuple      = readonly [ HTMLElement, number, number ];
+type PendingScrollTuple    = readonly [ number, HTMLElement, number, number ];
+type PlayerStateTuple      = readonly [ Promise<void>, boolean, boolean, 'fit' | 'actual', number, number, number, boolean ];
+
+type PlayerCore = readonly [
+    () => PlayerStateTuple,
+    ( rec: ReplayFrameInput | ReadonlyArray<ReplayFrameInput>, autoPlay: boolean ) => void | Promise<void>,
+    ( chunk: ReplayFrameInput | ReadonlyArray<ReplayFrameInput> ) => void | Promise<void>,
+    () => void,
+    () => void,
+    ( rate: number ) => void,
+    ( enabled: boolean ) => void,
+    () => FlawReelWindow[],
+    ( forward: boolean ) => ReplayErrorEvent | ReplayFlawEvent | null,
+    ( mode: 'fit' | 'actual' ) => void,
+    ( enabled: boolean ) => void,
+    ( targetTimeMs: number ) => void,
+    () => void,
+    ShadowRoot
+];
+
+const isArr = Array.isArray;
+const isFin = Number.isFinite;
+const { max, min, round } = Math;
+const clamp   = ( v: number, lo: number, hi: number ): number => max( lo, min( hi, v ));
+const low     = ( s: string ): string => s.toLowerCase();
+const nowMs   = (): number => performance.now();
+const setAttr = ( el: Element, k: string, v: string ): void => el.setAttribute( k, v );
+const getAttr = ( el: Element, k: string ): string | null => el.getAttribute( k );
+
+const [
+    T_SNAP, T_PATCH, , T_CLICK, , T_RESIZE, T_INPUT, T_ERR, T_ANIM, T_FLAW
+] = OP_NAMES;
+
+const SVG_NS        = 'http://www.w3.org/2000/svg';
+const XLINK_NS      = 'http://www.w3.org/1999/xlink';
+const ATTR_SENTINEL = 'data-ss';
+const ATTR_SVG      = 'data-replay-svg';
+const ATTR_TEXT     = 'data-replay-text';
+const ATTR_PH       = 'data-replay-placeholder';
+const SPEED_OPTIONS = [ -2, -1, -0.5, 0.5, 1, 2, 4, 8 ] as const;
+const isPh          = ( el: Element ): boolean => getAttr( el, ATTR_PH ) === '1';
+
+const makeSet          = ( raw: string ): Set<string> => new Set( raw.split( ' ' ));
+const makeCanonicalMap = ( raw: string ): Map<string, string> =>
+    new Map( raw.split( ' ' ).map(( s ) => [ low( s ), s ]));
+
+const SVG_TEXT_RAW            = 'text tspan title desc';
+const SVG_URL_RAW             = 'fill stroke clip-path mask filter marker-start marker-mid marker-end';
+const VOID_STAGE_TAGS         = /* @__PURE__ */ makeSet( 'img input textarea select hr' );
+const SVG_TEXT_CONTAINER_TAGS = /* @__PURE__ */ makeSet( SVG_TEXT_RAW );
+const SVG_URL_REF_ATTRS       = /* @__PURE__ */ makeSet( SVG_URL_RAW );
+
+const CANONICAL_SVG_TAGS = /* @__PURE__ */ makeCanonicalMap(
+    `svg g path circle ellipse line polyline polygon rect defs linearGradient radialGradient stop clipPath mask pattern symbol use ${SVG_TEXT_RAW}`
+);
+
+const CANONICAL_SVG_ATTRS = /* @__PURE__ */ makeCanonicalMap(
+    `id viewBox width height x y x1 y1 x2 y2 cx cy r rx ry d points fill-opacity fill-rule stroke-width stroke-linecap stroke-linejoin stroke-miterlimit stroke-dasharray stroke-dashoffset stroke-opacity opacity transform gradientUnits gradientTransform patternUnits patternTransform spreadMethod offset stop-color stop-opacity clipPathUnits clip-rule maskUnits maskContentUnits preserveAspectRatio text-anchor dominant-baseline font-size font-family font-weight letter-spacing dx dy role aria-label aria-hidden focusable vector-effect color ${SVG_URL_RAW}`
+);
+
+const STYLE_CSS_OVERRIDES: Record<string, string> =
+{
+    bg      : 'background-color',
+    bgImage : 'background-image',
+    radius  : 'border-radius',
+    shadow  : 'box-shadow'
+};
+
+const STYLE_CSS_PROPS = /* @__PURE__ */ STYLE_PROP_KEYS.map(
+    ( k ) => STYLE_CSS_OVERRIDES[ k ] ?? k.replace( /[A-Z]/g, ( m ) => '-' + low( m ))
+);
+
+const DISALLOWED_AT_RULE_RE = /@(?:import|charset|namespace)\b|@[A-Za-z0-9_-]*\\|@\s*\\/i;
+const UNSAFE_CSS_VALUE_RE   = /[{};]|expression\s*\(|url\s*\(\s*['"]?\s*(?:javascript|vbscript|data:(?!image\/(?:png|jpeg|gif|webp);base64,))/i;
+const IMAGE_SET_RE          = /(?:-webkit-)?image-set\s*\(/i;
+const UNSAFE_SVG_STYLE_RE   = /[{}]|expression\s*\(|\bposition\s*:\s*(?:fixed|sticky|absolute)\b|\bz-index\s*:/i;
+const TRANSLATE_ARG_RE      = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(px|%)?$/i;
+const SVG_URL_TOKEN_RE      = /("[^"]*"|'[^']*')|(?<![A-Za-z0-9_-])url\s*\(\s*(?:"([^"]*)"|'([^']*)'|([^"')]*))\s*\)|(?<![A-Za-z0-9_-])url\s*\(/gi;
+
+const CHROME_CSS
+    = '@,@>footer,@ .c5,@ .c6{display:flex}'
+    + '@,@>footer{flex-direction:column}'
+    + '@ .c5,@ .c6,? [data-replay-placeholder]{align-items:center}'
+    + ':where(? [data-box-id]),@ [data-replay-stage-wrap],@ .c1,?>.c3,? [data-ss],? [data-replay-flaw-ring],? [data-replay-click-ripple],@ [data-replay-banner],@ .p0,?{position:absolute}'
+    + '? [data-replay-flaw-ring],? [data-replay-click-ripple],@ .p0{border-radius:50%}'
+    + '@{position:relative;width:100%;height:100%;background:#0f172a;color:#fff;font:12px system-ui,sans-serif;border-radius:12px;overflow:hidden;border:1px solid #1e293b;user-select:none}'
+    + '@.fs{position:fixed;inset:0;width:100vw;height:100vh;z-index:2147483646;border-radius:0}'
+    + '@.pa ?,@.pa ? *{animation-play-state:paused!important}'
+    + '@>.c0{position:relative;flex:1;min-height:240px;overflow:hidden;background:#0f172a}'
+    + '@ [data-replay-stage-wrap],@ .c1{inset:0}'
+    + '@ [data-replay-stage-wrap]{overflow:hidden}'
+    + '?{left:50%;top:50%;flex-shrink:0;overflow:hidden;background:#fff;border-radius:6px;container-type:size;container-name:replay-stage}'
+    + ':where(?){color:#000;font:16px serif;line-height:normal;text-align:initial;letter-spacing:normal;text-transform:none;white-space:normal}'
+    + '?.ac{position:relative;left:auto;top:auto;margin:16px auto}'
+    + '?>.c2{z-index:2147483638}'
+    + '?>.c3{left:0;top:0;width:22px;height:22px;z-index:2147483640;transform:translate3d(-100px,-100px,0)}'
+    + ':where(?,? *),@ [data-replay-banner],@ .c1{pointer-events:none}'
+    + ':where(? [data-box-id]){box-sizing:border-box;margin:0;padding:0;border:0;background:0 0;appearance:none}'
+    + ':where(? input[type="checkbox"],? input[type="radio"],? input[type="range"]){appearance:auto}'
+    + '? [data-replay-placeholder]{display:flex!important;justify-content:center;padding:4px;background:#1e293b59!important;border:1px dashed #94a3b8!important;color:#94a3b8!important;font:11px monospace!important;overflow:hidden!important;white-space:nowrap;text-overflow:ellipsis}'
+    + '? [data-replay-svg],? [data-replay-svg]>svg{display:block;width:100%;height:100%}'
+    + '? [data-ss]{width:1px;height:1px;visibility:hidden}'
+    + '? [data-replay-flaw-ring]{width:36px;height:36px;margin:-18px 0 0 -18px;border:2px solid #06b6d4;background:#06b6d433}'
+    + '? [data-replay-flaw-ring="high"]{border-color:#f59e0b;background:#f59e0b33}'
+    + '? [data-replay-click-ripple]{width:28px;height:28px;margin:-14px 0 0 -14px;border:2px solid #ef4444;background:#ef444447;z-index:2147483639;transition:.38s ease-out;transform:scale(.3)}'
+    + '@ [data-replay-banner]{left:12px;right:12px;bottom:12px;z-index:2147483645;background:#1e293bf2;border:1px solid #ef4444;color:#fff;padding:10px 14px;border-radius:8px;font:12px monospace}'
+    + '@ [data-replay-banner].t1{border-color:#f59e0b}'
+    + '@ [data-replay-banner].t2{border-color:#06b6d4}'
+    + '@>footer{gap:8px;padding:10px 14px;background:#0f172a;border-top:1px solid #1e293b}'
+    + '@ .c5{position:relative;height:22px}'
+    + '@ .c5>input{width:100%;cursor:pointer;accent-color:#3b82f6;margin:0}'
+    + '@ .c6{gap:6px;flex-wrap:wrap}'
+    + '@ .c7{justify-content:space-between}'
+    + '@>footer button,@>footer select{background:#1e293b;color:#fff;border:1px solid #334155;border-radius:5px;padding:4px 8px;font:600 11px system-ui,sans-serif;cursor:pointer}'
+    + '@>footer button:disabled{opacity:.5}'
+    + '@ .b1{background:#3b82f6;border:0;padding:5px 11px;font-size:12px}'
+    + '@ .on{border-color:#3b82f6}'
+    + '@ .b2{color:#f59e0b}'
+    + '@ .b2.on{border-color:#f59e0b}'
+    + '@ .b3{background:#334155}'
+    + '@.fs .b3{background:#ef4444}'
+    + '@ .c8{font:11px monospace;color:#94a3b8}'
+    + '@ .p0{top:5px;width:7px;height:7px;padding:0;transform:translateX(-50%);pointer-events:auto}'
+    + '@ .p5{top:2px;width:9px;height:9px;border-color:#fff;background:#ef4444}'
+    + '@ .p4{top:3px;width:9px;height:9px;border-radius:2px;border-color:#fff;background:#f59e0b;transform:translateX(-50%) rotate(45deg)}'
+    + '@ .p3{border-color:#06b6d4;background:#06b6d4}'
+    + '@ .p2{top:6px;width:6px;height:6px;border-color:#3b82f6;background:#3b82f6}'
+    + '@ .p1{width:5px;height:8px;border-radius:2px;border-color:#a855f7;background:#a855f7}';
+
+let nextStageInstanceCounter = 0;
+
+function toggleAttr( el: Element | null, name: string, on: boolean, val = '1' ): void
+{
+    if( el )
+    {
+        if( on ){ setAttr( el, name, val ) }
+        else { el.removeAttribute( name ) }
+    }
+}
+
+const toggleCls = ( el: Element | null, cls: string, on: boolean ): void =>
+{
+    el?.classList.toggle( cls, on );
+};
+
+function setBoxPos( el: HTMLElement, x?: number, y?: number, w?: number, h?: number ): void
+{
+    if( x !== undefined ){ el.style.left = `${x}px` }
+
+    if( y !== undefined ){ el.style.top = `${y}px` }
+
+    if( w !== undefined ){ el.style.width = `${w}px` }
+
+    if( h !== undefined ){ el.style.height = `${h}px` }
+}
+
+function setAnimStyles( el: HTMLElement, op = '', tf = '', bg = '', col = '', flt = '', shd = '' ): void
+{
+    el.style.opacity         = op;
+    el.style.transform       = tf;
+    el.style.backgroundColor = bg;
+    el.style.color           = col;
+    el.style.filter          = flt;
+    el.style.boxShadow       = shd;
+}
+
+function mkEl<K extends keyof HTMLElementTagNameMap>(
+    tag: K,
+    attrs?: Record<string, string>
+): HTMLElementTagNameMap[ K ]
+{
+    const el = document.createElement( tag );
+
+    if( attrs )
+    {
+        for( const [ k, v ] of Object.entries( attrs )){ setAttr( el, k, v ) }
+    }
+
+    return el;
+}
+
+function mkBtn(
+    text: string,
+    onClick: ( e: MouseEvent ) => void,
+    cls?: string
+): HTMLButtonElement
+{
+    const btn       = mkEl( 'button', cls ? { class : cls } : undefined );
+    btn.type        = 'button';
+    btn.textContent = text;
+    btn.addEventListener( 'click', onClick );
+
+    return btn;
+}
+
+function cleanCss( raw: string, svgMode = false ): string
+{
+    let bad   = false;
+    const out = raw.replace(
+        /\/\*[\s\S]*?(?:\*\/|$)|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|["'\\@]/g,
+        ( m ) =>
+        {
+            if( m[ 0 ] === '/' ){ return '' }
+
+            if( m.length > 1 )
+            {
+                if( m.includes( '\\' )){ bad = true }
+
+                return m;
+            }
+
+            if( m !== '@' || svgMode ){ bad = true }
+
+            return m;
+        }
+    );
+
+    return bad ? '' : out.trim();
+}
+
+function clampPlaybackSpeed( rate: number ): number
+{
+    if( !isFin( rate ) || rate === 0 ){ return 1 }
+
+    return rate < 0 ? clamp( rate, -2, -0.25 ) : clamp( rate, 0.25, 8 );
+}
+
+const URL_CALL_RE     = /url\s*\(/i;
+const BALANCED_URL_RE = /url\(\s*(?:"[^"]*"|'[^']*'|[^)"']*)\s*\)/gi;
+const isBadCssVal     = ( v: string ): boolean =>
+    !v || DISALLOWED_AT_RULE_RE.test( v ) || UNSAFE_CSS_VALUE_RE.test( v ) || IMAGE_SET_RE.test( v );
+
+function sanitizeStyleValue(
+    rawValue: string | undefined,
+    allowSafeUrls = false,
+    baseHref?: string,
+    urlOptions?: ResolveAssetUrlOptions
+): string
+{
+    const s = rawValue ? cleanCss( rawValue ) : '';
+
+    if( isBadCssVal( s )){ return '' }
+
+    if( !allowSafeUrls ){ return URL_CALL_RE.test( s ) ? '' : s }
+
+    if( /["']|url\s*\(/i.test( s.replace( BALANCED_URL_RE, '' ))){ return '' }
+
+    const n = rewriteCssUrls( s, baseHref, urlOptions ).trim();
+
+    if( isBadCssVal( n ) || n === 'url("")' ){ return '' }
+
+    return n.replace( /url\(""\)/g, 'none' );
+}
+
+function styleRecordToDeclarations(
+    record: VisualStyleRecord,
+    baseHref?: string,
+    urlOptions?: ResolveAssetUrlOptions
+): string
+{
+    const parts: string[] = [];
+
+    for( let i = 0; i < STYLE_PROP_KEYS.length; i++ )
+    {
+        const key   = STYLE_PROP_KEYS[ i ]!;
+        const clean = sanitizeStyleValue( record[ key ], key === 'bgImage', baseHref, urlOptions );
+
+        if( clean ){ parts.push( `${STYLE_CSS_PROPS[ i ]}:${clean}` ) }
+    }
+
+    return parts.join( ';' );
+}
+
+function parseTranslateArg( token: string | undefined, refSize: number ): number
+{
+    const match = token ? TRANSLATE_ARG_RE.exec( token.trim()) : null;
+    const num   = match ? Number( match[ 1 ]) : NaN;
+
+    return isFin( num ) ? ( match![ 2 ] === '%' ? ( num / 100 ) * refSize : num ) : 0;
+}
+
+function parseTransformTranslateOffsets(
+    rawTransform: string | undefined,
+    boxW: number,
+    boxH: number
+): readonly [ number, number ]
+{
+    let tx = 0;
+    let ty = 0;
+
+    if( rawTransform && rawTransform !== 'none' )
+    {
+        for( const m of rawTransform.matchAll( /([a-z0-9]+)\(([^)]*)\)/gi ))
+        {
+            const fn   = low( m[ 1 ]! );
+            const args = m[ 2 ]!.trim().split( /[\s,]+/ );
+
+            if( fn === 'translatey' )
+            {
+                ty += parseTranslateArg( args[ 0 ], boxH );
+            }
+            else if( fn === 'translatex' || fn === 'translate' || fn === 'translate3d' )
+            {
+                tx += parseTranslateArg( args[ 0 ], boxW );
+
+                if( fn !== 'translatex' ){ ty += parseTranslateArg( args[ 1 ], boxH ) }
+            }
+            else if(( fn === 'matrix' && args.length >= 6 ) || ( fn === 'matrix3d' && args.length >= 16 ))
+            {
+                const idx = fn === 'matrix' ? 4 : 12;
+                const mx  = Number( args[ idx ]);
+                const my  = Number( args[ idx + 1 ]);
+
+                if( isFin( mx )){ tx += mx }
+
+                if( isFin( my )){ ty += my }
+            }
+        }
+    }
+
+    return [ tx, ty ];
+}
+
+const isWarpingTransform = ( tf: string ): boolean =>
+{
+    const m = /^matrix\(([^,]+),([^,]+),([^,]+),([^,]+),/.exec( tf.replace( /\s+/g, '' ));
+
+    return m
+        ? +m[ 1 ]! !== 1 || +m[ 2 ]! !== 0 || +m[ 3 ]! !== 0 || +m[ 4 ]! !== 1
+        : tf !== 'none' && !/^\s*(translate[XYZ3d]*\([^)]*\)\s*)+$/i.test( tf );
+};
+
+const hasBoxScroll = ( box: VisualBox ): boolean =>
+    Boolean( box.scrollable || ( box.scrollLeft ?? 0 ) !== 0 || ( box.scrollTop ?? 0 ) !== 0 );
+
+const hasBoxClip = ( box: VisualBox ): boolean => Boolean( box.clip ) || hasBoxScroll( box );
+
+function resolveTimelinePinLabel(
+    selector: string | undefined,
+    targetId: number | undefined,
+    defaultFallback: 'input' | 'control' | 'element',
+    boxesById: ReadonlyMap<number, VisualBox>
+): string
+{
+    const trimmed = selector?.trim();
+
+    if( trimmed ){ return trimmed }
+
+    const box = targetId !== undefined ? boxesById.get( targetId ) : undefined;
+
+    if( !box ){ return defaultFallback }
+
+    const tag = low( box.tag );
+
+    if( tag === 'button' ){ return 'button' }
+
+    if( tag === 'input' || tag === 'textarea' ){ return 'input' }
+
+    return ( box.interactive || INTERACTIVE_TAGS.has( tag )) ? 'control' : 'element';
+}
+
+const isValidSvgId = ( id: string ): boolean => id.length > 0 && !/[\s"'()\\]/.test( id );
+
+const parseSvgHashId = ( raw: string ): string =>
+{
+    const s  = raw.trim();
+    const id = s[ 0 ] === '#' ? s.slice( 1 ).trim() : '';
+
+    return isValidSvgId( id ) ? id : '';
+};
+
+function rewriteSvgUrls( input: string, svgIdPrefix: string ): string | null
+{
+    if( !/url\s*\(/i.test( input )){ return input }
+
+    let bad   = false;
+    const out = input.replace(
+        SVG_URL_TOKEN_RE,
+        ( _full, topQ?: string, q1?: string, q2?: string, unq?: string ) =>
+        {
+            if( topQ ){ return topQ }
+
+            const id = parseSvgHashId( q1 ?? q2 ?? unq ?? '' );
+
+            if( !id )
+            {
+                bad = true;
+
+                return '';
+            }
+
+            return `url(#${svgIdPrefix}${id})`;
+        }
+    );
+
+    return bad ? null : out;
+}
+
+function sanitizeSvgCss( raw: string, svgIdPrefix: string, isStyle: boolean ): string | null
+{
+    const s = cleanCss( raw, true );
+
+    if( !s || IMAGE_SET_RE.test( s ) || ( isStyle && ( DISALLOWED_AT_RULE_RE.test( s ) || UNSAFE_SVG_STYLE_RE.test( s ))))
+    {
+        return null;
+    }
+
+    return rewriteSvgUrls( s, svgIdPrefix );
+}
+
+function sanitizeSvgElement( rawSvg: string, svgIdPrefix = '' ): SVGSVGElement | null
+{
+    if( !rawSvg || typeof DOMParser === 'undefined' ){ return null }
+
+    const parser             = new DOMParser();
+    let root: Element | null = null;
+
+    try
+    {
+        const xmlSvg = rawSvg.replace( /^(\s*<svg\b)([^>]*)/i, ( _f, open: string, attrs: string ) =>
+            `${open}${attrs}${/\bxmlns\s*=/i.test( attrs ) ? '' : ` xmlns="${SVG_NS}"`}${/\bxlink:/i.test( rawSvg ) && !/\bxmlns:xlink\s*=/i.test( attrs ) ? ` xmlns:xlink="${XLINK_NS}"` : ''}`
+        );
+        const xmlDoc  = parser.parseFromString( xmlSvg, 'image/svg+xml' );
+        const xmlRoot = !xmlDoc.querySelector( 'parsererror' ) && xmlDoc.documentElement;
+        let cand: Element | null = xmlRoot && low( xmlRoot.tagName ) === 'svg' ? xmlRoot : null;
+
+        if( !cand )
+        {
+            try
+            {
+                cand = parser.parseFromString( rawSvg, 'text/html' ).body?.firstElementChild ?? null;
+            }
+            catch
+            {
+                cand = null;
+            }
+        }
+
+        if( cand && low( cand.tagName ) === 'svg' ){ root = cand }
+    }
+    catch
+    {
+        return null;
+    }
+
+    if( !root ){ return null }
+
+    const cloneAllowedNode = ( srcEl: Element ): SVGElement | null =>
+    {
+        const lowerTag     = low( srcEl.tagName );
+        const canonicalTag = CANONICAL_SVG_TAGS.get( lowerTag );
+
+        if( !canonicalTag ){ return null }
+
+        const cleanEl = document.createElementNS( SVG_NS, canonicalTag );
+
+        for( const attr of srcEl.attributes )
+        {
+            const lowerName = low( attr.name );
+            const val       = attr.value;
+
+            if( /^(?:on|xmlns(?::|$))/.test( lowerName )){ continue }
+
+            if( lowerName === 'id' )
+            {
+                const origId = val.trim();
+
+                if( isValidSvgId( origId )){ setAttr( cleanEl, 'id', `${svgIdPrefix}${origId}` ) }
+            }
+            else if( lowerName === 'href' || lowerName === 'xlink:href' )
+            {
+                const origId = parseSvgHashId( val );
+
+                if( origId )
+                {
+                    const rewritten = `#${svgIdPrefix}${origId}`;
+
+                    if( lowerName[ 0 ] === 'x' ){ cleanEl.setAttributeNS( XLINK_NS, lowerName, rewritten ) }
+                    else { setAttr( cleanEl, lowerName, rewritten ) }
+                }
+            }
+            else if( lowerName === 'style' )
+            {
+                const safeStyle = sanitizeSvgCss( val, svgIdPrefix, true );
+
+                if( safeStyle ){ setAttr( cleanEl, 'style', safeStyle ) }
+            }
+            else
+            {
+                const canonicalAttr = CANONICAL_SVG_ATTRS.get( lowerName );
+
+                if( canonicalAttr )
+                {
+                    const safeVal = SVG_URL_REF_ATTRS.has( lowerName ) ? sanitizeSvgCss( val, svgIdPrefix, false ) : val;
+
+                    if( safeVal !== null ){ setAttr( cleanEl, canonicalAttr, safeVal ) }
+                }
+            }
+        }
+
+        const allowText = SVG_TEXT_CONTAINER_TAGS.has( lowerTag );
+
+        for( const child of srcEl.childNodes )
+        {
+            if( child.nodeType === 1 )
+            {
+                const clonedChild = cloneAllowedNode( child as Element );
+
+                if( clonedChild ){ cleanEl.appendChild( clonedChild ) }
+            }
+            else if( allowText && child.nodeType === 3 && child.textContent )
+            {
+                cleanEl.appendChild( document.createTextNode( child.textContent ));
+            }
+        }
+
+        return cleanEl;
+    };
+
+    return cloneAllowedNode( root ) as SVGSVGElement | null;
+}
+
+function findDirectChildByDataAttr( parent: HTMLElement, attrName: string ): HTMLElement | null
+{
+    for( const child of parent.children )
+    {
+        if( getAttr( child, attrName ) === '1' ){ return child as HTMLElement }
+    }
+
+    return null;
+}
+
+function syncChildSpan( parent: HTMLElement, attr: string, keep: boolean, prepend = true ): HTMLElement | null
+{
+    let child = findDirectChildByDataAttr( parent, attr );
+
+    if( !keep )
+    {
+        child?.remove();
+
+        return null;
+    }
+
+    if( !child )
+    {
+        child = mkEl( 'span', { [ attr ] : '1' });
+
+        if( prepend ){ parent.prepend( child ) }
+        else { parent.append( child ) }
+    }
+
+    return child;
+}
+
+const shiftReplayEvent = ( ev: ReplayEvent, deltaMs: number ): ReplayEvent =>
+    deltaMs === 0 ? ev : { ...ev, timestamp : max( 0, ev.timestamp + deltaMs ) };
+
+function isBinaryReplayInput( item: unknown ): item is ReplayBinaryInput
+{
+    const c = item as { size? : unknown, type? : unknown, slice? : unknown } | null;
+
+    return Boolean(
+        c && typeof c === 'object' && (
+            ArrayBuffer.isView( c )
+            || /^\[object (?:ArrayBuffer|Blob|File)\]$/.test( Object.prototype.toString.call( c ))
+            || ( typeof c.size === 'number' && typeof c.type === 'string' && typeof c.slice === 'function' )
+        )
+    );
+}
+
+const prepareFrameInputs = (
+    input: ReplayFrameInput | ReadonlyArray<ReplayFrameInput>
+): readonly [ ReplayFrameInput[], boolean ] =>
+{
+    const items = isArr( input ) ? [ ...( input as ReadonlyArray<ReplayFrameInput> ) ] : [ input as ReplayFrameInput ];
+
+    return [ items, items.some( isBinaryReplayInput ) ];
+};
+
+const parseSyncFrames = ( items: readonly ReplayFrameInput[]): ReplayRecording[] =>
+    items.map(( item ) => parseReplayRecordingInput( item as ReplayRecording | string ));
+
+function sortReplayFrameBatch( frames: readonly ReplayRecording[]): ReplayRecording[]
+{
+    const out = [ ...frames ];
+
+    for( let s = 0; s < out.length; )
+    {
+        let e = s + 1;
+
+        while( e < out.length && out[ e ]!.sid === out[ s ]!.sid ){ e++ }
+
+        const idx: number[] = [];
+
+        for( let i = s; i < e; i++ )
+        {
+            if( out[ i ]!.fn !== undefined ){ idx.push( i ) }
+        }
+
+        if( idx.length > 1 )
+        {
+            const sorted = idx.map(( i ) => out[ i ]! ).sort(( a, b ) => ( a.fn! - b.fn! ) || (( a.so ?? 0 ) - ( b.so ?? 0 )));
+            idx.forEach(( pos, k ) =>
+            {
+                out[ pos ] = sorted[ k ]!;
+            });
+        }
+
+        s = e;
+    }
+
+    return out;
+}
+
+function findNeighborOrder( start: Element | null, prev: boolean, fallback: number ): number
+{
+    for( let cur = start; cur; cur = prev ? cur.previousElementSibling : cur.nextElementSibling )
+    {
+        if( cur instanceof HTMLElement && cur.dataset.boxOrder !== undefined )
+        {
+            return Number( cur.dataset.boxOrder );
+        }
+    }
+
+    return fallback;
+}
+
+const fmtPinSec = ( ms: number ): string => `${( ms / 1000 ).toFixed( 2 )}s`;
+
+function callCb<A extends unknown[]>( cb: (( ...args: A ) => void ) | undefined, ...args: A ): void
+{
+    if( !cb ){ return }
+
+    try
+    {
+        cb( ...args );
+    }
+    catch
+    {
+    }
+}
+
+function createPlayerCore(
+    container: HTMLElement,
+    recording: ReplayFrameInput | ReadonlyArray<ReplayFrameInput>,
+    options: ReplayPlayerOptions
+): PlayerCore
+{
+    const stageUid           = `rs-${++nextStageInstanceCounter}`;
+    const stageSel           = `[data-replay-stage="${stageUid}"]`;
+    const chromeCss          = CHROME_CSS.replace( /@/g, `[data-rp="${stageUid}"]` ).replace( /\?/g, stageSel );
+    let speed                = options.speed !== undefined && options.speed !== 0 ? clampPlaybackSpeed( options.speed ) : 1;
+    const loop               = Boolean( options.loop );
+    const showControls       = options.controls !== false;
+    let scaleMode            = options.scaleMode || 'fit';
+    const stageLeadPx        = max( 0, options.viewportMarginPx ?? 0 );
+    const assetBaseUrl       = options.assetBaseUrl?.trim() || undefined;
+    const allowRelUrl        = Boolean( assetBaseUrl );
+    const imgUrlOpts: ResolveAssetUrlOptions = { allowRelative : allowRelUrl, allowBlobAndFile : false, allowFragment : false };
+    const cssUrlOpts: ResolveAssetUrlOptions = { allowRelative : allowRelUrl, allowBlobAndFile : false };
+    const requestedFlawReel  = Boolean( options.flawReel );
+    let flawReel             = requestedFlawReel;
+    const onTick             = options.onTick;
+    const onError            = options.onError;
+    const onFlaw             = options.onFlaw;
+    const onStateChange      = options.onStateChange;
+    const onFullscreenChange = options.onFullscreenChange;
+
+    let destroyed            = false;
+    let playing              = false;
+    let isFullscreen         = false;
+    let includeStartEdge     = false;
+    let currentTimeMs        = 0;
+    let durationMs           = 0;
+    let lastFrameWall        = 0;
+    let rafId: number | null = null;
+    let viewportW            = 1024;
+    let viewportH            = 768;
+    let cachedFrameW         = 0;
+    let cachedFrameH         = 0;
+
+    const decodeContext: ReplayDecodeContext = createReplayDecodeContext();
+    let hasStandalonePreview   = false;
+    let flawReelTouched        = false;
+    let ingestEpoch            = 0;
+    let pendingAsyncOps        = 0;
+    let constructorError: unknown = null;
+    let ingestChain: Promise<void>  = Promise.resolve();
+    let readyPromise: Promise<void> = Promise.resolve();
+
+    let baseSessionOffsetMs: number | null = null;
+    const styleSharedClasses = new Map<number, string>();
+    const effectiveStyles    = new Map<number, VisualStyleRecord>();
+
+    const getEffectiveStyle = ( styleId: number ): VisualStyleRecord =>
+    {
+        if( styleId <= 0 ){ return {} }
+
+        let resolved = effectiveStyles.get( styleId );
+
+        if( resolved === undefined )
+        {
+            resolved = resolveEffectiveStyleRecord( styleId, mergedStyles );
+            effectiveStyles.set( styleId, resolved );
+        }
+
+        return resolved;
+    };
+
+    let mergedEvents: ReplayEvent[]                     = [];
+    let mergedStyles: Record<number, VisualStyleRecord> = {};
+    let rootStyleTimeline: Array<[ number, string ]>    = [];
+    let renderedRootDecls: string | null                = null;
+    let scopedSheetHead                                 = '';
+    let scopedSheetTail                                 = '';
+    let stylesDirty                                     = true;
+    const mergedFontRules                               = new Set<string>();
+    let headFontStyleEl: HTMLStyleElement | null        = null;
+    let renderedHeadFontCss                             = '';
+
+    let stateFolder = new StateFolder([]);
+    let hasState    = false;
+    let flawPins: Array<ReplayErrorEvent | ReplayFlawEvent> = [];
+    let flawWindows: FlawReelWindow[] = [];
+
+    const boxElements      = new Map<number, HTMLElement>();
+    const boxSvgCache      = new Map<number, string>();
+    const boxCoordOffsets  = new Map<number, readonly [ number, number ]>();
+    const renderedBoxCache = new Map<number, RenderedBoxCacheTuple>();
+    const boxScrollCache   = new Map<number, ScrollWriteTuple>();
+    const brokenImageKeys  = new Set<string>();
+    let animatedBoxIds     = new Set<number>();
+    const waapiHandles     = new Map<number, Map<string, Animation>>();
+    const activeRipples    = new Set<() => void>();
+    let lastFlawRingSignature = '';
+
+    const hostEl           = mkEl( 'div', { 'data-replay-player-host' : '1', 'data-replay-ignore' : 'true' });
+    const shadowRoot       = hostEl.attachShadow({ mode : 'open', delegatesFocus : true });
+    const playerRootEl     = mkEl( 'div', { 'data-rp' : stageUid, class : 'pa' });
+    const scopedStyleEl    = mkEl( 'style', { 'data-replay-scoped-styles' : '1' });
+    const stageFrameEl     = mkEl( 'div', { class : 'c0' });
+    const stageWrapEl      = mkEl( 'div', { 'data-replay-stage-wrap' : '1' });
+    const viewportEl       = mkEl( 'div', { 'data-replay-stage' : stageUid });
+    const docCanvasEl      = mkEl( 'div', { class : 'c1' });
+    const fixedCanvasEl    = mkEl( 'div', { class : 'c1' });
+    const flawRingsLayerEl = mkEl( 'div', { class : 'c1 c2' });
+    const cursorEl         = mkEl( 'div', { class : 'c3' });
+    const errorBannerEl    = mkEl( 'div', { 'data-replay-banner' : '1' });
+
+    hostEl.style.cssText        = 'display:block;width:100%;height:100%';
+    scopedStyleEl.textContent   = chromeCss;
+    errorBannerEl.style.display = 'none';
+
+    let timelinePinsHostEl : HTMLElement | null = null;
+    let playBtnEl          : HTMLButtonElement | null = null;
+    let prevFlawBtnEl      : HTMLButtonElement | null = null;
+    let flawReelBtnEl      : HTMLButtonElement | null = null;
+    let nextFlawBtnEl      : HTMLButtonElement | null = null;
+    let scaleBtnEl         : HTMLButtonElement | null = null;
+    let speedSelectEl      : HTMLSelectElement | null = null;
+    let fullscreenBtnEl    : HTMLButtonElement | null = null;
+    let scrubberEl         : HTMLInputElement | null = null;
+    let timeLabelEl        : HTMLElement | null = null;
+    let resizeObserver     : ResizeObserver | null = null;
+
+    const stopRaf = (): void =>
+    {
+        if( rafId !== null )
+        {
+            cancelAnimationFrame( rafId );
+            rafId = null;
+        }
+    };
+
+    const emitTick = (): void => callCb( onTick, currentTimeMs, durationMs );
+
+    const cancelWaapiHandle = ( handle: Animation ): void =>
+    {
+        try
+        {
+            handle.cancel();
+        }
+        catch
+        {
+        }
+    };
+
+    const cancelWaapiForBox = ( boxId: number ): void =>
+    {
+        const handles = waapiHandles.get( boxId );
+
+        if( !handles ){ return }
+
+        for( const handle of handles.values()){ cancelWaapiHandle( handle ) }
+
+        waapiHandles.delete( boxId );
+    };
+
+    const cancelAllWaapiHandles = (): void =>
+    {
+        for( const id of Array.from( waapiHandles.keys())){ cancelWaapiForBox( id ) }
+    };
+
+    const clearClickRipples = (): void =>
+    {
+        for( const cleanup of Array.from( activeRipples )){ cleanup() }
+    };
+
+    const clearStageBoxes = (): void =>
+    {
+        cancelAllWaapiHandles();
+        clearClickRipples();
+        docCanvasEl.replaceChildren();
+        fixedCanvasEl.replaceChildren();
+        flawRingsLayerEl.replaceChildren();
+        lastFlawRingSignature = '';
+        boxElements.clear();
+        boxSvgCache.clear();
+        boxCoordOffsets.clear();
+        renderedBoxCache.clear();
+        boxScrollCache.clear();
+        animatedBoxIds.clear();
+        hasState                    = false;
+        errorBannerEl.style.display = 'none';
+        errorBannerEl.textContent   = '';
+    };
+
+    const syncHeadFonts = (): void =>
+    {
+        const css = !destroyed && mergedFontRules.size > 0 ? [ ...mergedFontRules ].join( '\n' ) : '';
+
+        if( !css )
+        {
+            headFontStyleEl?.remove();
+            headFontStyleEl     = null;
+            renderedHeadFontCss = '';
+
+            return;
+        }
+
+        if( css === renderedHeadFontCss && headFontStyleEl?.isConnected ){ return }
+
+        if( !headFontStyleEl )
+        {
+            headFontStyleEl = mkEl( 'style', { 'data-replay-fonts' : stageUid, 'data-replay-ignore' : 'true' });
+        }
+
+        headFontStyleEl.textContent = css;
+        renderedHeadFontCss         = css;
+
+        if( !headFontStyleEl.isConnected ){ document.head?.appendChild( headFontStyleEl ) }
+    };
+
+    const resetStageAndTimeline = ( clearBroken: boolean ): void =>
+    {
+        mergedEvents         = [];
+        mergedStyles         = {};
+        rootStyleTimeline    = [];
+        stylesDirty          = true;
+        mergedFontRules.clear();
+        syncHeadFonts();
+        styleSharedClasses.clear();
+        effectiveStyles.clear();
+        baseSessionOffsetMs  = null;
+        durationMs           = 0;
+        hasStandalonePreview = false;
+        clearStageBoxes();
+
+        if( clearBroken )
+        {
+            brokenImageKeys.clear();
+            currentTimeMs = 0;
+        }
+    };
+
+    const syncPauseAttr = (): void => toggleCls( playerRootEl, 'pa', !playing );
+
+    const edgeFlawMs = ( first: boolean ): number =>
+        first ? flawWindows[ 0 ]!.startMs : flawWindows[ flawWindows.length - 1 ]!.endMs;
+
+    const findContainingFlawWindow = ( timeMs: number ): FlawReelWindow | undefined =>
+        flawWindows.find(( win ) => timeMs >= win.startMs && timeMs <= win.endMs );
+
+    const resolveInitialFlawReelTime = ( fromMs: number ): number =>
+    {
+        if( !flawWindows.length ){ return fromMs }
+
+        const fwd  = speed >= 0;
+        const pred = ( w: FlawReelWindow ): boolean => fwd ? w.startMs >= fromMs : w.endMs <= fromMs;
+        const hit  = fwd ? flawWindows.find( pred ) : flawWindows.findLast( pred );
+
+        return hit ? ( fwd ? hit.startMs : hit.endMs ) : edgeFlawMs( fwd );
+    };
+
+    const updateScale = (): void =>
+    {
+        const actual = scaleMode === 'actual';
+
+        stageWrapEl.style.overflow = actual ? 'auto' : 'hidden';
+        toggleCls( viewportEl, 'ac', actual );
+        viewportEl.style.width  = `${viewportW}px`;
+        viewportEl.style.height = `${viewportH}px`;
+
+        if( actual )
+        {
+            viewportEl.style.transform = 'none';
+
+            return;
+        }
+
+        let fw = cachedFrameW;
+        let fh = cachedFrameH;
+
+        if( fw <= 0 || fh <= 0 )
+        {
+            const frameRect = stageFrameEl.getBoundingClientRect();
+            fw              = frameRect.width;
+            fh              = frameRect.height;
+
+            if( resizeObserver && fw > 0 && fh > 0 )
+            {
+                cachedFrameW = fw;
+                cachedFrameH = fh;
+            }
+        }
+
+        if( fw <= 0 || fh <= 0 )
+        {
+            viewportEl.style.transform = 'translate(-50%, -50%) scale(1)';
+
+            return;
+        }
+
+        const scale = min(
+            1,
+            max( 80, fw - 20 ) / max( 1, viewportW ),
+            max( 80, fh - 20 ) / max( 1, viewportH )
+        );
+
+        viewportEl.style.transform = `translate(-50%, -50%) scale(${scale.toFixed( 4 )})`;
+    };
+
+    const updateControlsUI = (): void =>
+    {
+        if( playBtnEl ){ playBtnEl.textContent = playing ? '⏸ Pause' : '▶ Play' }
+
+        const pinCount = flawPins.length;
+        const noPins   = pinCount === 0;
+
+        if( flawReelBtnEl )
+        {
+            flawReelBtnEl.disabled    = noPins;
+            flawReelBtnEl.textContent = noPins ? 'Flaw-Reel (0 flaws)' : `⚡ Flaw-Reel (${pinCount})`;
+            toggleCls( flawReelBtnEl, 'on', !noPins && flawReel );
+        }
+
+        if( prevFlawBtnEl ){ prevFlawBtnEl.disabled = noPins }
+
+        if( nextFlawBtnEl ){ nextFlawBtnEl.disabled = noPins }
+
+        if( scaleBtnEl )
+        {
+            scaleBtnEl.textContent = scaleMode === 'fit' ? 'Fit' : '1:1 Actual';
+            toggleCls( scaleBtnEl, 'on', scaleMode === 'actual' );
+        }
+
+        if( speedSelectEl )
+        {
+            const speedStr = String( speed );
+
+            if( speedSelectEl.value !== speedStr ){ speedSelectEl.value = speedStr }
+        }
+
+        if( fullscreenBtnEl )
+        {
+            fullscreenBtnEl.textContent = isFullscreen ? '✕ Exit Fullscreen' : '⛶ Fullscreen';
+        }
+
+        if( scrubberEl )
+        {
+            scrubberEl.max   = String( max( 1, durationMs ));
+            scrubberEl.value = String( round( currentTimeMs ));
+        }
+
+        if( timeLabelEl )
+        {
+            timeLabelEl.textContent = `${( currentTimeMs / 1000 ).toFixed( 1 )}s / ${( durationMs / 1000 ).toFixed( 1 )}s`;
+        }
+    };
+
+    const shouldRenderAsPlaceholder = ( box: VisualBox ): readonly [ boolean, string ] =>
+    {
+        if( box.placeholderLabel && !box.src ){ return [ true, '' ] }
+
+        if( low( box.tag ) === 'img' )
+        {
+            const resolved = box.src ? resolveAssetUrl( box.src, assetBaseUrl, imgUrlOpts ) : '';
+
+            return ( !resolved || brokenImageKeys.has( `${box.id}::${resolved}` )) ? [ true, '' ] : [ false, resolved ];
+        }
+
+        return [ false, '' ];
+    };
+
+    const expectedDomTagForBox = ( box: VisualBox, asPlaceholder: boolean ): string =>
+    {
+        if( asPlaceholder ){ return 'div' }
+
+        const rawTag = low( box.tag );
+
+        return SAFE_STAGE_TAGS.has( rawTag ) ? rawTag : 'div';
+    };
+
+    const applyBoxStateToElement = (
+        el: HTMLElement,
+        box: VisualBox,
+        asPlaceholder: boolean,
+        resolvedImgSrc: string,
+        hoveredSet: Set<number>
+    ): void =>
+    {
+        el.dataset.boxId    = String( box.id );
+        el.dataset.boxOrder = String( box.order );
+        el.dataset.styleId  = String( box.styleId );
+        toggleAttr( el, 'data-hover-style-id', box.hoverStyleId !== undefined, String( box.hoverStyleId ));
+
+        const desiredClass = styleSharedClasses.get( box.styleId ) ?? '';
+
+        if( el.className !== desiredClass ){ el.className = desiredClass }
+
+        toggleAttr( el, 'data-replay-hover', hoveredSet.has( box.id ), 'true' );
+        setBoxPos( el, box.x, box.y, box.w, box.h );
+
+        if( asPlaceholder )
+        {
+            const labelText = box.placeholderLabel || `${box.tag.toUpperCase()} ${round( box.w )}×${round( box.h )}`;
+
+            if( el.textContent !== labelText ){ el.textContent = labelText }
+
+            return;
+        }
+
+        el.style.overflow = hasBoxClip( box ) ? 'hidden' : '';
+
+        const domTag = low( el.tagName );
+
+        if( domTag === 'input' || domTag === 'textarea' )
+        {
+            const inputEl = el as HTMLInputElement;
+            const val     = box.value ?? '';
+
+            if( domTag === 'input' )
+            {
+                const rawType  = low( box.inputType || 'text' );
+                const isCheck  = rawType === 'checkbox' || rawType === 'radio';
+                const safeType = /^(?:password|file|submit|image|reset|button|hidden)$/.test( rawType )
+                    || ( !isCheck && val.includes( '•' ))
+                    ? 'text'
+                    : rawType;
+
+                if( inputEl.type !== safeType )
+                {
+                    try
+                    {
+                        inputEl.type = safeType;
+                    }
+                    catch
+                    {
+                        inputEl.type = 'text';
+                    }
+                }
+
+                inputEl.checked = Boolean( box.checked );
+                inputEl.value   = val;
+
+                if( val && !isCheck && inputEl.value !== val )
+                {
+                    inputEl.type  = 'text';
+                    inputEl.value = val;
+                }
+            }
+            else
+            {
+                inputEl.value = val;
+            }
+
+            inputEl.placeholder = box.placeholder ?? '';
+            inputEl.disabled    = Boolean( box.disabled );
+
+            return;
+        }
+
+        if( domTag === 'select' )
+        {
+            const selectEl    = el as HTMLSelectElement;
+            selectEl.disabled = true;
+            const label       = box.value ?? '';
+            let opt           = selectEl.options[ 0 ];
+
+            if( !opt )
+            {
+                opt          = mkEl( 'option' );
+                opt.selected = true;
+                selectEl.replaceChildren( opt );
+            }
+
+            if( opt.textContent !== label ){ opt.textContent = label }
+
+            return;
+        }
+
+        if( domTag === 'img' )
+        {
+            if( resolvedImgSrc && getAttr( el, 'src' ) !== resolvedImgSrc )
+            {
+                setAttr( el, 'src', resolvedImgSrc );
+            }
+
+            return;
+        }
+
+        if( box.svg )
+        {
+            if( boxSvgCache.get( box.id ) !== box.svg || !findDirectChildByDataAttr( el, ATTR_SVG ))
+            {
+                boxSvgCache.set( box.id, box.svg );
+                const cleanSvg = sanitizeSvgElement( box.svg, `replay-svg-${stageUid}-${box.id}-` );
+                syncChildSpan( el, ATTR_SVG, Boolean( cleanSvg ))?.replaceChildren( cleanSvg! );
+            }
+        }
+        else
+        {
+            syncChildSpan( el, ATTR_SVG, false );
+            boxSvgCache.delete( box.id );
+        }
+
+        const textSpan = syncChildSpan( el, ATTR_TEXT, Boolean( box.text ));
+
+        if( textSpan && textSpan.textContent !== box.text ){ textSpan.textContent = box.text! }
+    };
+
+    const createElementForBox = ( box: VisualBox, asPlaceholder: boolean, resolvedImgSrc: string ): HTMLElement =>
+    {
+        const domTag = expectedDomTagForBox( box, asPlaceholder );
+        const el     = document.createElement( domTag );
+
+        if( asPlaceholder )
+        {
+            setAttr( el, ATTR_PH, '1' );
+
+            return el;
+        }
+
+        if( domTag === 'a' || domTag === 'button' || domTag === 'input' || domTag === 'textarea' || domTag === 'select' )
+        {
+            el.tabIndex = -1;
+
+            if( domTag === 'button' ){ ( el as HTMLButtonElement ).type = 'button' }
+            else if( domTag === 'select' ){ ( el as HTMLSelectElement ).disabled = true }
+            else if( domTag !== 'a' ){ ( el as HTMLInputElement ).readOnly = true }
+        }
+        else if( domTag === 'img' && resolvedImgSrc )
+        {
+            const loadEpoch = ingestEpoch;
+            el.addEventListener( 'error', () =>
+            {
+                if( destroyed || loadEpoch !== ingestEpoch || boxElements.get( box.id ) !== el ){ return }
+
+                brokenImageKeys.add( `${box.id}::${getAttr( el, 'src' ) || resolvedImgSrc}` );
+
+                if( hasState ){ reconcileAtTime( currentTimeMs ) }
+            });
+        }
+
+        return el;
+    };
+
+    const syncWaapiAnimation = (
+        el: HTMLElement,
+        anim: ReplayAnimationEvent,
+        animKey: string,
+        targetTimeMs: number
+    ): void =>
+    {
+        const isCyclic = anim.periodMs !== undefined && anim.periodMs > 0;
+        const localMs  = clamp( targetTimeMs - anim.timestamp, 0, anim.duration );
+        let handles    = waapiHandles.get( anim.targetId );
+        let handle     = handles?.get( animKey );
+
+        try
+        {
+            if( !handle )
+            {
+                const waapiFrames: Keyframe[] = anim.keyframes.map(( kf ) =>
+                {
+                    const frame: Keyframe = { offset : kf.offset };
+                    const op  = sanitizeStyleValue( kf.opacity );
+                    const tf  = sanitizeStyleValue( kf.transform );
+                    const bg  = sanitizeStyleValue( kf.bg );
+                    const col = sanitizeStyleValue( kf.color );
+                    const flt = sanitizeStyleValue( kf.filter );
+                    const shd = sanitizeStyleValue( kf.shadow );
+
+                    if( op ){ frame.opacity = op }
+
+                    if( tf ){ frame.transform = tf }
+
+                    if( bg ){ frame.backgroundColor = bg }
+
+                    if( col ){ frame.color = col }
+
+                    if( flt ){ frame.filter = flt }
+
+                    if( shd ){ frame.boxShadow = shd }
+
+                    return frame;
+                });
+
+                const safeEasing                           = sanitizeStyleValue( anim.easing ) || 'linear';
+                const baseTiming: KeyframeAnimationOptions = { easing : safeEasing, fill : 'both' };
+                const timing: KeyframeAnimationOptions     = isCyclic
+                    ? {
+                        ...baseTiming,
+                        duration       : anim.periodMs!,
+                        iterations     : max( 0, anim.duration / anim.periodMs! ),
+                        iterationStart : ( anim.phaseOffsetMs ?? 0 ) / anim.periodMs!,
+                        direction      : anim.alternate ? 'alternate' : 'normal'
+                    }
+                    : { ...baseTiming, duration : anim.duration };
+
+                handle = el.animate( waapiFrames, timing );
+
+                if( !handles )
+                {
+                    handles = new Map<string, Animation>();
+                    waapiHandles.set( anim.targetId, handles );
+                }
+
+                handles.set( animKey, handle );
+            }
+
+            handle.playbackRate = speed;
+            handle.currentTime  = localMs;
+        }
+        catch
+        {
+            handles?.delete( animKey );
+
+            if( handles && handles.size === 0 ){ waapiHandles.delete( anim.targetId ) }
+        }
+    };
+
+    const reconcileAtTime = ( targetTimeMs: number ): void =>
+    {
+        if( destroyed ){ return }
+
+        const state = stateFolder.seek( targetTimeMs );
+        hasState    = true;
+
+        if( state.viewportW > 0 && state.viewportH > 0 )
+        {
+            viewportW = state.viewportW;
+            viewportH = state.viewportH;
+        }
+
+        viewportEl.style.width           = `${viewportW}px`;
+        viewportEl.style.height          = `${viewportH}px`;
+        viewportEl.style.backgroundColor = sanitizeStyleValue( state.background, false ) || '#ffffff';
+        docCanvasEl.style.transform      = `translate3d(${-state.scrollX}px, ${-state.scrollY}px, 0)`;
+        syncRootStyleRule( targetTimeMs );
+
+        const hoveredSet     = new Set<number>( state.hoveredIds );
+        const rectMemo       = new Map<number, BoxRectTuple>();
+        const localGeoMemo   = new Map<number, BoxRectTuple>();
+        const selfHiddenMemo = new Map<number, boolean>();
+        const warpedIds      = new Set<number>();
+        const underWarpIds   = new Set<number>();
+        const animsByTarget  = new Map<number, ReplayAnimationEvent[]>();
+
+        for( const anim of state.activeAnimations )
+        {
+            const list = animsByTarget.get( anim.targetId );
+
+            if( list ){ list.push( anim ) }
+            else { animsByTarget.set( anim.targetId, [ anim ]) }
+        }
+
+        const walkAnc = ( startBox: VisualBox, stop: ( anc: VisualBox ) => boolean, maxDepth = Infinity ): boolean =>
+        {
+            const visited = new Set<number>([ startBox.id ]);
+            let pid       = startBox.parentId;
+            let d         = 0;
+
+            while( pid !== undefined && !visited.has( pid ) && d++ < maxDepth )
+            {
+                visited.add( pid );
+                const anc = state.boxes.get( pid );
+
+                if( !anc ){ break }
+
+                if( stop( anc )){ return true }
+
+                pid = anc.parentId;
+            }
+
+            return false;
+        };
+
+        const resolveActiveStyle = ( box: VisualBox ): VisualStyleRecord =>
+            ( hoveredSet.has( box.id ) && box.hoverStyleId !== undefined )
+                ? getEffectiveStyle( box.hoverStyleId )
+                : getEffectiveStyle( box.styleId );
+
+        const resolveLocalGeo = ( targetBox: VisualBox ): BoxRectTuple =>
+        {
+            const cached = localGeoMemo.get( targetBox.id );
+
+            if( cached !== undefined ){ return cached }
+
+            let bx = targetBox.x;
+            let by = targetBox.y;
+            let bw = targetBox.w;
+            let bh = targetBox.h;
+            let tf : string | undefined;
+
+            for( const anim of animsByTarget.get( targetBox.id ) ?? [])
+            {
+                const kf = interpolateAnimationKeyframeAt( anim, targetTimeMs );
+                bx       = kf.x ?? bx;
+                by       = kf.y ?? by;
+                bw       = kf.w ?? bw;
+                bh       = kf.h ?? bh;
+                tf       = kf.transform ?? tf;
+            }
+
+            const effTf = tf ?? resolveActiveStyle( targetBox ).transform;
+
+            if( effTf && isWarpingTransform( effTf )){ warpedIds.add( targetBox.id ) }
+
+            if( effTf )
+            {
+                const [ tx, ty ] = parseTransformTranslateOffsets( effTf, bw, bh );
+                bx              += tx;
+                by              += ty;
+            }
+
+            const geo: BoxRectTuple = [ bx, by, bw, bh ];
+            localGeoMemo.set( targetBox.id, geo );
+
+            return geo;
+        };
+
+        const computeStageRect = ( box: VisualBox ): BoxRectTuple =>
+        {
+            const cached = rectMemo.get( box.id );
+
+            if( cached !== undefined ){ return cached }
+
+            const [ lx, ly, lw, lh ] = resolveLocalGeo( box );
+            let sx        = lx;
+            let sy        = ly;
+            let rootFixed = Boolean( box.fixed );
+
+            walkAnc( box, ( anc ) =>
+            {
+                const ancGeo = resolveLocalGeo( anc );
+                sx          += ancGeo[ 0 ] - ( anc.scrollLeft ?? 0 );
+                sy          += ancGeo[ 1 ] - ( anc.scrollTop ?? 0 );
+                rootFixed    = rootFixed || Boolean( anc.fixed );
+
+                if( warpedIds.has( anc.id )){ underWarpIds.add( box.id ) }
+
+                return false;
+            }, 64 );
+
+            if( !rootFixed )
+            {
+                sx -= state.scrollX;
+                sy -= state.scrollY;
+            }
+
+            const rect: BoxRectTuple = [ sx, sy, lw, lh ];
+            rectMemo.set( box.id, rect );
+
+            return rect;
+        };
+
+        const computeSelfHidden = ( box: VisualBox ): boolean =>
+        {
+            if( box.hidden ){ return true }
+
+            const activeStyle = resolveActiveStyle( box );
+
+            if( low(( activeStyle.display ?? '' ).trim()) === 'none' ){ return true }
+
+            const isZeroOp = ( v: string | undefined ): boolean => v !== undefined && parseFloat( v ) <= 0;
+            const effOp    = activeStyle.opacity;
+            let hasOpAnim  = false;
+            let anyNonZero = false;
+            let latestOp   : string | undefined;
+
+            for( const anim of animsByTarget.get( box.id ) ?? [])
+            {
+                for( const kf of anim.keyframes )
+                {
+                    if( kf.opacity !== undefined )
+                    {
+                        hasOpAnim  = true;
+                        anyNonZero = anyNonZero || !isZeroOp( kf.opacity );
+                    }
+                }
+
+                latestOp = interpolateAnimationKeyframeAt( anim, targetTimeMs ).opacity ?? latestOp;
+            }
+
+            if( hasOpAnim )
+            {
+                if( playing ){ return !( anyNonZero || !isZeroOp( effOp )) }
+
+                if( latestOp !== undefined ){ return isZeroOp( latestOp ) }
+            }
+
+            return isZeroOp( effOp );
+        };
+
+        const isSelfHidden = ( box: VisualBox ): boolean =>
+        {
+            const cached = selfHiddenMemo.get( box.id );
+
+            if( cached !== undefined ){ return cached }
+
+            const hidden = computeSelfHidden( box );
+            selfHiddenMemo.set( box.id, hidden );
+
+            return hidden;
+        };
+
+        const isVisible = ( box: VisualBox ): boolean =>
+        {
+            if( isSelfHidden( box )){ return false }
+
+            const [ rx, ry, rw, rh ] = computeStageRect( box );
+
+            if( rw <= 0 || rh <= 0 ){ return false }
+
+            // Local coordinates on or under a scale/rotate transform are not raw stage AABB coordinates
+            if( warpedIds.has( box.id ) || underWarpIds.has( box.id )){ return !walkAnc( box, isSelfHidden ) }
+
+            // Pre-mount lead only widens culling; the stage and scroller elements still clip what is painted
+            let [ cL, cR ]  = state.viewportW > 0 ? [ -stageLeadPx, state.viewportW + stageLeadPx ] : [ -Infinity, Infinity ];
+            let [ cT, cB ]  = state.viewportH > 0 ? [ -stageLeadPx, state.viewportH + stageLeadPx ] : [ -Infinity, Infinity ];
+            const outOfClip = (): boolean => rx + rw <= cL || rx >= cR || ry + rh <= cT || ry >= cB;
+
+            if( outOfClip()){ return false }
+
+            return !walkAnc( box, ( anc ) =>
+            {
+                if( isSelfHidden( anc )){ return true }
+
+                const ov = hasBoxClip( anc ) ? 'hidden' : low(( resolveActiveStyle( anc ).overflow ?? '' ).trim());
+
+                if( ov.length > 0 && ov !== 'visible' )
+                {
+                    const [ ax, ay, aw, ah ] = computeStageRect( anc );
+                    const m                  = hasBoxScroll( anc ) ? stageLeadPx : 0;
+                    cL = max( cL, ax - m );
+                    cT = max( cT, ay - m );
+                    cR = min( cR, ax + aw + m );
+                    cB = min( cB, ay + ah + m );
+
+                    return aw <= 0 || ah <= 0 || cR <= cL || cB <= cT || outOfClip();
+                }
+
+                return false;
+            });
+        };
+
+        const visibleIds = new Set<number>();
+
+        for( const [ id, box ] of state.boxes )
+        {
+            if( isVisible( box )){ visibleIds.add( id ) }
+        }
+
+        const detachVisibleKids = ( host: HTMLElement ): void =>
+        {
+            for( const c of Array.from( host.children ))
+            {
+                if( c instanceof HTMLElement && c.dataset.boxId !== undefined && visibleIds.has( Number( c.dataset.boxId )))
+                {
+                    c.remove();
+                }
+            }
+        };
+
+        for( const [ existingId, existingEl ] of Array.from( boxElements ))
+        {
+            if( !visibleIds.has( existingId ))
+            {
+                cancelWaapiForBox( existingId );
+                detachVisibleKids( existingEl );
+                existingEl.remove();
+                boxElements.delete( existingId );
+                boxSvgCache.delete( existingId );
+                boxCoordOffsets.delete( existingId );
+                renderedBoxCache.delete( existingId );
+                boxScrollCache.delete( existingId );
+                animatedBoxIds.delete( existingId );
+            }
+        }
+
+        const appliedIds = new Set<number>();
+
+        for( const id of visibleIds )
+        {
+            const box = state.boxes.get( id );
+
+            if( !box ){ continue }
+
+            const [ placeholder, resolvedImgSrc ] = shouldRenderAsPlaceholder( box );
+            const expectedTag                     = expectedDomTagForBox( box, placeholder );
+            let el                                = boxElements.get( id );
+
+            if( !el || low( el.tagName ) !== expectedTag || isPh( el ) !== placeholder )
+            {
+                const replacement = createElementForBox( box, placeholder, resolvedImgSrc );
+
+                if( el && el.parentNode )
+                {
+                    detachVisibleKids( el );
+                    el.parentNode.replaceChild( replacement, el );
+                }
+
+                cancelWaapiForBox( id );
+                boxSvgCache.delete( id );
+                boxCoordOffsets.delete( id );
+                renderedBoxCache.delete( id );
+                boxScrollCache.delete( id );
+                el = replacement;
+                boxElements.set( id, el );
+            }
+
+            const isHovered    = hoveredSet.has( id );
+            const desiredClass = styleSharedClasses.get( box.styleId ) ?? '';
+            const prevRendered = renderedBoxCache.get( id );
+
+            if(
+                !prevRendered ||
+                prevRendered[ 0 ] !== el ||
+                prevRendered[ 1 ] !== box ||
+                prevRendered[ 2 ] !== placeholder ||
+                prevRendered[ 3 ] !== resolvedImgSrc ||
+                prevRendered[ 4 ] !== isHovered ||
+                prevRendered[ 5 ] !== desiredClass ||
+                ( animatedBoxIds.has( id ) && !animsByTarget.has( id ))
+            )
+            {
+                applyBoxStateToElement( el, box, placeholder, resolvedImgSrc, hoveredSet );
+                renderedBoxCache.set( id, [ el, box, placeholder, resolvedImgSrc, isHovered, desiredClass ]);
+                appliedIds.add( id );
+            }
+        }
+
+        const pendingScrollWrites: PendingScrollTuple[] = [];
+        const movedEls                                  = new Set<Element>();
+
+        for( const id of visibleIds )
+        {
+            const box = state.boxes.get( id );
+            const el  = boxElements.get( id );
+
+            if( !box || !el ){ continue }
+
+            let localX                            = box.x;
+            let localY                            = box.y;
+            let effectiveFixed                    = Boolean( box.fixed );
+            let desiredParent: HTMLElement | null = null;
+
+            walkAnc( box, ( anc ) =>
+            {
+                const cand = visibleIds.has( anc.id ) ? boxElements.get( anc.id ) : undefined;
+
+                if(
+                    cand &&
+                    cand !== el &&
+                    !isPh( cand ) &&
+                    !VOID_STAGE_TAGS.has( low( cand.tagName )) &&
+                    ( el.parentNode === cand || !el.contains( cand ))
+                )
+                {
+                    desiredParent = cand;
+
+                    return true;
+                }
+
+                localX        += anc.x - ( anc.scrollLeft ?? 0 );
+                localY        += anc.y - ( anc.scrollTop ?? 0 );
+                effectiveFixed = effectiveFixed || Boolean( anc.fixed );
+
+                return false;
+            });
+
+            const parentEl      = desiredParent ?? ( effectiveFixed ? fixedCanvasEl : docCanvasEl );
+            const dx            = localX - box.x;
+            const dy            = localY - box.y;
+            const prevOffset    = boxCoordOffsets.get( id );
+            const offsetChanged = !prevOffset || prevOffset[ 0 ] !== dx || prevOffset[ 1 ] !== dy;
+            const didApplyBox   = appliedIds.has( id );
+
+            if( offsetChanged ){ boxCoordOffsets.set( id, [ dx, dy ]) }
+
+            if( dx !== 0 || dy !== 0 )
+            {
+                if( didApplyBox || offsetChanged ){ setBoxPos( el, localX, localY ) }
+            }
+            else if( !didApplyBox && offsetChanged )
+            {
+                setBoxPos( el, localX, localY );
+            }
+
+            if(
+                el.parentNode !== parentEl ||
+                findNeighborOrder( el.previousElementSibling, true, -Infinity ) > box.order ||
+                box.order > findNeighborOrder( el.nextElementSibling, false, Infinity )
+            )
+            {
+                let insertBeforeNode: Element | null = null;
+                let cursor: Element | null           = parentEl.lastElementChild;
+
+                while( cursor )
+                {
+                    if( cursor !== el && cursor instanceof HTMLElement )
+                    {
+                        const rawOrder = cursor.dataset.boxOrder;
+
+                        if( rawOrder === undefined )
+                        {
+                            if( getAttr( cursor, ATTR_SENTINEL ) === '1' )
+                            {
+                                insertBeforeNode = cursor;
+                            }
+                        }
+                        else if( Number( rawOrder ) > box.order )
+                        {
+                            insertBeforeNode = cursor;
+                        }
+                        else
+                        {
+                            break;
+                        }
+                    }
+
+                    cursor = cursor.previousElementSibling;
+                }
+
+                parentEl.insertBefore( el, insertBeforeNode );
+                boxScrollCache.delete( id );
+                movedEls.add( el );
+            }
+
+            if( !isPh( el ))
+            {
+                const sLeft     = box.scrollLeft ?? 0;
+                const sTop      = box.scrollTop ?? 0;
+                const hasScroll = hasBoxScroll( box );
+
+                if( didApplyBox )
+                {
+                    const sentinel = syncChildSpan( el, ATTR_SENTINEL, hasScroll, false );
+
+                    if( sentinel ){ setBoxPos( sentinel, sLeft + box.w, sTop + box.h ) }
+                }
+
+                const prevScroll = boxScrollCache.get( id );
+
+                if( hasScroll )
+                {
+                    if( !prevScroll || prevScroll[ 0 ] !== el || prevScroll[ 1 ] !== sLeft || prevScroll[ 2 ] !== sTop )
+                    {
+                        pendingScrollWrites.push([ id, el, sLeft, sTop ]);
+                    }
+                }
+                else if( prevScroll && ( prevScroll[ 1 ] !== 0 || prevScroll[ 2 ] !== 0 ))
+                {
+                    pendingScrollWrites.push([ id, el, 0, 0 ]);
+                }
+            }
+        }
+
+        // Browsers reset scroll offsets across a re-inserted subtree, including boxes whose cache hit was taken before the move
+        for( const [ cachedId, [ cachedEl ]] of movedEls.size > 0 ? Array.from( boxScrollCache ) : [])
+        {
+            let node: Element | null = cachedEl;
+
+            while( node && !movedEls.has( node )){ node = node.parentElement }
+
+            if( !node ){ continue }
+
+            boxScrollCache.delete( cachedId );
+            const cachedBox = state.boxes.get( cachedId );
+
+            if( cachedBox && hasBoxScroll( cachedBox ) && boxElements.get( cachedId ) === cachedEl )
+            {
+                pendingScrollWrites.push([ cachedId, cachedEl, cachedBox.scrollLeft ?? 0, cachedBox.scrollTop ?? 0 ]);
+            }
+        }
+
+        const nextAnimatedIds = new Set<number>();
+
+        for( const [ targetId, anims ] of animsByTarget )
+        {
+            const el = boxElements.get( targetId );
+
+            if( !el ){ continue }
+
+            nextAnimatedIds.add( targetId );
+
+            let kx  : number | undefined;
+            let ky  : number | undefined;
+            let kw  : number | undefined;
+            let kh  : number | undefined;
+            let op  = '';
+            let tf  = '';
+            let bg  = '';
+            let col = '';
+            let flt = '';
+            let shd = '';
+
+            for( const anim of anims )
+            {
+                const kf = interpolateAnimationKeyframeAt( anim, targetTimeMs );
+                kx       = kf.x ?? kx;
+                ky       = kf.y ?? ky;
+                kw       = kf.w ?? kw;
+                kh       = kf.h ?? kh;
+
+                if( kf.opacity !== undefined ){ op = sanitizeStyleValue( kf.opacity ) }
+
+                if( kf.transform !== undefined ){ tf = sanitizeStyleValue( kf.transform ) }
+
+                if( kf.bg !== undefined ){ bg = sanitizeStyleValue( kf.bg ) }
+
+                if( kf.color !== undefined ){ col = sanitizeStyleValue( kf.color ) }
+
+                if( kf.filter !== undefined ){ flt = sanitizeStyleValue( kf.filter ) }
+
+                if( kf.shadow !== undefined ){ shd = sanitizeStyleValue( kf.shadow ) }
+            }
+
+            const coordOffset = boxCoordOffsets.get( targetId );
+            setBoxPos(
+                el,
+                kx !== undefined ? kx + ( coordOffset?.[ 0 ] ?? 0 ) : undefined,
+                ky !== undefined ? ky + ( coordOffset?.[ 1 ] ?? 0 ) : undefined,
+                kw,
+                kh
+            );
+            setAnimStyles( el, op, tf, bg, col, flt, shd );
+
+            if( playing && typeof el.animate === 'function' )
+            {
+                const activeKeys = new Set<string>();
+                const keyCounts  = new Map<string, number>();
+
+                for( const anim of anims )
+                {
+                    const baseKey = `${anim.timestamp}:${anim.duration}:${anim.easing}:${anim.periodMs ?? 0}:${anim.phaseOffsetMs ?? 0}:${anim.alternate ? 1 : 0}:${anim.keyframes.map(( k ) => `${k.offset},${k.opacity ?? ''},${k.transform ?? ''},${k.bg ?? ''},${k.color ?? ''},${k.filter ?? ''},${k.shadow ?? ''}` ).join( ';' )}`;
+                    const dup     = keyCounts.get( baseKey ) ?? 0;
+                    keyCounts.set( baseKey, dup + 1 );
+                    const animKey = `${baseKey}#${dup}`;
+                    activeKeys.add( animKey );
+                    syncWaapiAnimation( el, anim, animKey, targetTimeMs );
+                }
+
+                const handles = waapiHandles.get( targetId );
+
+                if( handles )
+                {
+                    for( const [ key, handle ] of Array.from( handles ))
+                    {
+                        if( !activeKeys.has( key ))
+                        {
+                            cancelWaapiHandle( handle );
+                            handles.delete( key );
+                        }
+                    }
+
+                    if( handles.size === 0 ){ waapiHandles.delete( targetId ) }
+                }
+            }
+            else
+            {
+                cancelWaapiForBox( targetId );
+            }
+        }
+
+        for( const prevId of animatedBoxIds )
+        {
+            if( !nextAnimatedIds.has( prevId ))
+            {
+                cancelWaapiForBox( prevId );
+                const el = boxElements.get( prevId );
+
+                if( el ){ setAnimStyles( el ) }
+            }
+        }
+
+        animatedBoxIds           = nextAnimatedIds;
+        cursorEl.style.transform = state.pointerX !== null && state.pointerY !== null
+            ? `translate3d(${state.pointerX}px, ${state.pointerY}px, 0)`
+            : 'translate3d(-100px, -100px, 0)';
+
+        const nextRingSignature = state.activeFlaws.map(( f ) => `${f.priority}:${f.x},${f.y}` ).join( '|' );
+
+        if( nextRingSignature !== lastFlawRingSignature )
+        {
+            lastFlawRingSignature = nextRingSignature;
+            flawRingsLayerEl.replaceChildren();
+
+            for( const flaw of state.activeFlaws )
+            {
+                const ring = mkEl( 'div', { 'data-replay-flaw-ring' : flaw.priority });
+                setBoxPos( ring, flaw.x, flaw.y );
+                flawRingsLayerEl.appendChild( ring );
+            }
+        }
+
+        const latestErr  = state.activeErrors[ state.activeErrors.length - 1 ];
+        const latestFlaw = state.activeFlaws[ state.activeFlaws.length - 1 ];
+
+        if( !latestErr && !latestFlaw )
+        {
+            errorBannerEl.style.display = 'none';
+            errorBannerEl.textContent   = '';
+        }
+        else
+        {
+            errorBannerEl.style.display = 'block';
+
+            if( latestErr && ( !latestFlaw || latestErr.timestamp >= latestFlaw.timestamp ))
+            {
+                errorBannerEl.className   = '';
+                errorBannerEl.textContent = `⚠ [${latestErr.source}] ${latestErr.message}`;
+            }
+            else if( latestFlaw )
+            {
+                errorBannerEl.className   = latestFlaw.priority === REPLAY_FLAW_PRIORITY.HIGH ? 't1' : 't2';
+                errorBannerEl.textContent = `⚡ ${latestFlaw.kind === REPLAY_FLAW_KIND.REPEATED_NON_CLICKABLE ? `${latestFlaw.clickCount}× click on ${latestFlaw.selector ?? 'element'}` : `Dead ${latestFlaw.selector ?? 'control'}`}`;
+            }
+        }
+
+        for( const [ id, el, sLeft, sTop ] of pendingScrollWrites )
+        {
+            el.scrollLeft = sLeft;
+            el.scrollTop  = sTop;
+            boxScrollCache.set( id, [ el, sLeft, sTop ]);
+        }
+    };
+
+    const fireCrossedEvents = ( fromMs: number, toMs: number, forward: boolean ): void =>
+    {
+        const dir = forward ? 1 : -1;
+
+        if(( toMs - fromMs ) * dir <= 0 ){ return }
+
+        const len = mergedEvents.length;
+        let lo    = 0;
+        let hi    = len;
+
+        while( lo < hi )
+        {
+            const mid = ( lo + hi ) >>> 1;
+            const ts  = mergedEvents[ mid ]!.timestamp;
+
+            if( forward ? ts <= fromMs : ts < fromMs ){ lo = mid + 1 }
+            else { hi = mid }
+        }
+
+        for(
+            let idx = forward ? lo : lo - 1;
+            ( forward ? idx < len : idx >= 0 ) && !destroyed;
+            idx += dir
+        )
+        {
+            const ev = mergedEvents[ idx ]!;
+
+            if(( ev.timestamp - toMs ) * dir > 0 ){ break }
+
+            if( ev.type === T_ERR ){ callCb( onError, ev ) }
+            else if( ev.type === T_FLAW ){ callCb( onFlaw, ev ) }
+            else if( forward && ev.type === T_CLICK )
+            {
+                const ripple = mkEl( 'div', { 'data-replay-click-ripple' : '1' });
+                setBoxPos( ripple, ev.x, ev.y );
+                viewportEl.appendChild( ripple );
+
+                const raf = requestAnimationFrame(() =>
+                {
+                    if( !destroyed && activeRipples.has( cleanup ))
+                    {
+                        setAnimStyles( ripple, '0', 'scale(1.6)' );
+                    }
+                });
+                const timer   = setTimeout(() => cleanup(), 400 );
+                const cleanup = (): void =>
+                {
+                    cancelAnimationFrame( raf );
+                    clearTimeout( timer );
+                    activeRipples.delete( cleanup );
+                    ripple.remove();
+                };
+                activeRipples.add( cleanup );
+            }
+        }
+    };
+
+    const refreshView = (): void =>
+    {
+        reconcileAtTime( currentTimeMs );
+        updateScale();
+        updateControlsUI();
+    };
+
+    const commitPlaybackTime = ( timeMs: number, fireFromMs?: number, forward = true ): void =>
+    {
+        currentTimeMs = timeMs;
+        reconcileAtTime( timeMs );
+
+        if( fireFromMs !== undefined ){ fireCrossedEvents( fireFromMs, timeMs, forward ) }
+
+        updateControlsUI();
+        emitTick();
+    };
+
+    const seek = ( targetTimeMs: number ): void =>
+    {
+        if( destroyed ){ return }
+
+        currentTimeMs = clamp( targetTimeMs, 0, durationMs );
+        cancelAllWaapiHandles();
+        clearClickRipples();
+
+        if( playing ){ lastFrameWall = nowMs() }
+
+        refreshView();
+        emitTick();
+    };
+
+    const pause = (): void =>
+    {
+        if( destroyed || !playing ){ return }
+
+        playing = false;
+        stopRaf();
+        cancelAllWaapiHandles();
+        syncPauseAttr();
+
+        if( hasState ){ reconcileAtTime( currentTimeMs ) }
+
+        updateControlsUI();
+        callCb( onStateChange, false );
+    };
+
+    const scheduleFrame = (): void =>
+    {
+        if( destroyed || !playing ){ return }
+
+        rafId = requestAnimationFrame(( now ) =>
+        {
+            if( destroyed || !playing ){ return }
+
+            const prevTime = currentTimeMs;
+            const delta    = ( now - lastFrameWall ) * speed;
+            lastFrameWall  = now;
+            const fwd      = speed >= 0;
+            const fireFrom = includeStartEdge
+                ? ( fwd ? prevTime - 1 : prevTime + 1 )
+                : prevTime;
+            includeStartEdge = false;
+
+            if( flawReel && flawWindows.length > 0 )
+            {
+                const rawNext = prevTime + delta;
+                const currWin = findContainingFlawWindow( prevTime );
+
+                if( !currWin )
+                {
+                    commitPlaybackTime( resolveInitialFlawReelTime( prevTime ));
+                }
+                else
+                {
+                    const boundMs = fwd ? currWin.endMs : currWin.startMs;
+
+                    if( fwd ? rawNext <= boundMs : rawNext >= boundMs )
+                    {
+                        commitPlaybackTime( rawNext, fireFrom, fwd );
+                    }
+                    else
+                    {
+                        fireCrossedEvents( fireFrom, boundMs, fwd );
+                        const adjPred = ( cand: FlawReelWindow ): boolean => fwd ? cand.startMs > boundMs : cand.endMs < boundMs;
+                        const adjWin  = fwd ? flawWindows.find( adjPred ) : flawWindows.findLast( adjPred );
+
+                        if( adjWin )
+                        {
+                            commitPlaybackTime( fwd ? adjWin.startMs : adjWin.endMs );
+                        }
+                        else
+                        {
+                            commitPlaybackTime( boundMs );
+
+                            if( !loop || edgeFlawMs( false ) <= edgeFlawMs( true ))
+                            {
+                                pause();
+
+                                return;
+                            }
+
+                            currentTimeMs    = edgeFlawMs( fwd );
+                            includeStartEdge = fwd && currentTimeMs === 0;
+                            reconcileAtTime( currentTimeMs );
+                            lastFrameWall = nowMs();
+                        }
+                    }
+                }
+            }
+            else
+            {
+                const clampedNext = clamp( prevTime + delta, 0, durationMs );
+                commitPlaybackTime( clampedNext, fireFrom, fwd );
+
+                if( fwd ? clampedNext >= durationMs : clampedNext <= 0 )
+                {
+                    if( !loop || durationMs <= 0 )
+                    {
+                        pause();
+
+                        return;
+                    }
+
+                    seek( fwd ? 0 : durationMs );
+                    includeStartEdge = fwd ? currentTimeMs === 0 : currentTimeMs === durationMs;
+                    lastFrameWall    = nowMs();
+                }
+            }
+
+            scheduleFrame();
+        });
+    };
+
+    const play = (): void =>
+    {
+        if( destroyed || playing ){ return }
+
+        if( flawReel && flawWindows.length > 0 )
+        {
+            if( !findContainingFlawWindow( currentTimeMs ))
+            {
+                seek( resolveInitialFlawReelTime( currentTimeMs ));
+            }
+            else if( speed > 0 ? currentTimeMs >= edgeFlawMs( false ) : currentTimeMs <= edgeFlawMs( true ))
+            {
+                seek( edgeFlawMs( speed > 0 ));
+            }
+        }
+        else if( speed > 0 ? currentTimeMs >= durationMs : currentTimeMs <= 0 )
+        {
+            seek( speed > 0 ? 0 : durationMs );
+        }
+
+        if( destroyed ){ return }
+
+        playing          = true;
+        includeStartEdge = speed >= 0 ? currentTimeMs === 0 : ( durationMs > 0 && currentTimeMs === durationMs );
+        lastFrameWall    = nowMs();
+        syncPauseAttr();
+
+        if( hasState ){ reconcileAtTime( currentTimeMs ) }
+
+        updateControlsUI();
+        callCb( onStateChange, true );
+        scheduleFrame();
+    };
+
+    const setSpeed = ( rate: number ): void =>
+    {
+        if( destroyed ){ return }
+
+        if( rate === 0 )
+        {
+            pause();
+
+            return;
+        }
+
+        speed = clampPlaybackSpeed( rate );
+        cancelAllWaapiHandles();
+
+        if( playing && hasState )
+        {
+            lastFrameWall = nowMs();
+            reconcileAtTime( currentTimeMs );
+        }
+
+        updateControlsUI();
+    };
+
+    const setFlawReel = ( enabled: boolean ): void =>
+    {
+        if( destroyed ){ return }
+
+        flawReelTouched = true;
+        flawReel        = Boolean( enabled );
+
+        if( flawReel && flawWindows.length > 0 && !findContainingFlawWindow( currentTimeMs ))
+        {
+            seek( resolveInitialFlawReelTime( currentTimeMs ));
+        }
+
+        updateControlsUI();
+    };
+
+    const stepFlaw = ( forward: boolean ): ReplayErrorEvent | ReplayFlawEvent | null =>
+    {
+        if( destroyed || !flawPins.length ){ return null }
+
+        const pred   = ( pin: ReplayErrorEvent | ReplayFlawEvent ): boolean =>
+            forward ? pin.timestamp > currentTimeMs + 0.5 : pin.timestamp < currentTimeMs - 0.5;
+        const target = ( forward ? flawPins.find( pred ) : flawPins.findLast( pred ))
+            ?? flawPins[ forward ? 0 : flawPins.length - 1 ]!;
+        seek( target.timestamp );
+
+        return target;
+    };
+
+    const setScaleMode = ( mode: 'fit' | 'actual' ): void =>
+    {
+        if( destroyed ){ return }
+
+        scaleMode = mode;
+        updateScale();
+        updateControlsUI();
+    };
+
+    const setFullscreen = ( enabled: boolean ): void =>
+    {
+        if( destroyed ){ return }
+
+        isFullscreen = enabled;
+        cachedFrameW = 0;
+        cachedFrameH = 0;
+        toggleCls( playerRootEl, 'fs', enabled );
+        updateScale();
+        updateControlsUI();
+        callCb( onFullscreenChange, enabled );
+    };
+
+    const rebuildStateFolderAndPins = (): void =>
+    {
+        stateFolder     = new StateFolder( mergedEvents );
+        const boxesById = new Map<number, VisualBox>();
+
+        for( const ev of mergedEvents )
+        {
+            if( ev.type === T_SNAP || ev.type === T_PATCH )
+            {
+                for( const box of ( ev.type === T_SNAP ? ev.boxes : ev.upserts ))
+                {
+                    boxesById.set( box.id, box );
+                }
+            }
+        }
+
+        const nextFlawPins: Array<ReplayErrorEvent | ReplayFlawEvent> = [];
+        const pins: Array<[ string, number, number, string ]> = [];
+
+        let burstTarget = -1;
+        let burstLastTs = 0;
+        let burstPin: [ string, number, number, string ] | null = null;
+        let burstHasSel = false;
+
+        for( const ev of mergedEvents )
+        {
+            const tsText = fmtPinSec( ev.timestamp );
+
+            if( ev.type === T_ERR )
+            {
+                nextFlawPins.push( ev );
+                pins.push([ 'error', 5, ev.timestamp, `Error at ${tsText}: ${ev.message}` ]);
+            }
+            else if( ev.type === T_FLAW )
+            {
+                nextFlawPins.push( ev );
+                const isHigh = ev.priority === REPLAY_FLAW_PRIORITY.HIGH;
+                const label  = resolveTimelinePinLabel( ev.selector, ev.targetId, isHigh ? 'element' : 'control', boxesById );
+                pins.push(
+                    isHigh
+                        ? [ 'flaw', 4, ev.timestamp, `High-priority flaw (${ev.clickCount} clicks on ${label}) at ${tsText}` ]
+                        : [ 'flaw', 3, ev.timestamp, `Low-priority dead control (${label}) at ${tsText}` ]
+                );
+            }
+            else if( ev.type === T_CLICK )
+            {
+                burstPin    = null;
+                const label = resolveTimelinePinLabel( ev.selector, ev.targetId, 'element', boxesById );
+                pins.push([ 'click', 2, ev.timestamp, `Click on ${label} at ${tsText}` ]);
+            }
+            else if( ev.type === T_INPUT )
+            {
+                const explicitSel = ev.selector?.trim() || undefined;
+
+                if( burstPin !== null && burstTarget === ev.targetId && ( ev.timestamp - burstLastTs ) <= DEFAULT_INPUT_PIN_COALESCE_MS )
+                {
+                    burstLastTs = ev.timestamp;
+
+                    if( !burstHasSel && explicitSel !== undefined )
+                    {
+                        burstHasSel   = true;
+                        burstPin[ 3 ] = `Input on ${explicitSel} at ${fmtPinSec( burstPin[ 2 ])}`;
+                    }
+                }
+                else
+                {
+                    const label = resolveTimelinePinLabel( ev.selector, ev.targetId, 'input', boxesById );
+                    burstPin    = [ 'input', 1, ev.timestamp, `Input on ${label} at ${tsText}` ];
+                    pins.push( burstPin );
+                    burstTarget = ev.targetId;
+                    burstLastTs = ev.timestamp;
+                    burstHasSel = explicitSel !== undefined;
+                }
+            }
+        }
+
+        flawPins = nextFlawPins;
+
+        const windows: FlawReelWindow[] = [];
+
+        for( const pin of nextFlawPins )
+        {
+            const startMs = max( 0, pin.timestamp - DEFAULT_FLAW_REEL_PRE_ROLL_MS );
+            const endMs   = min( durationMs, pin.timestamp + DEFAULT_FLAW_REEL_POST_ROLL_MS );
+            const lastWin = windows[ windows.length - 1 ];
+
+            if( lastWin && startMs <= lastWin.endMs )
+            {
+                lastWin.endMs = max( lastWin.endMs, endMs );
+                lastWin.pins.push( pin );
+            }
+            else
+            {
+                windows.push({ startMs : startMs, endMs : endMs, pins : [ pin ] });
+            }
+        }
+
+        flawWindows = windows;
+
+        if( windows.length === 0 ){ flawReel = false }
+        else if( requestedFlawReel && !flawReelTouched ){ flawReel = true }
+
+        if( timelinePinsHostEl )
+        {
+            timelinePinsHostEl.replaceChildren();
+            const denom = max( 1, durationMs );
+
+            for( const [ kind, tier, timestamp, title ] of pins )
+            {
+                const marker = mkBtn( '', ( e ) =>
+                {
+                    e.stopPropagation();
+                    pause();
+
+                    if( flawReel && !findContainingFlawWindow( timestamp ))
+                    {
+                        flawReel        = false;
+                        flawReelTouched = true;
+                    }
+
+                    seek( timestamp );
+                }, `p0 p${tier}` );
+                marker.title        = title;
+                marker.style.left   = `${clamp(( timestamp / denom ) * 100, 0, 100 )}%`;
+                marker.style.zIndex = String( tier );
+                setAttr( marker, 'data-pin-kind', kind );
+                timelinePinsHostEl.appendChild( marker );
+            }
+        }
+    };
+
+    const rootDeclsAt = ( timeMs: number ): string =>
+    {
+        let lo = 1;
+        let hi = rootStyleTimeline.length;
+
+        while( lo < hi )
+        {
+            const mid = ( lo + hi ) >>> 1;
+
+            if( rootStyleTimeline[ mid ]![ 0 ] <= timeMs ){ lo = mid + 1 }
+            else { hi = mid }
+        }
+
+        return rootStyleTimeline[ lo - 1 ]?.[ 1 ] ?? '';
+    };
+
+    const syncRootStyleRule = ( timeMs: number ): void =>
+    {
+        const rootDecls = rootDeclsAt( timeMs );
+
+        if( rootDecls === renderedRootDecls ){ return }
+
+        renderedRootDecls = rootDecls;
+        const lines       = [ scopedSheetHead ];
+
+        if( rootDecls )
+        {
+            lines.push(
+                `:where(${stageSel}){${rootDecls}}`,
+                `:where(${'button,input,textarea,select'.replace( /[a-z]+/g, `${stageSel} $&` )}){${'color font line-height letter-spacing text-transform text-align'.replace( /\S+/g, '$&:inherit;' )}}`
+            );
+        }
+
+        if( scopedSheetTail ){ lines.push( scopedSheetTail ) }
+
+        scopedStyleEl.textContent = lines.join( '\n' );
+    };
+
+    const rebuildScopedStyleSheet = (): void =>
+    {
+        const lines: string[] = [];
+        const restRule        = ( sel: string ): string =>
+            `:where(${stageSel} ${sel}:not([data-hover-style-id][data-replay-hover="true"]))`;
+        const pushRule        = ( sel: string, rec: VisualStyleRecord | undefined ): void =>
+        {
+            const decls = rec ? styleRecordToDeclarations( rec, assetBaseUrl, cssUrlOpts ) : '';
+
+            if( decls ){ lines.push( `${sel}{${decls}}` ) }
+        };
+
+        styleSharedClasses.clear();
+        effectiveStyles.clear();
+        const sharedBaseIds = new Set<number>();
+        const entries: Array<readonly [ number, VisualStyleRecord ]> = [];
+
+        for( const [ idStr, record ] of Object.entries( mergedStyles ))
+        {
+            const numId = Number( idStr );
+
+            if( !isFin( numId ) || numId <= 0 ){ continue }
+
+            entries.push([ numId, record ]);
+            const baseIds: number[] = [];
+            const visited           = new Set<number>([ numId ]);
+            const walk              = ( id: number ): void =>
+            {
+                forEachExt( mergedStyles[ id ]?.ext, ( baseId ) =>
+                {
+                    if( isFin( baseId ) && baseId > 0 && !visited.has( baseId ))
+                    {
+                        visited.add( baseId );
+                        walk( baseId );
+                        baseIds.push( baseId );
+                        sharedBaseIds.add( baseId );
+                    }
+                });
+            };
+            walk( numId );
+
+            if( baseIds.length > 0 )
+            {
+                styleSharedClasses.set( numId, baseIds.map(( id ) => `r-s${id}` ).join( ' ' ));
+            }
+        }
+
+        for( const baseId of sharedBaseIds )
+        {
+            pushRule( `${restRule( `.r-s${baseId}` )},${restRule( `[data-style-id="${baseId}"]` )}`, mergedStyles[ baseId ]);
+        }
+
+        for( const [ numId, record ] of entries )
+        {
+            if( !sharedBaseIds.has( numId )){ pushRule( restRule( `[data-style-id="${numId}"]` ), record ) }
+
+            pushRule( `${stageSel} [data-hover-style-id="${numId}"][data-replay-hover="true"]`, getEffectiveStyle( numId ));
+        }
+
+        scopedSheetHead   = [ chromeCss, ...mergedFontRules ].join( '\n' );
+        scopedSheetTail   = lines.join( '\n' );
+        renderedRootDecls = null;
+        stylesDirty       = false;
+        syncHeadFonts();
+        syncRootStyleRule( currentTimeMs );
+    };
+
+    const setRootStyleAt = ( timeMs: number, record: VisualStyleRecord ): void =>
+    {
+        // Headers and RESIZE carriers hold the full effective root style (a dropped key means html/body no longer sets it);
+        // each entry applies until the next, and a later-merged entry at the same time replaces the earlier one
+        const rootStyle: VisualStyleRecord = {};
+
+        for( const key of STYLE_PROP_KEYS )
+        {
+            const val = Object.hasOwn( record, key ) ? record[ key ] : undefined;
+
+            if( typeof val === 'string' && val.length > 0 ){ rootStyle[ key ] = val }
+        }
+
+        const rootDecls = styleRecordToDeclarations( rootStyle, assetBaseUrl, cssUrlOpts );
+        let at          = rootStyleTimeline.length;
+
+        while( at > 0 && rootStyleTimeline[ at - 1 ]![ 0 ] > timeMs ){ at-- }
+
+        if( rootStyleTimeline[ at - 1 ]?.[ 0 ] === timeMs ){ rootStyleTimeline[ at - 1 ]![ 1 ] = rootDecls }
+        else { rootStyleTimeline.splice( at, 0, [ timeMs, rootDecls ]) }
+    };
+
+    const mergeDecodedFrame = ( chunk: DecodedReplayFrame ): void =>
+    {
+        const rawOffset = chunk.sessionOffsetMs ?? 0;
+
+        if( baseSessionOffsetMs === null )
+        {
+            baseSessionOffsetMs = rawOffset;
+        }
+        else if( rawOffset < baseSessionOffsetMs )
+        {
+            const rebaseShift = baseSessionOffsetMs - rawOffset;
+            mergedEvents      = mergedEvents.map(( ev ) => shiftReplayEvent( ev, rebaseShift ));
+
+            if( durationMs > 0 ){ durationMs += rebaseShift }
+
+            if( currentTimeMs > 0 ){ currentTimeMs += rebaseShift }
+
+            for( const entry of rootStyleTimeline ){ entry[ 0 ] += rebaseShift }
+
+            baseSessionOffsetMs = rawOffset;
+            cancelAllWaapiHandles();
+        }
+
+        const offsetDelta = rawOffset - baseSessionOffsetMs;
+
+        for( const [ idStr, record ] of Object.entries( chunk.styles ))
+        {
+            const numId = Number( idStr );
+
+            if( isFin( numId ))
+            {
+                mergedStyles[ numId ] = cloneVisualStyleRecord( record );
+                effectiveStyles.clear();
+                stylesDirty = true;
+            }
+        }
+
+        if( chunk.rootStyle ){ setRootStyleAt( offsetDelta, chunk.rootStyle ) }
+
+        let chunkEventsMaxEndMs = 0;
+
+        for( const ev of chunk.events )
+        {
+            const shifted = shiftReplayEvent( ev, offsetDelta );
+
+            if( ev.type === T_RESIZE && ev.rootStyle ){ setRootStyleAt( shifted.timestamp, ev.rootStyle ) }
+
+            if( ev.type === T_SNAP && ev.fonts )
+            {
+                // Recordings are untrusted input: re-sanitize and keep only well-formed @font-face rules (page fonts are session-global)
+                const beforeFonts = mergedFontRules.size;
+                const cleanFonts  = sanitizeFontFaceCss( ev.fonts, { baseHref : assetBaseUrl, allowRelative : allowRelUrl });
+
+                for( const rule of cleanFonts.split( /(?=@font-face\{)/ )){ rule && mergedFontRules.add( rule ) }
+
+                if( mergedFontRules.size !== beforeFonts ){ stylesDirty = true }
+            }
+
+            insertReplayEventSorted( mergedEvents, shifted );
+            const evEnd   = shifted.type === T_ANIM ? shifted.timestamp + shifted.duration : shifted.timestamp;
+
+            if( evEnd > chunkEventsMaxEndMs ){ chunkEventsMaxEndMs = evEnd }
+        }
+
+        durationMs = max( durationMs, max( 0, offsetDelta + ( chunk.duration || 0 )), chunkEventsMaxEndMs );
+    };
+
+    const ingestFrameEnvelope = ( frame: ReplayRecording ): boolean =>
+    {
+        const prevSessionId    = decodeContext.sessionId;
+        const isSessionChange  = frame.sid !== undefined && prevSessionId !== undefined && frame.sid !== prevSessionId;
+        const drained          = ingestContiguousReplayFrame( frame, decodeContext );
+        const didSwitchSession = isSessionChange && decodeContext.sessionId === frame.sid;
+
+        if( didSwitchSession ){ resetStageAndTimeline( true ) }
+
+        if( drained.length === 0 ){ return didSwitchSession }
+
+        if( hasStandalonePreview && frame.fn !== undefined ){ resetStageAndTimeline( false ) }
+
+        if( frame.fn === undefined ){ hasStandalonePreview = true }
+
+        for( const decoded of drained ){ mergeDecodedFrame( decoded ) }
+
+        return true;
+    };
+
+    const applyResetFrames = (
+        frames: readonly ReplayRecording[],
+        autoPlay: boolean,
+        initLoad: boolean
+    ): void =>
+    {
+        if( destroyed ){ return }
+
+        const wasFullscreen = !initLoad && isFullscreen;
+        pause();
+        resetReplayDecodeContext( decodeContext );
+        resetStageAndTimeline( true );
+
+        const sorted = sortReplayFrameBatch( frames );
+
+        if( sorted.length === 1 )
+        {
+            const onlyFrame = sorted[ 0 ]!;
+
+            if( onlyFrame.fn !== undefined && onlyFrame.fn > 1 && onlyFrame.sb === undefined )
+            {
+                decodeContext.nextExpectedFrameNumber = onlyFrame.fn;
+            }
+        }
+
+        for( const frame of sorted ){ ingestFrameEnvelope( frame ) }
+
+        if( initLoad && requestedFlawReel && !flawReelTouched ){ flawReel = true }
+
+        rebuildStateFolderAndPins();
+        rebuildScopedStyleSheet();
+
+        if( wasFullscreen ){ setFullscreen( true ) }
+
+        seek( flawReel && flawWindows.length > 0 ? resolveInitialFlawReelTime( 0 ) : 0 );
+
+        if( autoPlay ){ play() }
+    };
+
+    const applyAppendedFrames = ( frames: readonly ReplayRecording[]): void =>
+    {
+        if( destroyed || frames.length === 0 ){ return }
+
+        let didMutate = false;
+
+        for( const frame of sortReplayFrameBatch( frames ))
+        {
+            if( ingestFrameEnvelope( frame )){ didMutate = true }
+        }
+
+        if( !didMutate ){ return }
+
+        currentTimeMs = clamp( currentTimeMs, 0, durationMs );
+        rebuildStateFolderAndPins();
+
+        if( stylesDirty ){ rebuildScopedStyleSheet() }
+
+        refreshView();
+    };
+
+    const onKeyDown = ( e: KeyboardEvent ): void =>
+    {
+        if( !destroyed && e.key === 'Escape' && isFullscreen ){ setFullscreen( false ) }
+    };
+
+    const destroy = (): void =>
+    {
+        if( destroyed ){ return }
+
+        const wasPlaying = playing;
+        const wasFs      = isFullscreen;
+        destroyed        = true;
+        playing          = false;
+        isFullscreen     = false;
+        pendingAsyncOps  = 0;
+        ++ingestEpoch;
+
+        stopRaf();
+        cancelAllWaapiHandles();
+        clearClickRipples();
+        syncHeadFonts();
+
+        if( wasPlaying ){ callCb( onStateChange, false ) }
+
+        if( wasFs ){ callCb( onFullscreenChange, false ) }
+
+        window.removeEventListener( 'keydown', onKeyDown );
+        resizeObserver?.disconnect();
+        resizeObserver = null;
+
+        clearStageBoxes();
+        shadowRoot.replaceChildren();
+        container.replaceChildren();
+    };
+
+    const enqueueBinaryOperation = (
+        items: readonly ReplayFrameInput[],
+        epoch: number,
+        isReset: boolean,
+        autoPlayAfterLoad: boolean,
+        initLoad: boolean
+    ): Promise<void> =>
+    {
+        pendingAsyncOps += 1;
+        const opPromise  = ingestChain.then( async () =>
+        {
+            try
+            {
+                if( !isReset && constructorError !== null ){ throw constructorError }
+
+                const frames: ReplayRecording[] = [];
+
+                for( const item of items )
+                {
+                    if( destroyed || epoch !== ingestEpoch ){ return }
+
+                    frames.push(
+                        isBinaryReplayInput( item )
+                            ? await decompressReplayFrame( item )
+                            : parseReplayRecordingInput( item )
+                    );
+                }
+
+                if( destroyed || epoch !== ingestEpoch ){ return }
+
+                if( isReset ){ applyResetFrames( frames, autoPlayAfterLoad, initLoad ) }
+                else { applyAppendedFrames( frames ) }
+            }
+            catch( err )
+            {
+                if( err !== constructorError && ( destroyed || epoch !== ingestEpoch )){ return }
+
+                if( initLoad )
+                {
+                    constructorError = err;
+                    destroy();
+                }
+                else if( isReset && epoch === ingestEpoch )
+                {
+                    ++ingestEpoch;
+                    pendingAsyncOps = 0;
+                }
+
+                throw err;
+            }
+            finally
+            {
+                if( epoch === ingestEpoch && pendingAsyncOps > 0 ){ pendingAsyncOps -= 1 }
+            }
+        });
+
+        ingestChain  = opPromise.catch(() => undefined );
+        readyPromise = opPromise;
+
+        return opPromise;
+    };
+
+    const runResetLoad = (
+        rec: ReplayFrameInput | ReadonlyArray<ReplayFrameInput>,
+        autoPlay: boolean,
+        initLoad: boolean
+    ): void | Promise<void> =>
+    {
+        const [ items, hasBinary ] = prepareFrameInputs( rec );
+
+        if( destroyed ){ return hasBinary ? Promise.resolve() : undefined }
+
+        const epoch     = ++ingestEpoch;
+        pendingAsyncOps = 0;
+
+        if( !hasBinary )
+        {
+            try
+            {
+                applyResetFrames( parseSyncFrames( items ), Boolean( autoPlay ), initLoad );
+                readyPromise = Promise.resolve();
+            }
+            catch( err )
+            {
+                if( initLoad ){ destroy() }
+
+                throw err;
+            }
+
+            return;
+        }
+
+        if( initLoad )
+        {
+            updateScale();
+            updateControlsUI();
+        }
+        else
+        {
+            pause();
+        }
+
+        const p = enqueueBinaryOperation( items, epoch, true, Boolean( autoPlay ), initLoad );
+
+        if( !initLoad ){ return p }
+    };
+
+    const loadRecording = (
+        rec: ReplayFrameInput | ReadonlyArray<ReplayFrameInput>,
+        autoPlay: boolean
+    ): void | Promise<void> => runResetLoad( rec, autoPlay, false );
+
+    const appendChunk = (
+        chunk: ReplayFrameInput | ReadonlyArray<ReplayFrameInput>
+    ): void | Promise<void> =>
+    {
+        const [ items, hasBinary ] = prepareFrameInputs( chunk );
+
+        if( destroyed ){ return hasBinary ? Promise.resolve() : undefined }
+
+        if( !hasBinary )
+        {
+            if( items.length === 0 ){ return }
+
+            const parsedFrames = parseSyncFrames( items );
+
+            if( pendingAsyncOps === 0 ){ applyAppendedFrames( parsedFrames ) }
+            else { void enqueueBinaryOperation( parsedFrames, ingestEpoch, false, false, false ).catch(() => undefined ) }
+
+            return;
+        }
+
+        return enqueueBinaryOperation( items, ingestEpoch, false, false, false );
+    };
+
+    container.setAttribute( 'data-replay-ignore', 'true' );
+    container.replaceChildren();
+
+    const cursorSvg  = document.createElementNS( SVG_NS, 'svg' );
+    const cursorPath = document.createElementNS( SVG_NS, 'path' );
+    setAttr( cursorSvg, 'viewBox', '0 0 24 24' );
+    setAttr( cursorPath, 'd', 'M4 2l16 9-7 2 3 8-3 1-3-8-6 5z' );
+    setAttr( cursorPath, 'fill', '#ef4444' );
+    setAttr( cursorPath, 'stroke', '#fff' );
+    setAttr( cursorPath, 'stroke-width', '2' );
+    cursorSvg.appendChild( cursorPath );
+    cursorEl.appendChild( cursorSvg );
+
+    viewportEl.append( docCanvasEl, fixedCanvasEl, flawRingsLayerEl, cursorEl );
+    stageWrapEl.appendChild( viewportEl );
+    stageFrameEl.append( stageWrapEl, errorBannerEl );
+    playerRootEl.append( scopedStyleEl, stageFrameEl );
+
+    if( showControls )
+    {
+        const bar          = mkEl( 'footer' );
+        const timelineWrap = mkEl( 'div', { class : 'c5' });
+        scrubberEl         = mkEl( 'input', { type : 'range', min : '0', max : '1', value : '0' });
+        scrubberEl.addEventListener( 'input', () =>
+        {
+            pause();
+            seek( Number( scrubberEl!.value ));
+        });
+
+        timelinePinsHostEl = mkEl( 'div', { class : 'c1' });
+        timelineWrap.append( scrubberEl, timelinePinsHostEl );
+
+        const bottomRow = mkEl( 'div', { class : 'c6 c7' });
+        const leftGroup = mkEl( 'div', { class : 'c6' });
+        playBtnEl       = mkBtn( '', () => ( playing ? pause() : play()), 'b1' );
+        timeLabelEl     = mkEl( 'span', { class : 'c8' });
+        prevFlawBtnEl   = mkBtn( '⏮ Prev', () =>
+        {
+            pause();
+            stepFlaw( false );
+        });
+        flawReelBtnEl   = mkBtn( '', () => setFlawReel( !flawReel ), 'b2' );
+        nextFlawBtnEl   = mkBtn( 'Next ⏭', () =>
+        {
+            pause();
+            stepFlaw( true );
+        });
+        leftGroup.append( playBtnEl, timeLabelEl, prevFlawBtnEl, flawReelBtnEl, nextFlawBtnEl );
+
+        const rightGroup = mkEl( 'div', { class : 'c6' });
+        scaleBtnEl       = mkBtn( '', () => setScaleMode( scaleMode === 'fit' ? 'actual' : 'fit' ));
+        speedSelectEl    = mkEl( 'select' );
+
+        for( const rate of SPEED_OPTIONS )
+        {
+            const opt       = mkEl( 'option', { value : String( rate ) });
+            opt.textContent = `${rate}x`;
+
+            if( rate === speed ){ opt.selected = true }
+
+            speedSelectEl.appendChild( opt );
+        }
+
+        speedSelectEl.addEventListener( 'change', () => setSpeed( Number( speedSelectEl!.value )));
+        fullscreenBtnEl = mkBtn( '', () => setFullscreen( !isFullscreen ), 'b3' );
+
+        rightGroup.append( scaleBtnEl, speedSelectEl, fullscreenBtnEl );
+        bottomRow.append( leftGroup, rightGroup );
+        bar.append( timelineWrap, bottomRow );
+        playerRootEl.appendChild( bar );
+    }
+
+    shadowRoot.appendChild( playerRootEl );
+    container.appendChild( hostEl );
+
+    if( typeof ResizeObserver !== 'undefined' )
+    {
+        resizeObserver = new ResizeObserver(( entries ) =>
+        {
+            if( destroyed ){ return }
+
+            const cr = entries[ 0 ]?.contentRect;
+
+            if( cr && cr.width > 0 && cr.height > 0 )
+            {
+                cachedFrameW = cr.width;
+                cachedFrameH = cr.height;
+            }
+            else
+            {
+                cachedFrameW = 0;
+                cachedFrameH = 0;
+            }
+
+            updateScale();
+        });
+        resizeObserver.observe( stageFrameEl );
+    }
+
+    window.addEventListener( 'keydown', onKeyDown );
+    void runResetLoad( recording, Boolean( options.autoPlay ), true );
+
+    return [
+        () => [ readyPromise, playing, isFullscreen, scaleMode, currentTimeMs, durationMs, speed, flawReel ],
+        loadRecording,
+        appendChunk,
+        play,
+        pause,
+        setSpeed,
+        setFlawReel,
+        () => flawWindows.map(( w ) => ({ startMs : w.startMs, endMs : w.endMs, pins : [ ...w.pins ] })),
+        stepFlaw,
+        setScaleMode,
+        setFullscreen,
+        seek,
+        destroy,
+        shadowRoot
+    ];
+}
+
+export class ReplayPlayer
+{
+    #c : PlayerCore;
+
+    constructor(
+        container: HTMLElement,
+        recording: ReplayFrameInput | ReadonlyArray<ReplayFrameInput>,
+        options: ReplayPlayerOptions = {}
+    )
+    {
+        this.#c = createPlayerCore( container, recording, options );
+    }
+
+    get #s(): PlayerStateTuple { return this.#c[ 0 ]() }
+
+    get shadowRoot(): ShadowRoot { return this.#c[ 13 ] }
+
+    get ready(): Promise<void> { return this.#s[ 0 ] }
+
+    get isPlaying(): boolean { return this.#s[ 1 ] }
+
+    get isFullscreen(): boolean { return this.#s[ 2 ] }
+
+    get scaleMode(): 'fit' | 'actual' { return this.#s[ 3 ] }
+
+    get currentTime(): number { return this.#s[ 4 ] }
+
+    get duration(): number { return this.#s[ 5 ] }
+
+    get speed(): number { return this.#s[ 6 ] }
+
+    get flawReel(): boolean { return this.#s[ 7 ] }
+
+    loadRecording(
+        recording: ReplayRecording | string | ReadonlyArray<ReplayRecording | string>,
+        autoPlay?: boolean
+    ): void;
+    loadRecording(
+        recording: ReplayBinaryInput | ReadonlyArray<ReplayBinaryInput>,
+        autoPlay?: boolean
+    ): Promise<void>;
+    loadRecording(
+        recording: ReplayFrameInput | ReadonlyArray<ReplayFrameInput>,
+        autoPlay?: boolean
+    ): void | Promise<void>;
+    loadRecording(
+        recording: ReplayFrameInput | ReadonlyArray<ReplayFrameInput>,
+        autoPlay = false
+    ): void | Promise<void>
+    {
+        return this.#c[ 1 ]( recording, autoPlay );
+    }
+
+    appendChunk( chunk: ReplayRecording | string | ReadonlyArray<ReplayRecording | string> ): void;
+    appendChunk( chunk: ReplayBinaryInput | ReadonlyArray<ReplayBinaryInput> ): Promise<void>;
+    appendChunk( chunk: ReplayFrameInput | ReadonlyArray<ReplayFrameInput> ): void | Promise<void>;
+    appendChunk( chunk: ReplayFrameInput | ReadonlyArray<ReplayFrameInput> ): void | Promise<void>
+    {
+        return this.#c[ 2 ]( chunk );
+    }
+
+    play(): void { this.#c[ 3 ]() }
+
+    pause(): void { this.#c[ 4 ]() }
+
+    toggle(): void
+    {
+        if( this.isPlaying ){ this.pause() }
+        else { this.play() }
+    }
+
+    setSpeed( rate: number ): void { this.#c[ 5 ]( rate ) }
+
+    setFlawReel( enabled: boolean ): void { this.#c[ 6 ]( enabled ) }
+
+    getFlawWindows(): FlawReelWindow[] { return this.#c[ 7 ]() }
+
+    nextFlaw(): ReplayErrorEvent | ReplayFlawEvent | null { return this.#c[ 8 ]( true ) }
+
+    prevFlaw(): ReplayErrorEvent | ReplayFlawEvent | null { return this.#c[ 8 ]( false ) }
+
+    setScaleMode( mode: 'fit' | 'actual' ): void { this.#c[ 9 ]( mode ) }
+
+    toggleScaleMode(): void { this.setScaleMode( this.scaleMode === 'fit' ? 'actual' : 'fit' ) }
+
+    setFullscreen( enabled: boolean ): void { this.#c[ 10 ]( enabled ) }
+
+    toggleFullscreen(): void { this.setFullscreen( !this.isFullscreen ) }
+
+    seek( targetTimeMs: number ): void { this.#c[ 11 ]( targetTimeMs ) }
+
+    destroy(): void { this.#c[ 12 ]() }
+}

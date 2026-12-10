@@ -1,0 +1,5257 @@
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
+import * as ReplayIndex from '../index';
+import
+{
+    compressReplayFrame,
+    createSessionDictionaryState,
+    encodeReplayFrame,
+    isGzipBytes
+}
+    from '../codec';
+import
+{
+    DEFAULT_INPUT_PIN_COALESCE_MS,
+    REPLAY_CAPTURE_MODE,
+    REPLAY_EVENT_OPCODE,
+    REPLAY_EVENT_TYPE,
+    REPLAY_FLAW_KIND,
+    REPLAY_FLAW_PRIORITY,
+    REPLAY_PROTOCOL_VERSION,
+    REPLAY_WIRE_MODE
+}
+    from '../constants';
+import { createPlayer } from '../index';
+import type { ReplayPlayer } from '../player';
+import
+{
+    installMockResizeObserver,
+    mockElementLayout,
+    readShadowComputedStyle,
+    stubCompressionStreams
+}
+    from './mocks/browser-apis';
+import type
+{
+    DecodedReplayFrame,
+    ReplayAnimationEvent,
+    ReplayBinaryInput,
+    ReplayEvent,
+    ReplayFrameInput,
+    ReplayRecording,
+    ReplayStats,
+    SessionDictionaryState,
+    VisualBox
+}
+    from '../types';
+
+function createBox( overrides: Partial<VisualBox> & { id : number }): VisualBox
+{
+    const { id, ...rest } = overrides;
+
+    return {
+        id      : id,
+        tag     : rest.tag ?? 'div',
+        x       : rest.x ?? 0,
+        y       : rest.y ?? 0,
+        w       : rest.w ?? 120,
+        h       : rest.h ?? 40,
+        styleId : rest.styleId ?? 1,
+        order   : rest.order ?? id,
+        ...rest
+    };
+}
+
+function createStats( overrides: Partial<ReplayStats> = {}): ReplayStats
+{
+    return {
+        totalDomNodes  : overrides.totalDomNodes ?? 12,
+        capturedBoxes  : overrides.capturedBoxes ?? 4,
+        skippedNodes   : overrides.skippedNodes ?? 8,
+        uniqueStyles   : overrides.uniqueStyles ?? 2,
+        eventCount     : overrides.eventCount ?? 4,
+        errorCount     : overrides.errorCount ?? 0,
+        estimatedBytes : overrides.estimatedBytes ?? 512
+    };
+}
+
+function createRecording(
+    events: ReplayEvent[],
+    overrides: Partial<Omit<DecodedReplayFrame, 'version' | 'events'>> = {},
+    sessionDict?: SessionDictionaryState
+): ReplayRecording
+{
+    const maxTs = events.reduce(( acc, ev ) =>
+    {
+        const end = ev.type === REPLAY_EVENT_TYPE.ANIMATION
+            ? ev.timestamp + ev.duration
+            : ev.timestamp;
+
+        return Math.max( acc, end );
+    }, 0 );
+
+    const decoded: DecodedReplayFrame =
+    {
+        version   : REPLAY_PROTOCOL_VERSION,
+        createdAt : overrides.createdAt ?? 1700000000000,
+        duration  : overrides.duration ?? maxTs,
+        styles    : overrides.styles ?? { 1 : { bg : 'rgb(30, 41, 59)', color : 'rgb(248, 250, 252)' } },
+        events    : events,
+        stats     : overrides.stats ?? createStats({ eventCount : events.length }),
+        ...overrides
+    };
+
+    return encodeReplayFrame( decoded, sessionDict );
+}
+
+describe( 'ReplayPlayer (U6 Protocol v3 Video Stage & Scrubber Pins)', () =>
+{
+    let activePlayers: ReplayPlayer[]        = [];
+    let cleanupCallbacks: Array<() => void>  = [];
+
+    beforeEach(() =>
+    {
+        activePlayers    = [];
+        cleanupCallbacks = [];
+        document.head.replaceChildren();
+        document.body.replaceChildren();
+        Object.defineProperty( window, 'innerWidth', { value : 1024, configurable : true });
+        Object.defineProperty( window, 'innerHeight', { value : 768, configurable : true });
+    });
+
+    afterEach(() =>
+    {
+        for( const player of activePlayers )
+        {
+            player.destroy();
+        }
+
+        for( const fn of cleanupCallbacks )
+        {
+            fn();
+        }
+
+        vi.useRealTimers();
+        vi.restoreAllMocks();
+        document.head.replaceChildren();
+        document.body.replaceChildren();
+    });
+
+    it( 'Covers U6 / AE5 Happy Path: renders an uninspectable v3 stage, chronological 5-tier priority-z-indexed scrubber pins with lazy/fallback tooltips and zero INPUT.value leakage, exits Flaw-Reel on outside pin clicks, and keeps Flaw-Reel (2) scoped to ERROR and FLAW', () =>
+    {
+        // Arrange
+        const host     = document.createElement( 'div' );
+        const tierHost = document.createElement( 'div' );
+        document.body.appendChild( host );
+        document.body.appendChild( tierHost );
+
+        const secretValue = 'SuperSecretPassword!99';
+        const burstEvents: ReplayEvent[] = [];
+
+        for( let i = 0; i < 10; i++ )
+        {
+            burstEvents.push({
+                type      : REPLAY_EVENT_TYPE.INPUT,
+                timestamp : 1000 + i * 100,
+                targetId  : 2,
+                value     : `${secretValue}-${i}`,
+                ...( i === 0 ? { selector : 'input[name="password"]' } : {})
+            });
+        }
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 12,
+                    skippedNodes  : 2,
+                    boxes :
+                    [
+                        createBox({ id : 1, tag : 'button', x : 20, y : 20, w : 140, h : 40, styleId : 2, hoverStyleId : 3, text : 'Checkout', interactive : true }),
+                        createBox({ id : 2, tag : 'input', x : 20, y : 80, w : 220, h : 36, styleId : 1, inputType : 'password', placeholder : 'Password' }),
+                        createBox({ id : 3, tag : 'div', x : 20, y : 140, w : 160, h : 40, styleId : 1, interactive : true, text : 'Custom Control' }),
+                        createBox({ id : 4, tag : 'div', x : 20, y : 200, w : 200, h : 60, styleId : 1, text : 'Static Card' })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.CLICK,
+                    timestamp : 400,
+                    x         : 60,
+                    y         : 36,
+                    targetId  : 1,
+                    selector  : 'button.checkout-cta'
+                },
+                ...burstEvents,
+                {
+                    type      : REPLAY_EVENT_TYPE.CLICK,
+                    timestamp : 2400,
+                    x         : 60,
+                    y         : 36,
+                    targetId  : 1
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.INPUT,
+                    timestamp : 3800,
+                    targetId  : 2,
+                    value     : `${secretValue}-followup`
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.CLICK,
+                    timestamp : 4200,
+                    x         : 60,
+                    y         : 155,
+                    targetId  : 3
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.CLICK,
+                    timestamp : 4600,
+                    x         : 60,
+                    y         : 220,
+                    targetId  : 4
+                },
+                {
+                    type       : REPLAY_EVENT_TYPE.FLAW,
+                    timestamp  : 7500,
+                    kind       : REPLAY_FLAW_KIND.REPEATED_NON_CLICKABLE,
+                    priority   : REPLAY_FLAW_PRIORITY.HIGH,
+                    x          : 80,
+                    y          : 220,
+                    clickCount : 4,
+                    targetId   : 4
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 12000,
+                    source    : 'onerror',
+                    message   : 'Checkout Crash'
+                }
+            ],
+            {
+                duration : 15000,
+                styles :
+                {
+                    1 : { color : 'rgb(248, 250, 252)', fontSize : '14px' },
+                    2 : { ext : [ 1 ], bg : 'rgb(37, 99, 235)' },
+                    3 : { ext : [ 1 ], bg : 'rgb(29, 78, 216)' }
+                }
+            }
+        );
+
+        const fiveTierRecording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 6,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({ id : 1, tag : 'input', x : 20, y : 20, w : 180, h : 36 }),
+                        createBox({ id : 2, tag : 'button', x : 20, y : 80, w : 120, h : 36, interactive : true })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.INPUT,
+                    timestamp : 500,
+                    targetId  : 1,
+                    value     : 'NeverShowThisInputText'
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.CLICK,
+                    timestamp : 1000,
+                    x         : 40,
+                    y         : 90,
+                    targetId  : 2
+                },
+                {
+                    type       : REPLAY_EVENT_TYPE.FLAW,
+                    timestamp  : 1500,
+                    kind       : REPLAY_FLAW_KIND.DEAD_CONTROL,
+                    priority   : REPLAY_FLAW_PRIORITY.LOW,
+                    x          : 40,
+                    y          : 90,
+                    clickCount : 1,
+                    targetId   : 2
+                },
+                {
+                    type       : REPLAY_EVENT_TYPE.FLAW,
+                    timestamp  : 2000,
+                    kind       : REPLAY_FLAW_KIND.REPEATED_NON_CLICKABLE,
+                    priority   : REPLAY_FLAW_PRIORITY.HIGH,
+                    x          : 40,
+                    y          : 90,
+                    clickCount : 3,
+                    targetId   : 2
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 2500,
+                    source    : 'onerror',
+                    message   : 'Tier 5 Boom'
+                }
+            ],
+            { duration : 4000 }
+        );
+
+        // Act
+        const player     = createPlayer( host, recording, { flawReel : true });
+        const tierPlayer = createPlayer( tierHost, fiveTierRecording );
+        activePlayers.push( player, tierPlayer );
+
+        const stageEl      = player.shadowRoot.querySelector( '[data-replay-stage]' ) as HTMLElement;
+        const stageBoxes   = Array.from( stageEl.querySelectorAll( '[data-box-id]' )) as HTMLElement[];
+        const pinButtons   = Array.from( player.shadowRoot.querySelectorAll( '[data-pin-kind]' )) as HTMLButtonElement[];
+        const flawReelBtn  = Array.from( player.shadowRoot.querySelectorAll( 'button' )).find(( b ) => ( b.textContent ?? '' ).includes( 'Flaw-Reel' ));
+        const inspectBtn   = Array.from( player.shadowRoot.querySelectorAll( 'button' )).find(( b ) => ( b.textContent ?? '' ).includes( 'Inspect' ));
+        const flawWindows  = player.getFlawWindows();
+
+        player.nextFlaw();
+        const timeAtFirstFlaw = player.currentTime;
+        player.nextFlaw();
+        const timeAtSecondFlaw = player.currentTime;
+        player.prevFlaw();
+        const timeBackAtFirstFlaw = player.currentTime;
+
+        const initialFlawReelActive = player.flawReel;
+        const outsideInputPin       = pinButtons[ 1 ]!;
+        outsideInputPin.click();
+        const timeAfterOutsidePinClick     = player.currentTime;
+        const flawReelAfterOutsidePinClick = player.flawReel;
+
+        player.setFlawReel( true );
+        const errorPin = pinButtons[ pinButtons.length - 1 ]!;
+        errorPin.click();
+        const timeAfterInsidePinClick     = player.currentTime;
+        const flawReelAfterInsidePinClick = player.flawReel;
+
+        const tierPins = Array.from( tierPlayer.shadowRoot.querySelectorAll( '[data-pin-kind]' )) as HTMLButtonElement[];
+
+        // Assert
+        expect( DEFAULT_INPUT_PIN_COALESCE_MS ).toBe( 1500 );
+        expect( inspectBtn ).toBeUndefined();
+        expect( player.shadowRoot.querySelector( '[data-replay-action="inspect"]' )).toBeNull();
+        expect( player.shadowRoot.querySelectorAll( '[data-selector]' ).length ).toBe( 0 );
+        expect( player.shadowRoot.querySelectorAll( '[data-orig-id]' ).length ).toBe( 0 );
+        expect( 'inspectMode' in ( player as unknown as Record<string, unknown> )).toBe( false );
+        expect( 'setInspectMode' in ( player as unknown as Record<string, unknown> )).toBe( false );
+        expect( 'inspectBox' in ( player as unknown as Record<string, unknown> )).toBe( false );
+        expect( 'getInspectedMetrics' in ( player as unknown as Record<string, unknown> )).toBe( false );
+
+        expect( stageBoxes.length ).toBe( 4 );
+
+        for( const boxEl of stageBoxes )
+        {
+            const tokens = boxEl.className.trim().length > 0 ? boxEl.className.trim().split( /\s+/ ) : [];
+            expect( tokens.every(( token ) => /^r-s\d+$/.test( token ))).toBe( true );
+            expect( boxEl.dataset.boxId ).toBeDefined();
+            expect( boxEl.dataset.styleId ).toBeDefined();
+            expect( boxEl.hasAttribute( 'data-selector' )).toBe( false );
+            expect( boxEl.hasAttribute( 'data-orig-id' )).toBe( false );
+        }
+
+        expect( stageEl.querySelector( '[data-box-id="1"]' )?.getAttribute( 'data-hover-style-id' )).toBe( '3' );
+
+        expect( pinButtons.map(( p ) => p.getAttribute( 'data-pin-kind' ))).toEqual([
+            'click',
+            'input',
+            'click',
+            'input',
+            'click',
+            'click',
+            'flaw',
+            'error'
+        ]);
+
+        const pinLeftPcts = pinButtons.map(( p ) => parseFloat( p.style.left ));
+
+        for( let i = 1; i < pinLeftPcts.length; i++ )
+        {
+            expect( pinLeftPcts[ i ]! ).toBeGreaterThanOrEqual( pinLeftPcts[ i - 1 ]! );
+        }
+
+        expect( pinButtons[ 0 ]?.title ).toContain( 'button.checkout-cta' );
+        expect( pinButtons[ 1 ]?.title ).toContain( 'input[name="password"]' );
+        expect( pinButtons[ 2 ]?.title ).toContain( 'button' );
+        expect( pinButtons[ 3 ]?.title ).toContain( 'input' );
+        expect( pinButtons[ 4 ]?.title ).toContain( 'control' );
+        expect( pinButtons[ 5 ]?.title ).toContain( 'element' );
+        expect( pinButtons[ 6 ]?.title ).toContain( 'element' );
+        expect( pinButtons[ 7 ]?.title ).toContain( 'Checkout Crash' );
+
+        for( const pinBtn of [ ...pinButtons, ...tierPins ])
+        {
+            expect( pinBtn.title ).not.toContain( secretValue );
+            expect( pinBtn.title ).not.toContain( 'NeverShowThisInputText' );
+        }
+
+        expect( tierPins.map(( p ) => Number( p.style.zIndex ))).toEqual([ 1, 2, 3, 4, 5 ]);
+        expect( Number( tierPins[ 4 ]!.style.zIndex )).toBeGreaterThan( Number( tierPins[ 3 ]!.style.zIndex ));
+        expect( Number( tierPins[ 3 ]!.style.zIndex )).toBeGreaterThan( Number( tierPins[ 2 ]!.style.zIndex ));
+        expect( Number( tierPins[ 2 ]!.style.zIndex )).toBeGreaterThan( Number( tierPins[ 1 ]!.style.zIndex ));
+        expect( Number( tierPins[ 1 ]!.style.zIndex )).toBeGreaterThan( Number( tierPins[ 0 ]!.style.zIndex ));
+
+        expect( flawReelBtn?.textContent ).toContain( 'Flaw-Reel (2)' );
+        expect( flawWindows.length ).toBe( 2 );
+        expect( flawWindows.flatMap(( w ) => w.pins ).length ).toBe( 2 );
+        expect( timeAtFirstFlaw ).toBe( 7500 );
+        expect( timeAtSecondFlaw ).toBe( 12000 );
+        expect( timeBackAtFirstFlaw ).toBe( 7500 );
+
+        expect( initialFlawReelActive ).toBe( true );
+        expect( timeAfterOutsidePinClick ).toBe( 1000 );
+        expect( flawReelAfterOutsidePinClick ).toBe( false );
+        expect( timeAfterInsidePinClick ).toBe( 12000 );
+        expect( flawReelAfterInsidePinClick ).toBe( true );
+    });
+
+    it( 'Covers U6 / AE3 Complete Computed Hover Reset: disables resting .r-s<id> and [data-style-id] rules during hover via :not([data-hover-style-id][data-replay-hover="true"]), supports hoverStyleId: 0 complete reset, and mounts resting opacity: 0 boxes when hover omits opacity', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 8,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({
+                            id           : 1,
+                            tag          : 'button',
+                            x            : 20,
+                            y            : 20,
+                            w            : 180,
+                            h            : 44,
+                            styleId      : 2,
+                            hoverStyleId : 3,
+                            text         : 'Ghost Hover Reset'
+                        }),
+                        createBox({
+                            id           : 2,
+                            tag          : 'div',
+                            x            : 20,
+                            y            : 80,
+                            w            : 180,
+                            h            : 44,
+                            styleId      : 2,
+                            hoverStyleId : 0,
+                            text         : 'Zero Hover Reset'
+                        }),
+                        createBox({
+                            id           : 3,
+                            tag          : 'div',
+                            x            : 20,
+                            y            : 140,
+                            w            : 180,
+                            h            : 44,
+                            styleId      : 4,
+                            hoverStyleId : 5,
+                            text         : 'Hover Reveal Tooltip'
+                        })
+                    ]
+                },
+                {
+                    type       : REPLAY_EVENT_TYPE.HOVER,
+                    timestamp  : 500,
+                    targetId   : 1,
+                    hoveredIds : [ 1, 2, 3 ]
+                },
+                {
+                    type       : REPLAY_EVENT_TYPE.HOVER,
+                    timestamp  : 1000,
+                    targetId   : null,
+                    hoveredIds : []
+                }
+            ],
+            {
+                duration : 1500,
+                styles :
+                {
+                    1 :
+                    {
+                        opacity        : '0.6',
+                        textDecoration : 'underline'
+                    },
+                    2 :
+                    {
+                        ext       : [ 1 ],
+                        bg        : 'rgb(240, 240, 240)',
+                        shadow    : '0 2px 4px rgba(0, 0, 0, 0.2)',
+                        transform : 'translateY(2px)',
+                        color     : 'rgb(15, 23, 42)'
+                    },
+                    3 :
+                    {
+                        color : 'rgb(255, 255, 255)'
+                    },
+                    4 :
+                    {
+                        opacity : '0',
+                        bg      : 'rgb(34, 197, 94)'
+                    },
+                    5 :
+                    {
+                        bg    : 'rgb(22, 163, 74)',
+                        color : 'rgb(255, 255, 255)'
+                    }
+                }
+            }
+        );
+
+        // Act
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+
+        const styleSheetText = player.shadowRoot.querySelector( 'style[data-replay-scoped-styles="1"]' )?.textContent ?? '';
+        const box1El         = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement;
+        const box2El         = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLElement;
+        const box3AtRest     = player.shadowRoot.querySelector( '[data-box-id="3"]' );
+
+        const rest1Computed = readShadowComputedStyle( box1El );
+        const rest1Opacity  = rest1Computed.opacity;
+        const rest1Bg       = rest1Computed.backgroundColor;
+        const rest1Decor    = rest1Computed.textDecoration;
+
+        player.seek( 500 );
+        const box3OnHover    = player.shadowRoot.querySelector( '[data-box-id="3"]' ) as HTMLElement | null;
+        const hover1Computed = readShadowComputedStyle( box1El );
+        const hover1Opacity  = hover1Computed.opacity;
+        const hover1Bg       = hover1Computed.backgroundColor;
+        const hover1Shadow   = hover1Computed.boxShadow;
+        const hover1Tf       = hover1Computed.transform;
+        const hover1Decor    = hover1Computed.textDecoration;
+        const hover1Color    = hover1Computed.color;
+
+        const hover2Computed = readShadowComputedStyle( box2El );
+        const hover2Attr     = box2El.getAttribute( 'data-hover-style-id' );
+        const hover2Active   = box2El.getAttribute( 'data-replay-hover' );
+        const hover2Opacity  = hover2Computed.opacity;
+        const hover2Bg       = hover2Computed.backgroundColor;
+        const hover2Decor    = hover2Computed.textDecoration;
+
+        player.seek( 1000 );
+        const box3AfterLeave = player.shadowRoot.querySelector( '[data-box-id="3"]' );
+        const leave1Computed = readShadowComputedStyle( box1El );
+        const leave1Opacity  = leave1Computed.opacity;
+        const leave1Bg       = leave1Computed.backgroundColor;
+        const leave1Decor    = leave1Computed.textDecoration;
+
+        // Assert
+        expect( styleSheetText ).toContain( ':not([data-hover-style-id][data-replay-hover="true"])' );
+        expect( styleSheetText ).toContain( '[data-hover-style-id="3"][data-replay-hover="true"]' );
+        expect( styleSheetText ).not.toContain( '[data-hover-style-id="0"][data-replay-hover="true"]' );
+
+        expect( rest1Opacity ).toBe( '0.6' );
+        expect( rest1Bg ).toBe( 'rgb(240, 240, 240)' );
+        expect( rest1Decor ).toBe( 'underline' );
+        expect( box3AtRest ).toBeNull();
+
+        expect( hover1Opacity ).not.toBe( '0.6' );
+        expect( hover1Bg ).not.toBe( 'rgb(240, 240, 240)' );
+        expect( hover1Shadow ).not.toBe( '0 2px 4px rgba(0, 0, 0, 0.2)' );
+        expect( hover1Tf ).not.toBe( 'translateY(2px)' );
+        expect( hover1Decor ).not.toBe( 'underline' );
+        expect( hover1Color ).toBe( 'rgb(255, 255, 255)' );
+
+        expect( hover2Attr ).toBe( '0' );
+        expect( hover2Active ).toBe( 'true' );
+        expect( hover2Opacity ).not.toBe( '0.6' );
+        expect( hover2Bg ).not.toBe( 'rgb(240, 240, 240)' );
+        expect( hover2Decor ).not.toBe( 'underline' );
+
+        expect( box3OnHover ).not.toBeNull();
+        expect( box3OnHover?.getAttribute( 'data-replay-hover' )).toBe( 'true' );
+        expect( box3OnHover?.textContent ).toBe( 'Hover Reveal Tooltip' );
+
+        expect( box1El.hasAttribute( 'data-replay-hover' )).toBe( false );
+        expect( leave1Opacity ).toBe( '0.6' );
+        expect( leave1Bg ).toBe( 'rgb(240, 240, 240)' );
+        expect( leave1Decor ).toBe( 'underline' );
+        expect( box3AfterLeave ).toBeNull();
+    });
+
+    it( 'Covers U6 / AE1 Cyclic WAAPI Loop Playback & Mid-Cycle Seek: aligns paused inline modular interpolation and WAAPI duration/iterations/iterationStart/direction/currentTime/playbackRate across mid-cycle seek, setSpeed(2), play(), and pause()', () =>
+    {
+        // Arrange
+        const rafQueue: FrameRequestCallback[] = [];
+        vi.spyOn( performance, 'now' ).mockReturnValue( 1000 );
+        vi.spyOn( window, 'requestAnimationFrame' ).mockImplementation(( cb: FrameRequestCallback ) =>
+        {
+            rafQueue.push( cb );
+
+            return rafQueue.length;
+        });
+        vi.spyOn( window, 'cancelAnimationFrame' ).mockImplementation(() => {});
+
+        type CapturedWaapiHandle =
+            {
+                target       : Element
+                keyframes    : Keyframe[]
+                options      : KeyframeAnimationOptions
+                currentTime  : number
+                playbackRate : number
+                cancel       : ReturnType<typeof vi.fn>
+            };
+
+        const capturedHandles: CapturedWaapiHandle[] = [];
+        const proto       = Element.prototype as unknown as { animate? : unknown };
+        const origAnimate = proto.animate;
+        proto.animate = function mockAnimate(
+            this: Element,
+            keyframes: Keyframe[],
+            options: KeyframeAnimationOptions
+        )
+        {
+            const handle: CapturedWaapiHandle =
+            {
+                target       : this,
+                keyframes    : keyframes,
+                options      : options,
+                currentTime  : 0,
+                playbackRate : 1,
+                cancel       : vi.fn()
+            };
+            capturedHandles.push( handle );
+
+            return handle;
+        };
+        cleanupCallbacks.push(() =>
+        {
+            proto.animate = origAnimate;
+        });
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const spinnerAnim: ReplayAnimationEvent =
+        {
+            type          : REPLAY_EVENT_TYPE.ANIMATION,
+            targetId      : 1,
+            timestamp     : 1000,
+            duration      : 4000,
+            periodMs      : 800,
+            phaseOffsetMs : 200,
+            alternate     : false,
+            easing        : 'linear',
+            keyframes :
+            [
+                { offset : 0, opacity : '0.2', transform : 'rotate(0deg)' },
+                { offset : 1, opacity : '1', transform : 'rotate(360deg)' }
+            ]
+        };
+
+        const pulseAnim: ReplayAnimationEvent =
+        {
+            type          : REPLAY_EVENT_TYPE.ANIMATION,
+            targetId      : 2,
+            timestamp     : 1000,
+            duration      : 4000,
+            periodMs      : 800,
+            phaseOffsetMs : 200,
+            alternate     : true,
+            easing        : 'linear',
+            keyframes :
+            [
+                { offset : 0, opacity : '0.2' },
+                { offset : 1, opacity : '1' }
+            ]
+        };
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 6,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({ id : 1, x : 40, y : 40, w : 32, h : 32 }),
+                        createBox({ id : 2, x : 100, y : 40, w : 160, h : 32 })
+                    ]
+                },
+                spinnerAnim,
+                pulseAnim
+            ],
+            { duration : 6000 }
+        );
+
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+
+        // Act
+        // Seek paused mid-cycle to t=2100 (elapsed=1100, elapsed+phaseOffset=1300):
+        // Normal (period=800): 1300 % 800 = 500 -> frac = 0.625 -> opacity = 0.2 + 0.8 * 0.625 = 0.7
+        // Alternate (span=1600): 1300 % 1600 = 1300 > 800 -> frac = (1600 - 1300)/800 = 0.375 -> opacity = 0.2 + 0.8 * 0.375 = 0.5
+        player.seek( 2100 );
+        const spinnerEl          = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement;
+        const pulseEl            = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLElement;
+        const pausedSpinnerOp    = Number( spinnerEl.style.opacity );
+        const pausedSpinnerRot   = spinnerEl.style.transform;
+        const pausedPulseOp      = Number( pulseEl.style.opacity );
+        const handlesWhilePaused = capturedHandles.length;
+
+        player.setSpeed( 2 );
+        player.play();
+        const spinnerHandleAt2x = capturedHandles.find(( h ) => h.target === spinnerEl );
+        const pulseHandleAt2x   = capturedHandles.find(( h ) => h.target === pulseEl );
+        const rateAt2x          = spinnerHandleAt2x?.playbackRate;
+        const currentTimeAt2x   = spinnerHandleAt2x?.currentTime;
+
+        player.setSpeed( 4 );
+        const latestSpinnerHandles = capturedHandles.filter(( h ) => h.target === spinnerEl );
+        const activeSpinnerAt4x    = latestSpinnerHandles[ latestSpinnerHandles.length - 1 ];
+        const rateAt4x             = activeSpinnerAt4x?.playbackRate;
+        const currentTimeAt4x      = activeSpinnerAt4x?.currentTime;
+
+        player.pause();
+        const cancelCountOnPause = activeSpinnerAt4x?.cancel.mock.calls.length ?? 0;
+        const postPauseSpinnerOp = Number( spinnerEl.style.opacity );
+        const postPausePulseOp   = Number( pulseEl.style.opacity );
+
+        // Assert
+        expect( handlesWhilePaused ).toBe( 0 );
+        expect( pausedSpinnerOp ).toBeCloseTo( 0.7, 5 );
+        expect( pausedSpinnerRot ).toBe( 'rotate(225deg)' );
+        expect( pausedPulseOp ).toBeCloseTo( 0.5, 5 );
+
+        expect( spinnerHandleAt2x?.options ).toEqual({
+            duration       : 800,
+            iterations     : 5,
+            iterationStart : 0.25,
+            direction      : 'normal',
+            easing         : 'linear',
+            fill           : 'both'
+        });
+        expect( pulseHandleAt2x?.options ).toEqual({
+            duration       : 800,
+            iterations     : 5,
+            iterationStart : 0.25,
+            direction      : 'alternate',
+            easing         : 'linear',
+            fill           : 'both'
+        });
+        expect( rateAt2x ).toBe( 2 );
+        expect( currentTimeAt2x ).toBe( 1100 );
+
+        expect( rateAt4x ).toBe( 4 );
+        expect( currentTimeAt4x ).toBe( 1100 );
+        expect( cancelCountOnPause ).toBeGreaterThanOrEqual( 1 );
+        expect( postPauseSpinnerOp ).toBeCloseTo( 0.7, 5 );
+        expect( postPausePulseOp ).toBeCloseTo( 0.5, 5 );
+    });
+
+    it( 'Covers U6 / AE4 Standalone Continuous Unload Beacon & Error Paths: seeds nextExpectedFrameNumber on standalone fn > 1 continuous beacons, rejects non-v3 and corrupted gzip inputs without partial stage state, and culls off-viewport boxes while rebasing overflowing children', async () =>
+    {
+        // Arrange
+        const beaconHost   = document.createElement( 'div' );
+        const loadHost     = document.createElement( 'div' );
+        const badCtorHost  = document.createElement( 'div' );
+        const badAsyncHost = document.createElement( 'div' );
+        document.body.appendChild( beaconHost );
+        document.body.appendChild( loadHost );
+        document.body.appendChild( badCtorHost );
+        document.body.appendChild( badAsyncHost );
+
+        const standaloneUnloadBeacon = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 8,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({ id : 1, x : 20, y : 20, w : 220, h : 48, text : 'Unload Beacon Mounted' }),
+                        createBox({ id : 10, x : 20, y : 900, w : 200, h : 80 }),
+                        createBox({ id : 11, parentId : 10, x : 20, y : -780, w : 160, h : 44, text : 'Overflowing Child Visible' })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 800,
+                    source    : 'onerror',
+                    message   : 'Pagehide Fatal'
+                }
+            ],
+            {
+                duration        : 1500,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-unload-beacon',
+                frameNumber     : 3,
+                sessionOffsetMs : 4000,
+                truncatedUnload : true
+            }
+        );
+
+        const gzipBeacon     = await compressReplayFrame( standaloneUnloadBeacon );
+        const legacyV2Object = {
+            v  : 2,
+            ts : 1700000000000,
+            d  : 1000,
+            st : [ 4, 1, 0, 1, 0, 0, 0 ],
+            e  : []
+        } as unknown as ReplayRecording;
+        const corruptGzip = new Uint8Array([ 0x1f, 0x8b, 0x08, 0x00, 0xff, 0x10 ]);
+
+        // Act
+        const beaconPlayer = createPlayer( beaconHost, standaloneUnloadBeacon );
+        activePlayers.push( beaconPlayer );
+
+        const loadPlayer = createPlayer( loadHost, []);
+        activePlayers.push( loadPlayer );
+        await loadPlayer.loadRecording( gzipBeacon );
+
+        const createV2 = (): ReplayPlayer => createPlayer( badCtorHost, legacyV2Object );
+        const appendV2 = (): void => beaconPlayer.appendChunk( legacyV2Object );
+
+        const badAsyncPlayer = createPlayer( badAsyncHost, corruptGzip );
+        activePlayers.push( badAsyncPlayer );
+
+        const overflowingChildEl = beaconPlayer.shadowRoot.querySelector( '[data-box-id="11"]' ) as HTMLElement | null;
+
+        // Assert
+        expect( standaloneUnloadBeacon.fn ).toBe( 3 );
+        expect( standaloneUnloadBeacon.sb ).toBeUndefined();
+        expect( beaconPlayer.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent ).toBe( 'Unload Beacon Mounted' );
+        expect( beaconPlayer.shadowRoot.querySelectorAll( '[data-pin-kind="error"]' ).length ).toBe( 1 );
+        expect( loadPlayer.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent ).toBe( 'Unload Beacon Mounted' );
+
+        expect( beaconPlayer.shadowRoot.querySelector( '[data-box-id="10"]' )).toBeNull();
+        expect( overflowingChildEl ).not.toBeNull();
+        expect( overflowingChildEl?.textContent ).toBe( 'Overflowing Child Visible' );
+        expect( overflowingChildEl?.style.left ).toBe( '40px' );
+        expect( overflowingChildEl?.style.top ).toBe( '120px' );
+
+        expect( createV2 ).toThrow( /v:\s*3/i );
+        expect( badCtorHost.childElementCount ).toBe( 0 );
+        expect( appendV2 ).toThrow( /v:\s*3/i );
+        await expect( badAsyncPlayer.ready ).rejects.toThrow();
+        expect( badAsyncHost.childElementCount ).toBe( 0 );
+        await expect( beaconPlayer.appendChunk( corruptGzip )).rejects.toThrow();
+        expect( beaconPlayer.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent ).toBe( 'Unload Beacon Mounted' );
+    });
+
+    it( 'Covers U6 Incremental Multi-Chunk Gzip Streaming: appends 4 sequential v3 gzipped delta chunks without resetting currentTime or duplicating coalesced INPUT burst pins across chunk boundaries', async () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const sessionDict  = createSessionDictionaryState();
+        const sharedStyles =
+        {
+            1 : { bg : 'rgb(30, 41, 59)', color : 'rgb(248, 250, 252)' }
+        };
+
+        const chunk1 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 6,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({ id : 1, tag : 'button', x : 20, y : 20, w : 140, h : 40, interactive : true, text : 'Search' }),
+                        createBox({ id : 2, tag : 'input', x : 20, y : 80, w : 240, h : 36, inputType : 'text' })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.CLICK,
+                    timestamp : 500,
+                    x         : 50,
+                    y         : 35,
+                    targetId  : 1,
+                    selector  : 'button#search-btn'
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.INPUT,
+                    timestamp : 1600,
+                    targetId  : 2,
+                    value     : 'r',
+                    selector  : 'input#query'
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.INPUT,
+                    timestamp : 1750,
+                    targetId  : 2,
+                    value     : 're'
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.INPUT,
+                    timestamp : 1900,
+                    targetId  : 2,
+                    value     : 'rep'
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-4chunk',
+                frameNumber     : 1,
+                sessionOffsetMs : 0,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        const chunk2 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.INPUT,
+                    timestamp : 50,
+                    targetId  : 2,
+                    value     : 'repl'
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.INPUT,
+                    timestamp : 200,
+                    targetId  : 2,
+                    value     : 'repla'
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.INPUT,
+                    timestamp : 350,
+                    targetId  : 2,
+                    value     : 'replay'
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-4chunk',
+                frameNumber     : 2,
+                sessionOffsetMs : 2000,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        const chunk3 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.INPUT,
+                    timestamp : 500,
+                    targetId  : 2,
+                    value     : 'replay v3'
+                },
+                {
+                    type       : REPLAY_EVENT_TYPE.FLAW,
+                    timestamp  : 1200,
+                    kind       : REPLAY_FLAW_KIND.DEAD_CONTROL,
+                    priority   : REPLAY_FLAW_PRIORITY.LOW,
+                    x          : 50,
+                    y          : 35,
+                    clickCount : 1,
+                    targetId   : 1
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-4chunk',
+                frameNumber     : 3,
+                sessionOffsetMs : 4000,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        const chunk4 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 800,
+                    source    : 'unhandledrejection',
+                    message   : 'Search Timeout'
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-4chunk',
+                frameNumber     : 4,
+                sessionOffsetMs : 6000,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        const gz1 = await compressReplayFrame( chunk1 );
+        const gz2 = await compressReplayFrame( chunk2 );
+        const gz3 = await compressReplayFrame( chunk3 );
+        const gz4 = await compressReplayFrame( chunk4 );
+
+        // Act
+        const player = createPlayer( host, gz1 );
+        activePlayers.push( player );
+        await player.ready;
+
+        player.seek( 1200 );
+        const pinsAfterChunk1 = Array.from( player.shadowRoot.querySelectorAll( '[data-pin-kind]' )).map(( el ) => el.getAttribute( 'data-pin-kind' ));
+
+        await player.appendChunk( gz2 );
+        const timeAfterChunk2 = player.currentTime;
+        const pinsAfterChunk2 = Array.from( player.shadowRoot.querySelectorAll( '[data-pin-kind]' )).map(( el ) => el.getAttribute( 'data-pin-kind' ));
+
+        await player.appendChunk( gz3 );
+        const timeAfterChunk3 = player.currentTime;
+        const pinsAfterChunk3 = Array.from( player.shadowRoot.querySelectorAll( '[data-pin-kind]' )).map(( el ) => el.getAttribute( 'data-pin-kind' ));
+
+        await player.appendChunk( gz4 );
+        const timeAfterChunk4 = player.currentTime;
+        const finalPinEls     = Array.from( player.shadowRoot.querySelectorAll( '[data-pin-kind]' )) as HTMLButtonElement[];
+
+        // Assert
+        expect( isGzipBytes( gz1 )).toBe( true );
+        expect( isGzipBytes( gz4 )).toBe( true );
+        expect( pinsAfterChunk1 ).toEqual([ 'click', 'input' ]);
+        expect( pinsAfterChunk2 ).toEqual([ 'click', 'input' ]);
+        expect( pinsAfterChunk3 ).toEqual([ 'click', 'input', 'input', 'flaw' ]);
+        expect( finalPinEls.map(( el ) => el.getAttribute( 'data-pin-kind' ))).toEqual([
+            'click',
+            'input',
+            'input',
+            'flaw',
+            'error'
+        ]);
+        expect( finalPinEls[ 1 ]?.title ).toContain( 'input#query' );
+        expect( finalPinEls[ 1 ]?.title ).not.toContain( 'replay' );
+        expect( finalPinEls[ 2 ]?.title ).toContain( 'input' );
+        expect( finalPinEls[ 2 ]?.title ).not.toContain( 'replay v3' );
+        expect( timeAfterChunk2 ).toBe( 1200 );
+        expect( timeAfterChunk3 ).toBe( 1200 );
+        expect( timeAfterChunk4 ).toBe( 1200 );
+        expect( player.duration ).toBe( 8000 );
+        expect( player.getFlawWindows().flatMap(( w ) => w.pins ).length ).toBe( 2 );
+    });
+
+    it( 'Covers AE1 Stage Geometry: mounts pruned ancestor boxes via left/top with empty resting transform, dedicated text child, and deterministic [data-replay-hover]', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 20,
+                    skippedNodes  : 14,
+                    boxes :
+                    [
+                        createBox({
+                            id      : 1,
+                            tag     : 'section',
+                            x       : 40,
+                            y       : 50,
+                            w       : 500,
+                            h       : 300,
+                            styleId : 1,
+                            order   : 1
+                        }),
+                        createBox({
+                            id           : 2,
+                            parentId     : 1,
+                            tag          : 'button',
+                            x            : 140,
+                            y            : 130,
+                            w            : 180,
+                            h            : 48,
+                            styleId      : 1,
+                            hoverStyleId : 2,
+                            order        : 2,
+                            text         : 'Place Order',
+                            interactive  : true
+                        }),
+                        createBox({
+                            id       : 3,
+                            parentId : 999,
+                            tag      : 'span',
+                            x        : 60,
+                            y        : 260,
+                            w        : 220,
+                            h        : 32,
+                            styleId  : 1,
+                            order    : 3,
+                            text     : 'Orphaned Pruned Child'
+                        })
+                    ]
+                },
+                {
+                    type       : REPLAY_EVENT_TYPE.HOVER,
+                    timestamp  : 500,
+                    targetId   : 2,
+                    hoveredIds : [ 1, 2 ]
+                },
+                {
+                    type       : REPLAY_EVENT_TYPE.HOVER,
+                    timestamp  : 1000,
+                    targetId   : null,
+                    hoveredIds : []
+                }
+            ],
+            {
+                duration : 1500,
+                styles :
+                {
+                    1 : { bg : 'rgb(30, 41, 59)', color : 'rgb(248, 250, 252)' },
+                    2 : { bg : 'rgb(37, 99, 235)', color : 'rgb(255, 255, 255)' }
+                }
+            }
+        );
+
+        // Act
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+
+        const cardEl   = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement | null;
+        const btnEl    = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLElement | null;
+        const orphanEl = player.shadowRoot.querySelector( '[data-box-id="3"]' ) as HTMLElement | null;
+        const textSpan = btnEl?.querySelector( '[data-replay-text="1"]' ) as HTMLElement | null;
+
+        const initialHoverAttr = btnEl?.getAttribute( 'data-replay-hover' );
+
+        player.seek( 600 );
+        const activeHoverBtn  = btnEl?.getAttribute( 'data-replay-hover' );
+        const activeHoverCard = cardEl?.getAttribute( 'data-replay-hover' );
+
+        player.seek( 1200 );
+        const clearedHoverBtn = btnEl?.getAttribute( 'data-replay-hover' );
+
+        // Assert
+        expect( cardEl ).not.toBeNull();
+        expect( btnEl ).not.toBeNull();
+        expect( orphanEl ).not.toBeNull();
+
+        expect( cardEl?.style.left ).toBe( '40px' );
+        expect( cardEl?.style.top ).toBe( '50px' );
+        expect( cardEl?.style.transform ).toBe( '' );
+
+        expect( btnEl?.parentElement ).toBe( cardEl );
+        expect( btnEl?.style.left ).toBe( '140px' );
+        expect( btnEl?.style.top ).toBe( '130px' );
+        expect( btnEl?.style.transform ).toBe( '' );
+
+        expect( orphanEl?.style.left ).toBe( '60px' );
+        expect( orphanEl?.style.top ).toBe( '260px' );
+
+        expect( textSpan ).not.toBeNull();
+        expect( textSpan?.textContent ).toBe( 'Place Order' );
+        expect( btnEl?.contains( textSpan! )).toBe( true );
+
+        expect( initialHoverAttr ).toBeNull();
+        expect( activeHoverBtn ).toBe( 'true' );
+        expect( activeHoverCard ).toBe( 'true' );
+        expect( clearedHoverBtn ).toBeNull();
+    });
+
+    it( 'Covers AE2 Stage Sanitization: renders scoped <style> rules after clearing document.head, sanitizes hostile CSS style values and SVG/form/media elements without data-orig-id, and swaps broken images to sized wireframes', () =>
+    {
+        // Arrange
+        const hostStyle = document.createElement( 'style' );
+        hostStyle.textContent = '.app-btn { background: red; }';
+        document.head.appendChild( hostStyle );
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const maliciousSvg = [
+            '<svg viewBox="0 0 24 24" onload="alert(1)">',
+            '<script>window.__xss = true;</script>',
+            '<foreignObject><div>bad</div></foreignObject>',
+            '<defs><linearGradient id="grad1"><stop offset="0%" stop-color="#38bdf8"/></linearGradient></defs>',
+            '<rect width="24" height="24" fill="url(#grad1)" onclick="alert(2)" href="javascript:alert(3)"/>',
+            '<use href="https://evil.example/sprite.svg#ico"/>',
+            '</svg>'
+        ].join( '' );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#111827',
+                    totalDomNodes : 18,
+                    skippedNodes  : 4,
+                    boxes :
+                    [
+                        createBox({
+                            id      : 1,
+                            tag     : 'my-Evil-Widget',
+                            x       : 20,
+                            y       : 20,
+                            w       : 160,
+                            h       : 44,
+                            styleId : 2,
+                            text    : 'Scoped Button'
+                        }),
+                        createBox({
+                            id          : 2,
+                            tag         : 'input',
+                            x           : 20,
+                            y           : 80,
+                            w           : 220,
+                            h           : 36,
+                            styleId     : 1,
+                            inputType   : 'email',
+                            value       : 'alice@example.com',
+                            placeholder : 'Email'
+                        }),
+                        createBox({
+                            id      : 3,
+                            tag     : 'img',
+                            x       : 20,
+                            y       : 140,
+                            w       : 180,
+                            h       : 120,
+                            styleId : 1,
+                            src     : 'https://cdn.example.com/missing-hero.png'
+                        }),
+                        createBox({
+                            id               : 4,
+                            tag              : 'canvas',
+                            x                : 220,
+                            y                : 140,
+                            w                : 140,
+                            h                : 100,
+                            styleId          : 1,
+                            placeholderLabel : 'CANVAS 140×100'
+                        }),
+                        createBox({
+                            id      : 5,
+                            tag     : 'svg',
+                            x       : 380,
+                            y       : 140,
+                            w       : 48,
+                            h       : 48,
+                            styleId : 1,
+                            svg     : maliciousSvg
+                        }),
+                        createBox({
+                            id      : 6,
+                            tag     : 'img',
+                            x       : 450,
+                            y       : 140,
+                            w       : 80,
+                            h       : 80,
+                            styleId : 3,
+                            src     : 'javascript:alert(9)'
+                        })
+                    ]
+                }
+            ],
+            {
+                duration : 1000,
+                rootStyle :
+                {
+                    fontFamily : 'Inter, sans-serif',
+                    bgImage    : 'url(javascript:alert(1))'
+                },
+                styles :
+                {
+                    1 : { bg : 'rgb(30, 41, 59)', color : 'rgb(248, 250, 252)' },
+                    2 : { bg : 'rgb(14, 165, 233)', radius : '10px', bgImage : 'url("unterminated' },
+                    3 : { bgImage : '@import url(https://evil.example/x.css)' }
+                }
+            }
+        );
+
+        // Act
+        document.head.replaceChildren();
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+
+        const scopedStyleEl = player.shadowRoot.querySelector( 'style[data-replay-scoped-styles="1"]' );
+        const stageEl       = player.shadowRoot.querySelector( '[data-replay-stage]' );
+        const stageUid      = stageEl?.getAttribute( 'data-replay-stage' ) ?? '';
+
+        const downgradedEl = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement | null;
+        const inputEl      = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLInputElement | null;
+        const imgBeforeErr = player.shadowRoot.querySelector( '[data-box-id="3"]' ) as HTMLImageElement | null;
+        const canvasWire   = player.shadowRoot.querySelector( '[data-box-id="4"]' ) as HTMLElement | null;
+        const svgWrapper   = player.shadowRoot.querySelector( '[data-box-id="5"]' ) as HTMLElement | null;
+        const unsafeImgEl  = player.shadowRoot.querySelector( '[data-box-id="6"]' ) as HTMLElement | null;
+
+        imgBeforeErr?.dispatchEvent( new Event( 'error' ));
+        const imgWireframeAfterErr = player.shadowRoot.querySelector( '[data-box-id="3"]' ) as HTMLElement | null;
+
+        // Assert
+        expect( document.head.children.length ).toBe( 0 );
+        expect( scopedStyleEl ).not.toBeNull();
+        expect( scopedStyleEl?.textContent ).toContain( `[data-replay-stage="${stageUid}"]` );
+        expect( scopedStyleEl?.textContent ).toContain( 'border-radius:10px' );
+        expect( scopedStyleEl?.textContent ).not.toContain( 'javascript:' );
+        expect( scopedStyleEl?.textContent ).not.toContain( '@import' );
+        expect( scopedStyleEl?.textContent ).not.toContain( 'unterminated' );
+
+        expect( downgradedEl?.tagName.toLowerCase()).toBe( 'div' );
+
+        expect( inputEl?.tagName.toLowerCase()).toBe( 'input' );
+        expect( inputEl?.readOnly ).toBe( true );
+        expect( inputEl?.tabIndex ).toBe( -1 );
+        expect( inputEl?.value ).toBe( 'alice@example.com' );
+
+        expect( imgWireframeAfterErr?.tagName.toLowerCase()).not.toBe( 'img' );
+        expect( imgWireframeAfterErr?.dataset.replayPlaceholder ).toBe( '1' );
+        expect( imgWireframeAfterErr?.style.width ).toBe( '180px' );
+        expect( imgWireframeAfterErr?.style.height ).toBe( '120px' );
+        expect( imgWireframeAfterErr?.textContent ).toContain( 'IMG 180×120' );
+
+        expect( canvasWire?.dataset.replayPlaceholder ).toBe( '1' );
+        expect( canvasWire?.textContent ).toContain( '140×100' );
+
+        expect( unsafeImgEl?.dataset.replayPlaceholder ).toBe( '1' );
+
+        const mountedSvg = svgWrapper?.querySelector( 'svg' );
+        expect( mountedSvg ).not.toBeNull();
+        expect( mountedSvg?.hasAttribute( 'onload' )).toBe( false );
+        expect( mountedSvg?.querySelector( 'script' )).toBeNull();
+        expect( mountedSvg?.querySelector( 'foreignObject' )).toBeNull();
+        expect( mountedSvg?.querySelector( 'rect' )?.hasAttribute( 'onclick' )).toBe( false );
+        expect( mountedSvg?.querySelector( 'rect' )?.hasAttribute( 'href' )).toBe( false );
+        expect( mountedSvg?.querySelector( 'use' )?.hasAttribute( 'href' )).toBe( false );
+        expect( player.shadowRoot.querySelectorAll( '[data-orig-id]' ).length ).toBe( 0 );
+
+        const expectedGradId = `replay-svg-${stageUid}-5-grad1`;
+        expect( mountedSvg?.querySelector( 'linearGradient' )?.getAttribute( 'id' )).toBe( expectedGradId );
+        expect( mountedSvg?.querySelector( 'rect' )?.getAttribute( 'fill' )).toBe( `url(#${expectedGradId})` );
+    });
+
+    it( 'Covers Mid-Animation Keyframe Scrubbing: interpolates keyframes deterministically on paused seek, clears overrides after completion, and supports reverse playback [-2x..8x]', () =>
+    {
+        // Arrange
+        let nowMs = 1000;
+        const rafQueue: FrameRequestCallback[] = [];
+        vi.spyOn( performance, 'now' ).mockImplementation(() => nowMs );
+        vi.spyOn( window, 'requestAnimationFrame' ).mockImplementation(( cb: FrameRequestCallback ) =>
+        {
+            rafQueue.push( cb );
+
+            return rafQueue.length;
+        });
+        vi.spyOn( window, 'cancelAnimationFrame' ).mockImplementation(() => {});
+
+        const animateSpy = vi.fn(() => ({
+            currentTime  : 0,
+            playbackRate : 1,
+            pause        : vi.fn(),
+            play         : vi.fn(),
+            cancel       : vi.fn()
+        }));
+        const proto       = Element.prototype as unknown as { animate? : unknown };
+        const origAnimate = proto.animate;
+        proto.animate     = animateSpy;
+        cleanupCallbacks.push(() =>
+        {
+            proto.animate = origAnimate;
+        });
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const fadeAnim: ReplayAnimationEvent =
+        {
+            type      : REPLAY_EVENT_TYPE.ANIMATION,
+            targetId  : 1,
+            timestamp : 0,
+            duration  : 5000,
+            easing    : 'linear',
+            keyframes :
+            [
+                {
+                    offset    : 0,
+                    opacity   : '1',
+                    transform : 'translateX(0px)',
+                    bg        : '#000000',
+                    color     : '#ffffff',
+                    x         : 20,
+                    y         : 40,
+                    w         : 200,
+                    h         : 60
+                },
+                {
+                    offset    : 1,
+                    opacity   : '0',
+                    transform : 'translateX(100px)',
+                    bg        : '#ffffff',
+                    color     : '#000000',
+                    x         : 120,
+                    y         : 80,
+                    w         : 300,
+                    h         : 100
+                }
+            ]
+        };
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 1,
+                    boxes :
+                    [
+                        createBox({
+                            id      : 1,
+                            x       : 20,
+                            y       : 40,
+                            w       : 200,
+                            h       : 60,
+                            styleId : 1
+                        })
+                    ]
+                },
+                fadeAnim
+            ],
+            { duration : 6000 }
+        );
+
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+
+        // Act
+        player.seek( 2500 );
+        const fadeEl       = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement | null;
+        const midOpacity   = fadeEl?.style.opacity;
+        const midTransform = fadeEl?.style.transform;
+        const midLeft      = fadeEl?.style.left;
+        const midTop       = fadeEl?.style.top;
+        const midWidth     = fadeEl?.style.width;
+        const midHeight    = fadeEl?.style.height;
+        const midBg        = fadeEl?.style.backgroundColor;
+
+        player.setSpeed( -1 );
+        const speedNeg1 = player.speed;
+        player.play();
+        const playingAfterStart = player.isPlaying;
+
+        nowMs += 1250;
+        const step1 = rafQueue.shift();
+        step1?.( nowMs );
+        const timeAtStep1    = player.currentTime;
+        const step1Opacity   = fadeEl?.style.opacity;
+        const step1Transform = fadeEl?.style.transform;
+
+        nowMs += 1500;
+        const step2 = rafQueue.shift();
+        step2?.( nowMs );
+        const timeAtStep2   = player.currentTime;
+        const playingAtZero = player.isPlaying;
+        const zeroOpacity   = fadeEl?.style.opacity;
+
+        player.play();
+        const wrappedTime      = player.currentTime;
+        const clearedOpacity   = fadeEl?.style.opacity;
+        const clearedTransform = fadeEl?.style.transform;
+
+        player.setSpeed( -10 );
+        const clampedMinSpeed = player.speed;
+        player.setSpeed( 99 );
+        const clampedMaxSpeed = player.speed;
+        player.setSpeed( 0 );
+        const pausedByZeroSpeed = player.isPlaying;
+
+        // Assert
+        expect( Number( midOpacity )).toBeCloseTo( 0.5, 2 );
+        expect( midTransform ).toBe( 'translateX(50px)' );
+        expect( midLeft ).toBe( '70px' );
+        expect( midTop ).toBe( '60px' );
+        expect( midWidth ).toBe( '250px' );
+        expect( midHeight ).toBe( '80px' );
+        expect( midBg ).toBe( 'rgb(128, 128, 128)' );
+
+        expect( speedNeg1 ).toBe( -1 );
+        expect( playingAfterStart ).toBe( true );
+        expect( animateSpy ).toHaveBeenCalled();
+
+        expect( timeAtStep1 ).toBe( 1250 );
+        expect( Number( step1Opacity )).toBeCloseTo( 0.75, 2 );
+        expect( step1Transform ).toBe( 'translateX(25px)' );
+
+        expect( timeAtStep2 ).toBe( 0 );
+        expect( playingAtZero ).toBe( false );
+        expect( Number( zeroOpacity )).toBeCloseTo( 1, 2 );
+
+        expect( wrappedTime ).toBe( 6000 );
+        expect( clearedOpacity ).toBe( '' );
+        expect( clearedTransform ).toBe( '' );
+
+        expect( clampedMinSpeed ).toBe( -2 );
+        expect( clampedMaxSpeed ).toBe( 8 );
+        expect( pausedByZeroSpeed ).toBe( false );
+    });
+
+    it( 'Covers Scroll Planes & hiddenIds/shownIds: reconciles multi-keyframe seeks in place, expires banners cleanly, and unmounts hidden or scrolled-out boxes while updating container scrollTop', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 16,
+                    skippedNodes  : 4,
+                    boxes :
+                    [
+                        createBox({
+                            id      : 1,
+                            tag     : 'header',
+                            x       : 0,
+                            y       : 0,
+                            w       : 800,
+                            h       : 56,
+                            fixed   : true,
+                            styleId : 1,
+                            text    : 'Pinned Header'
+                        }),
+                        createBox({
+                            id         : 2,
+                            tag        : 'div',
+                            x          : 40,
+                            y          : 100,
+                            w          : 400,
+                            h          : 240,
+                            scrollable : true,
+                            scrollTop  : 0,
+                            styleId    : 2
+                        }),
+                        createBox({
+                            id       : 3,
+                            parentId : 2,
+                            tag      : 'div',
+                            x        : 16,
+                            y        : 20,
+                            w        : 360,
+                            h        : 40,
+                            styleId  : 1,
+                            text     : 'Row 1'
+                        }),
+                        createBox({
+                            id       : 4,
+                            parentId : 2,
+                            tag      : 'div',
+                            x        : 16,
+                            y        : 320,
+                            w        : 360,
+                            h        : 40,
+                            styleId  : 1,
+                            text     : 'Row Deep'
+                        })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.SCROLL,
+                    timestamp : 1000,
+                    scrollX   : 0,
+                    scrollY   : 120
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.SCROLL,
+                    timestamp : 1500,
+                    targetId  : 2,
+                    scrollX   : 0,
+                    scrollY   : 150
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 2000,
+                    upserts   : [],
+                    moves     : [],
+                    removals  : [],
+                    hiddenIds : [ 3 ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 2200,
+                    source    : 'onerror',
+                    message   : 'Payment API 500'
+                },
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 6000,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 16,
+                    skippedNodes  : 4,
+                    boxes :
+                    [
+                        createBox({
+                            id      : 1,
+                            tag     : 'header',
+                            x       : 0,
+                            y       : 0,
+                            w       : 800,
+                            h       : 56,
+                            fixed   : true,
+                            styleId : 1,
+                            text    : 'Pinned Header v2'
+                        }),
+                        createBox({
+                            id         : 2,
+                            tag        : 'div',
+                            x          : 40,
+                            y          : 100,
+                            w          : 400,
+                            h          : 240,
+                            scrollable : true,
+                            scrollTop  : 0,
+                            styleId    : 2
+                        }),
+                        createBox({
+                            id       : 3,
+                            parentId : 2,
+                            tag      : 'div',
+                            x        : 16,
+                            y        : 20,
+                            w        : 360,
+                            h        : 40,
+                            styleId  : 1,
+                            hidden   : true,
+                            text     : 'Row 1'
+                        }),
+                        createBox({
+                            id       : 4,
+                            parentId : 2,
+                            tag      : 'div',
+                            x        : 16,
+                            y        : 320,
+                            w        : 360,
+                            h        : 40,
+                            styleId  : 1,
+                            text     : 'Row Deep'
+                        })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 6500,
+                    upserts   : [],
+                    moves     : [],
+                    removals  : [],
+                    shownIds  : [ 3 ]
+                }
+            ],
+            {
+                duration : 8000,
+                styles :
+                {
+                    1 : { bg : 'rgb(30, 41, 59)', color : 'rgb(248, 250, 252)' },
+                    2 : { bg : 'rgb(15, 23, 42)', overflow : 'auto' }
+                }
+            }
+        );
+
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+
+        const initialHeaderRef = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement | null;
+        const initialRowDeep   = player.shadowRoot.querySelector( '[data-box-id="4"]' );
+        const bannerEl         = player.shadowRoot.querySelector( '[data-replay-banner="1"]' ) as HTMLElement | null;
+
+        // Act
+        player.seek( 2300 );
+        const scrollBoxAt2300  = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLElement | null;
+        const scrollTopAt2300  = scrollBoxAt2300?.scrollTop;
+        const row1HiddenAt2300 = player.shadowRoot.querySelector( '[data-box-id="3"]' );
+        const rowDeepAt2300    = player.shadowRoot.querySelector( '[data-box-id="4"]' ) as HTMLElement | null;
+        const bannerTextAt2300 = bannerEl?.textContent;
+        const bannerDispAt2300 = bannerEl?.style.display;
+
+        player.seek( 6600 );
+        const headerRefAt6600  = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement | null;
+        const headerTextAt6600 = headerRefAt6600?.textContent;
+        const row1ShownAt6600  = player.shadowRoot.querySelector( '[data-box-id="3"]' ) as HTMLElement | null;
+        const bannerDispAt6600 = bannerEl?.style.display;
+
+        player.seek( 500 );
+        const bannerDispBackAt500 = bannerEl?.style.display;
+        const row1BackAt500       = player.shadowRoot.querySelector( '[data-box-id="3"]' );
+        const scrollTopBackAt500  = ( player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLElement | null )?.scrollTop;
+
+        // Assert
+        expect( initialHeaderRef ).not.toBeNull();
+        expect( initialRowDeep ).toBeNull();
+
+        expect( scrollTopAt2300 ).toBe( 150 );
+        expect( row1HiddenAt2300 ).toBeNull();
+        expect( rowDeepAt2300 ).not.toBeNull();
+        expect( bannerDispAt2300 ).toBe( 'block' );
+        expect( bannerTextAt2300 ).toContain( 'Payment API 500' );
+
+        expect( headerRefAt6600 ).toBe( initialHeaderRef );
+        expect( headerTextAt6600 ).toContain( 'Pinned Header v2' );
+        expect( row1ShownAt6600 ).not.toBeNull();
+        expect( bannerDispAt6600 ).toBe( 'none' );
+
+        expect( bannerDispBackAt500 ).toBe( 'none' );
+        expect( row1BackAt500 ).not.toBeNull();
+        expect( scrollTopBackAt500 ).toBe( 0 );
+    });
+
+    it( 'restores nested scroll offsets that the browser resets when an ancestor box is re-inserted for reordering or replaced for a tag change', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const resetScrollTree = ( node: unknown ): void =>
+        {
+            if( !( node instanceof Element )){ return }
+
+            for( const el of [ node, ...node.querySelectorAll( '*' ) ])
+            {
+                el.scrollTop  = 0;
+                el.scrollLeft = 0;
+            }
+        };
+        const nativeInsert  = Node.prototype.insertBefore;
+        const nativeReplace = Node.prototype.replaceChild;
+        const nativeRemove  = Element.prototype.remove;
+
+        vi.spyOn( Node.prototype, 'insertBefore' ).mockImplementation( function<T extends Node>( this: Node, node: T, child: Node | null ): T
+        {
+            nativeInsert.call( this, node, child );
+            resetScrollTree( node );
+
+            return node;
+        });
+        vi.spyOn( Node.prototype, 'replaceChild' ).mockImplementation( function<T extends Node>( this: Node, node: Node, child: T ): T
+        {
+            nativeReplace.call( this, node, child );
+            resetScrollTree( node );
+            resetScrollTree( child );
+
+            return child;
+        });
+        vi.spyOn( Element.prototype, 'remove' ).mockImplementation( function( this: Element ): void
+        {
+            nativeRemove.call( this );
+            resetScrollTree( this );
+        });
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 10,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({ id : 3, parentId : 1, x : 10, y : 10, w : 180, h : 120, scrollable : true, scrollTop : 50, order : 2 }),
+                        createBox({ id : 1, tag : 'section', x : 0, y : 0, w : 400, h : 300, order : 1 }),
+                        createBox({ id : 2, x : 0, y : 320, w : 400, h : 100, order : 5 }),
+                        createBox({ id : 4, parentId : 1, x : 200, y : 10, w : 180, h : 200, order : 3 }),
+                        createBox({ id : 5, parentId : 4, x : 0, y : 0, w : 180, h : 150, scrollable : true, scrollTop : 70, order : 4 })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 1000,
+                    upserts   : [],
+                    moves     : [ { id : 1, order : 6 } ],
+                    removals  : []
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 2000,
+                    upserts   : [ createBox({ id : 1, tag : 'article', x : 0, y : 0, w : 400, h : 300, order : 6 }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            { duration : 3000 }
+        );
+        // Act
+        const player      = createPlayer( host, recording );
+        const scrollTopOf = ( id: number ): number | undefined =>
+            ( player.shadowRoot.querySelector( `[data-box-id="${id}"]` ) as HTMLElement | null )?.scrollTop;
+        activePlayers.push( player );
+        const initialScroll = [ scrollTopOf( 3 ), scrollTopOf( 5 ) ];
+
+        player.seek( 1000 );
+        const siblingBeforeParent = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.previousElementSibling?.getAttribute( 'data-box-id' );
+        const reorderedScroll     = [ scrollTopOf( 3 ), scrollTopOf( 5 ) ];
+
+        player.seek( 2000 );
+        const parentAfterReplace = player.shadowRoot.querySelector( '[data-box-id="1"]' );
+        const replacedScroll     = [ scrollTopOf( 3 ), scrollTopOf( 5 ) ];
+
+        // Assert
+        expect( initialScroll ).toEqual([ 50, 70 ]);
+        expect( siblingBeforeParent ).toBe( '2' );
+        expect( reorderedScroll ).toEqual([ 50, 70 ]);
+        expect( parentAfterReplace?.tagName.toLowerCase()).toBe( 'article' );
+        expect( replacedScroll ).toEqual([ 50, 70 ]);
+    });
+
+    it( 'ingests sequential chunks [chunk0, chunk1] plus appendChunk(emergencyTail), standalone ring-buffer clips, and empty [] cleanly', () =>
+    {
+        // Arrange
+        const host1 = document.createElement( 'div' );
+        const host2 = document.createElement( 'div' );
+        const host3 = document.createElement( 'div' );
+        document.body.appendChild( host1 );
+        document.body.appendChild( host2 );
+        document.body.appendChild( host3 );
+
+        const chunk0 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 8,
+                    skippedNodes  : 2,
+                    boxes :
+                    [
+                        createBox({ id : 1, tag : 'button', text : 'Chunk 0 Btn', styleId : 1 })
+                    ]
+                }
+            ],
+            {
+                duration        : 5000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionOffsetMs : 0,
+                styles          : { 1 : { bg : 'rgb(30, 41, 59)' } }
+            }
+        );
+
+        const chunk1 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 1000,
+                    upserts :
+                    [
+                        createBox({ id : 1, tag : 'button', text : 'Chunk 1 Updated', styleId : 2 })
+                    ],
+                    moves    : [],
+                    removals : []
+                }
+            ],
+            {
+                duration        : 5000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionOffsetMs : 5000,
+                styles          : { 2 : { bg : 'rgb(22, 163, 74)' } }
+            }
+        );
+
+        const emergencyTailChunk = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 500,
+                    source    : 'unhandledrejection',
+                    message   : 'Unload Tail Fatal'
+                }
+            ],
+            {
+                duration        : 1000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionOffsetMs : 10000,
+                truncatedUnload : true,
+                styles          : {}
+            }
+        );
+
+        const ringBufferClip = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#111827',
+                    totalDomNodes : 6,
+                    skippedNodes  : 1,
+                    boxes :
+                    [
+                        createBox({ id : 9, tag : 'div', text : 'Ring Clip Box', styleId : 1 })
+                    ]
+                },
+                {
+                    type       : REPLAY_EVENT_TYPE.FLAW,
+                    timestamp  : 1200,
+                    kind       : REPLAY_FLAW_KIND.REPEATED_NON_CLICKABLE,
+                    priority   : REPLAY_FLAW_PRIORITY.HIGH,
+                    x          : 50,
+                    y          : 30,
+                    clickCount : 3,
+                    targetId   : 9
+                }
+            ],
+            {
+                duration        : 3000,
+                mode            : REPLAY_CAPTURE_MODE.RING_BUFFER,
+                sessionOffsetMs : 42000
+            }
+        );
+
+        // Act
+        const emptyPlayer = createPlayer( host1, []);
+        activePlayers.push( emptyPlayer );
+        const emptyDurationBefore = emptyPlayer.duration;
+
+        emptyPlayer.loadRecording([ chunk0, chunk1 ]);
+        const durationAfterTwoChunks = emptyPlayer.duration;
+
+        emptyPlayer.appendChunk( emergencyTailChunk );
+        const durationAfterTail = emptyPlayer.duration;
+
+        emptyPlayer.seek( 6500 );
+        const updatedTextAt6500 = emptyPlayer.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        const ringPlayer = createPlayer( host2, ringBufferClip );
+        activePlayers.push( ringPlayer );
+        ringPlayer.seek( 1250 );
+        const ringFlawRing = ringPlayer.shadowRoot.querySelector( '[data-replay-flaw-ring="high"]' );
+
+        const zeroControlsPlayer = createPlayer( host3, [], { controls : false });
+        activePlayers.push( zeroControlsPlayer );
+
+        // Assert
+        expect( emptyDurationBefore ).toBe( 0 );
+        expect( durationAfterTwoChunks ).toBe( 10000 );
+        expect( durationAfterTail ).toBe( 11000 );
+        expect( updatedTextAt6500 ).toBe( 'Chunk 1 Updated' );
+        expect( emptyPlayer.getFlawWindows().length ).toBe( 1 );
+
+        expect( ringPlayer.duration ).toBe( 3000 );
+        expect( ringPlayer.shadowRoot.querySelector( '[data-box-id="9"]' )?.textContent ).toBe( 'Ring Clip Box' );
+        expect( ringFlawRing ).not.toBeNull();
+
+        expect( zeroControlsPlayer.shadowRoot.querySelectorAll( 'button' ).length ).toBe( 0 );
+    });
+
+    it( 'skips idle gaps in Flaw-Reel mode while rendering CLICK, INPUT, FLAW, and ERROR timeline pins', () =>
+    {
+        // Arrange
+        let nowMs = 5000;
+        const rafQueue: FrameRequestCallback[] = [];
+        vi.spyOn( performance, 'now' ).mockImplementation(() => nowMs );
+        vi.spyOn( window, 'requestAnimationFrame' ).mockImplementation(( cb: FrameRequestCallback ) =>
+        {
+            rafQueue.push( cb );
+
+            return rafQueue.length;
+        });
+        vi.spyOn( window, 'cancelAnimationFrame' ).mockImplementation(() => {});
+
+        const onError = vi.fn();
+        const onFlaw  = vi.fn();
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 8,
+                    skippedNodes  : 1,
+                    boxes :
+                    [
+                        createBox({ id : 1, tag : 'button', text : 'Submit', interactive : true }),
+                        createBox({ id : 2, tag : 'div', text : 'Badge' })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.CLICK,
+                    timestamp : 1500,
+                    x         : 40,
+                    y         : 20,
+                    targetId  : 1,
+                    selector  : 'button#submit'
+                },
+                {
+                    type       : REPLAY_EVENT_TYPE.FLAW,
+                    timestamp  : 5000,
+                    kind       : REPLAY_FLAW_KIND.DEAD_CONTROL,
+                    priority   : REPLAY_FLAW_PRIORITY.LOW,
+                    x          : 40,
+                    y          : 20,
+                    clickCount : 1,
+                    targetId   : 1,
+                    selector   : 'button#submit'
+                },
+                {
+                    type       : REPLAY_EVENT_TYPE.FLAW,
+                    timestamp  : 6000,
+                    kind       : REPLAY_FLAW_KIND.REPEATED_NON_CLICKABLE,
+                    priority   : REPLAY_FLAW_PRIORITY.HIGH,
+                    x          : 80,
+                    y          : 40,
+                    clickCount : 4,
+                    targetId   : 2,
+                    selector   : 'div#badge'
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 25000,
+                    source    : 'onerror',
+                    message   : 'Checkout Crash'
+                }
+            ],
+            { duration : 30000 }
+        );
+
+        // Act
+        const player = createPlayer( host, recording, {
+            flawReel : true,
+            onError  : onError,
+            onFlaw   : onFlaw
+        });
+        activePlayers.push( player );
+
+        const windows          = player.getFlawWindows();
+        const initialTimeInWin = player.currentTime;
+        const pinEls           = Array.from( player.shadowRoot.querySelectorAll( '[data-pin-kind]' ));
+
+        player.play();
+
+        nowMs += 4600;
+        const tick1 = rafQueue.shift();
+        tick1?.( nowMs );
+        const jumpedTimeToWin2 = player.currentTime;
+
+        nowMs += 3600;
+        const tick2 = rafQueue.shift();
+        tick2?.( nowMs );
+        const endTimeOfWin2 = player.currentTime;
+        const pausedAtEnd   = !player.isPlaying;
+
+        player.nextFlaw();
+        const nextWrapped = player.currentTime;
+        player.prevFlaw();
+        const prevWrapped = player.currentTime;
+
+        // Assert
+        expect( pinEls.length ).toBe( 4 );
+        expect( pinEls.map(( el ) => el.getAttribute( 'data-pin-kind' ))).toEqual([
+            'click',
+            'flaw',
+            'flaw',
+            'error'
+        ]);
+
+        expect( windows.length ).toBe( 2 );
+        expect( windows[ 0 ]?.startMs ).toBe( 3000 );
+        expect( windows[ 0 ]?.endMs ).toBe( 7500 );
+        expect( windows[ 0 ]?.pins.length ).toBe( 2 );
+        expect( windows[ 1 ]?.startMs ).toBe( 23000 );
+        expect( windows[ 1 ]?.endMs ).toBe( 26500 );
+
+        expect( initialTimeInWin ).toBe( 3000 );
+        expect( jumpedTimeToWin2 ).toBe( 23000 );
+        expect( onFlaw ).toHaveBeenCalledTimes( 2 );
+        expect( endTimeOfWin2 ).toBe( 26500 );
+        expect( onError ).toHaveBeenCalledTimes( 1 );
+        expect( pausedAtEnd ).toBe( true );
+
+        expect( nextWrapped ).toBe( 5000 );
+        expect( prevWrapped ).toBe( 25000 );
+    });
+
+    it( 'drives interactive toolbar controls without an Inspect button, 1:1 actual scale scrolling, Escape fullscreen exit, and 0-flaw disabled Flaw-Reel controls', () =>
+    {
+        // Arrange
+        vi.spyOn( window, 'requestAnimationFrame' ).mockImplementation(() => 1 );
+        vi.spyOn( window, 'cancelAnimationFrame' ).mockImplementation(() => {});
+
+        const host1 = document.createElement( 'div' );
+        const host2 = document.createElement( 'div' );
+        document.body.appendChild( host1 );
+        document.body.appendChild( host2 );
+        mockElementLayout( host1, { left : 0, top : 0, width : 640, height : 480 });
+
+        const recordingWithFlaw = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 1200,
+                    viewportH     : 900,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 6,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({ id : 1, tag : 'button', text : 'Action', interactive : true })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 2000,
+                    source    : 'onerror',
+                    message   : 'Boom'
+                }
+            ],
+            { duration : 4000 }
+        );
+
+        const cleanRecording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, tag : 'div', text : 'Clean' }) ]
+                }
+            ],
+            { duration : 2000 }
+        );
+
+        const player1 = createPlayer( host1, recordingWithFlaw );
+        const player2 = createPlayer( host2, cleanRecording, { flawReel : true });
+        activePlayers.push( player1, player2 );
+
+        const buttons1      = Array.from( player1.shadowRoot.querySelectorAll( 'button' ));
+        const playBtn       = buttons1.find(( b ) => ( b.textContent ?? '' ).includes( 'Play' ));
+        const flawBtn       = buttons1.find(( b ) => ( b.textContent ?? '' ).includes( 'Flaw-Reel' ));
+        const inspectBtn    = buttons1.find(( b ) => ( b.textContent ?? '' ).includes( 'Inspect' ));
+        const scaleBtn      = buttons1.find(( b ) => ( b.textContent ?? '' ).includes( 'Fit' ) || ( b.textContent ?? '' ).includes( '1:1' ));
+        const fullscreenBtn = buttons1.find(( b ) => ( b.textContent ?? '' ).includes( 'Fullscreen' ));
+        const pinBtn        = player1.shadowRoot.querySelector( '[data-pin-kind="error"]' ) as HTMLButtonElement | null;
+        const scrubber      = player1.shadowRoot.querySelector( 'input[type="range"]' ) as HTMLInputElement | null;
+        const speedSelect   = player1.shadowRoot.querySelector( 'select' ) as HTMLSelectElement | null;
+        const stageWrap1    = player1.shadowRoot.querySelector( '[data-replay-stage-wrap="1"]' ) as HTMLElement | null;
+
+        // Act
+        playBtn?.click();
+        const playingAfterClick = player1.isPlaying;
+        playBtn?.click();
+        const pausedAfterSecondClick = !player1.isPlaying;
+
+        scaleBtn?.click();
+        const scaleModeAfterClick = player1.scaleMode;
+        const wrapOverflowActual  = stageWrap1?.style.overflow;
+        scaleBtn?.click();
+        const scaleModeRestored = player1.scaleMode;
+
+        flawBtn?.click();
+        const flawReelToggled = player1.flawReel;
+
+        pinBtn?.click();
+        const timeAfterPinClick = player1.currentTime;
+
+        if( scrubber )
+        {
+            scrubber.value = '1234';
+            scrubber.dispatchEvent( new Event( 'input' ));
+        }
+
+        const timeAfterScrub = player1.currentTime;
+
+        if( speedSelect )
+        {
+            speedSelect.value = '4';
+            speedSelect.dispatchEvent( new Event( 'change' ));
+        }
+
+        const speedAfterSelect = player1.speed;
+
+        fullscreenBtn?.click();
+        const isFsAfterClick = player1.isFullscreen;
+        window.dispatchEvent( new KeyboardEvent( 'keydown', { key : 'Escape' }));
+        const isFsAfterEsc = player1.isFullscreen;
+
+        const cleanFlawBtn = Array.from( player2.shadowRoot.querySelectorAll( 'button' )).find(( b ) =>
+            ( b.textContent ?? '' ).includes( 'Flaw-Reel' )
+        );
+        player2.nextFlaw();
+        player2.prevFlaw();
+
+        // Assert
+        expect( inspectBtn ).toBeUndefined();
+        expect( playingAfterClick ).toBe( true );
+        expect( pausedAfterSecondClick ).toBe( true );
+        expect( scaleModeAfterClick ).toBe( 'actual' );
+        expect( wrapOverflowActual ).toBe( 'auto' );
+        expect( scaleModeRestored ).toBe( 'fit' );
+        expect( flawReelToggled ).toBe( true );
+        expect( timeAfterPinClick ).toBe( 2000 );
+        expect( timeAfterScrub ).toBe( 1234 );
+        expect( speedAfterSelect ).toBe( 4 );
+        expect( isFsAfterClick ).toBe( true );
+        expect( isFsAfterEsc ).toBe( false );
+
+        expect( player2.flawReel ).toBe( false );
+        expect( cleanFlawBtn?.disabled ).toBe( true );
+        expect( cleanFlawBtn?.textContent ).toContain( '0 flaws' );
+    });
+
+    it( 'handles loop wrap-around in forward & reverse normal/Flaw-Reel modes, input events, and HTML5 SVG fallback', () =>
+    {
+        // Arrange
+        let nowMs = 1000;
+        const rafQueue: FrameRequestCallback[] = [];
+        vi.spyOn( performance, 'now' ).mockImplementation(() => nowMs );
+        vi.spyOn( window, 'requestAnimationFrame' ).mockImplementation(( cb: FrameRequestCallback ) =>
+        {
+            rafQueue.push( cb );
+
+            return rafQueue.length;
+        });
+        vi.spyOn( window, 'cancelAnimationFrame' ).mockImplementation(() => {});
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 12,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({
+                            id        : 1,
+                            tag       : 'input',
+                            x         : 20,
+                            y         : 20,
+                            w         : 160,
+                            h         : 36,
+                            inputType : 'checkbox',
+                            checked   : false
+                        }),
+                        createBox({
+                            id    : 2,
+                            tag   : 'textarea',
+                            x     : 20,
+                            y     : 70,
+                            w     : 200,
+                            h     : 60,
+                            value : 'initial'
+                        }),
+                        createBox({
+                            id  : 3,
+                            tag : 'svg',
+                            x   : 20,
+                            y   : 150,
+                            w   : 32,
+                            h   : 32,
+                            svg : '<svg viewBox="0 0 16 16"><circle cx="8" cy="8" r="6" fill="#22c55e"><unclosed></svg>'
+                        })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.INPUT,
+                    timestamp : 500,
+                    targetId  : 1,
+                    value     : 'on',
+                    checked   : true
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.INPUT,
+                    timestamp : 600,
+                    targetId  : 2,
+                    value     : 'updated notes'
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.RESIZE,
+                    timestamp : 800,
+                    viewportW : 640,
+                    viewportH : 480
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.POINTER,
+                    timestamp : 900,
+                    x         : 150,
+                    y         : 95
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.CLICK,
+                    timestamp : 1000,
+                    x         : 150,
+                    y         : 95,
+                    targetId  : 2
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 3000,
+                    source    : 'console.error',
+                    message   : 'Loop Flaw 1'
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 9000,
+                    source    : 'onerror',
+                    message   : 'Loop Flaw 2'
+                }
+            ],
+            { duration : 12000 }
+        );
+
+        const player = createPlayer( host, recording, { loop : true });
+        activePlayers.push( player );
+
+        // Act
+        player.seek( 1000 );
+        const checkboxEl = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLInputElement | null;
+        const textareaEl = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLTextAreaElement | null;
+        const fallbackSv = player.shadowRoot.querySelector( '[data-box-id="3"] svg' );
+
+        player.seek( 11900 );
+        player.play();
+        nowMs += 300;
+        rafQueue.shift()?.( nowMs );
+        const wrappedToZero = player.currentTime;
+        const stillPlayingF = player.isPlaying;
+        player.pause();
+
+        player.setSpeed( -1 );
+        player.seek( 100 );
+        player.play();
+        nowMs += 300;
+        rafQueue.shift()?.( nowMs );
+        const wrappedToDuration = player.currentTime;
+        player.pause();
+
+        player.setFlawReel( true );
+        player.seek( 9500 );
+        player.play();
+        nowMs += 2600;
+        const stepRev1 = rafQueue.splice( 0, rafQueue.length );
+
+        for( const cb of stepRev1 )
+        {
+            cb( nowMs );
+        }
+
+        const jumpedRevWin = player.currentTime;
+
+        nowMs += 4000;
+        const stepRev2 = rafQueue.splice( 0, rafQueue.length );
+
+        for( const cb of stepRev2 )
+        {
+            cb( nowMs );
+        }
+
+        const loopedRevLastEnd = player.currentTime;
+        player.pause();
+
+        player.setSpeed( 1 );
+        player.seek( 10400 );
+        player.play();
+        nowMs += 500;
+        const stepFwd = rafQueue.splice( 0, rafQueue.length );
+
+        for( const cb of stepFwd )
+        {
+            cb( nowMs );
+        }
+
+        const loopedFwdFirstStart = player.currentTime;
+        player.pause();
+
+        // Assert
+        expect( checkboxEl?.checked ).toBe( true );
+        expect( textareaEl?.value ).toBe( 'updated notes' );
+        expect( fallbackSv ).not.toBeNull();
+
+        expect( wrappedToZero ).toBe( 0 );
+        expect( stillPlayingF ).toBe( true );
+        expect( wrappedToDuration ).toBe( 12000 );
+        expect( jumpedRevWin ).toBe( 4500 );
+        expect( loopedRevLastEnd ).toBe( 10500 );
+        expect( loopedFwdFirstStart ).toBe( 1000 );
+    });
+
+    it( 'Covers Finding #5: makes destroy() idempotent and guards play(), seek(), and appendChunk() as no-ops with zero scheduled rAFs after destroy()', () =>
+    {
+        // Arrange
+        const rafSpy    = vi.spyOn( window, 'requestAnimationFrame' ).mockImplementation(() => 77 );
+        const cancelSpy = vi.spyOn( window, 'cancelAnimationFrame' ).mockImplementation(() => {});
+        const onTick    = vi.fn();
+        const onState   = vi.fn();
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, tag : 'button', text : 'Safe Destroy' }) ]
+                }
+            ],
+            { duration : 3000 }
+        );
+
+        const lateChunk = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 500,
+                    source    : 'onerror',
+                    message   : 'Late Error'
+                }
+            ],
+            {
+                duration        : 1000,
+                sessionOffsetMs : 3000
+            }
+        );
+
+        const player = createPlayer( host, recording, {
+            onTick        : onTick,
+            onStateChange : onState
+        });
+        activePlayers.push( player );
+
+        player.play();
+
+        // Act
+        player.destroy();
+        const rafCallsAtDestroy   = rafSpy.mock.calls.length;
+        const tickCallsAtDestroy  = onTick.mock.calls.length;
+        const stateCallsAtDestroy = onState.mock.calls.length;
+        const durationAtDestroy   = player.duration;
+
+        player.destroy();
+        player.play();
+        player.pause();
+        player.toggle();
+        player.seek( 1500 );
+        player.setSpeed( 2 );
+        player.setFlawReel( true );
+        player.setScaleMode( 'actual' );
+        player.setFullscreen( true );
+        player.toggleFullscreen();
+        player.nextFlaw();
+        player.prevFlaw();
+        player.loadRecording( recording, true );
+        player.appendChunk( lateChunk );
+
+        // Assert
+        expect( cancelSpy ).toHaveBeenCalledWith( 77 );
+        expect( player.isPlaying ).toBe( false );
+        expect( player.currentTime ).toBe( 0 );
+        expect( player.duration ).toBe( durationAtDestroy );
+        expect( host.children.length ).toBe( 0 );
+        expect( rafSpy.mock.calls.length ).toBe( rafCallsAtDestroy );
+        expect( onTick.mock.calls.length ).toBe( tickCallsAtDestroy );
+        expect( onState.mock.calls.length ).toBe( stateCallsAtDestroy );
+    });
+
+    it( 'Covers Finding #7: rebases merged event timestamps when out-of-order appendChunk receives chunk 1 (5000ms) before chunk 0 (0ms)', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const chunk1 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({ id : 1, text : 'Chunk 1 Start' })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 1200,
+                    upserts :
+                    [
+                        createBox({ id : 1, text : 'Chunk 1 Late' })
+                    ],
+                    moves    : [],
+                    removals : []
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 1200,
+                    source    : 'onerror',
+                    message   : 'Chunk 1 Error'
+                }
+            ],
+            {
+                duration        : 4000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionOffsetMs : 5000
+            }
+        );
+
+        const chunk0 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({ id : 1, text : 'Chunk 0 Start' })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 0,
+                    source    : 'onerror',
+                    message   : 'Chunk 0 Error'
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 2000,
+                    upserts :
+                    [
+                        createBox({ id : 1, text : 'Chunk 0 Mid' })
+                    ],
+                    moves    : [],
+                    removals : []
+                }
+            ],
+            {
+                duration        : 5000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionOffsetMs : 0
+            }
+        );
+
+        const player = createPlayer( host, []);
+        activePlayers.push( player );
+
+        // Act
+        player.appendChunk( chunk1 );
+        player.seek( 1500 );
+        player.appendChunk( chunk0 );
+
+        const rebasedCurrentTime = player.currentTime;
+        const rebasedPins        = player.getFlawWindows().flatMap(( win ) => win.pins );
+
+        player.seek( 0 );
+        const textAt0 = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        player.seek( 2500 );
+        const textAt2500 = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        player.seek( 5000 );
+        const textAt5000 = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        player.seek( 6200 );
+        const textAt6200 = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        // Assert
+        expect( player.duration ).toBe( 9000 );
+        expect( rebasedCurrentTime ).toBe( 6500 );
+        expect( rebasedPins.length ).toBe( 2 );
+        expect( rebasedPins.every(( pin ) => pin.timestamp >= 0 )).toBe( true );
+        expect( rebasedPins[ 0 ]?.timestamp ).toBe( 0 );
+        expect( rebasedPins[ 1 ]?.timestamp ).toBe( 6200 );
+        expect( textAt0 ).toBe( 'Chunk 0 Start' );
+        expect( textAt2500 ).toBe( 'Chunk 0 Mid' );
+        expect( textAt5000 ).toBe( 'Chunk 1 Start' );
+        expect( textAt6200 ).toBe( 'Chunk 1 Late' );
+    });
+
+    it( 'Covers Finding #30: namespaces SVG id attributes away from host document #alert without exposing data-orig-id and strips comment-obfuscated external URL / fixed SVG styles', () =>
+    {
+        // Arrange
+        const hostAlertEl = document.createElement( 'div' );
+        hostAlertEl.id          = 'alert';
+        hostAlertEl.textContent = 'Host Alert Banner';
+        document.body.appendChild( hostAlertEl );
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({
+                            id  : 7,
+                            tag : 'svg',
+                            x   : 20,
+                            y   : 20,
+                            w   : 48,
+                            h   : 48,
+                            svg : '<svg id="alert" viewBox="0 0 24 24"><defs><linearGradient id="alert-grad"><stop offset="0%" stop-color="#ef4444"/></linearGradient></defs><rect width="24" height="24" style="fill: url(/**/https://evil.example/x); position: fixed"/><path d="M2 2L22 22" style="fill: url(/**/https://evil.example/x)"/><circle cx="12" cy="12" r="8" style="fill: url(#alert-grad)"/></svg>'
+                        })
+                    ]
+                }
+            ],
+            { duration : 1000 }
+        );
+
+        // Act
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+
+        const stageUid   = player.shadowRoot.querySelector( '[data-replay-stage]' )?.getAttribute( 'data-replay-stage' ) ?? '';
+        const mountedSvg = player.shadowRoot.querySelector( '[data-replay-svg="1"] svg' ) as SVGSVGElement | null;
+        const rectEl     = mountedSvg?.querySelector( 'rect' ) ?? null;
+        const pathEl     = mountedSvg?.querySelector( 'path' ) ?? null;
+        const circleEl   = mountedSvg?.querySelector( 'circle' ) ?? null;
+
+        // Assert
+        expect( document.querySelectorAll( '#alert' ).length ).toBe( 1 );
+        expect( document.getElementById( 'alert' )).toBe( hostAlertEl );
+        expect( mountedSvg?.getAttribute( 'id' )).toBe( `replay-svg-${stageUid}-7-alert` );
+        expect( mountedSvg?.hasAttribute( 'data-orig-id' )).toBe( false );
+        expect( player.shadowRoot.querySelectorAll( '[data-orig-id]' ).length ).toBe( 0 );
+        expect( rectEl?.hasAttribute( 'style' )).toBe( false );
+        expect( pathEl?.hasAttribute( 'style' )).toBe( false );
+        expect( circleEl?.getAttribute( 'style' )).toContain( `url(#replay-svg-${stageUid}-7-alert-grad)` );
+    });
+
+    it( 'Covers Finding #32 & #34: isolates throwing onTick/onFlaw callbacks during active playback and cleans up mid-flight click ripples on seek() and destroy()', () =>
+    {
+        // Arrange
+        vi.useFakeTimers();
+
+        let nowMs = 1000;
+        const rafQueue: FrameRequestCallback[] = [];
+        vi.spyOn( performance, 'now' ).mockImplementation(() => nowMs );
+        vi.spyOn( window, 'requestAnimationFrame' ).mockImplementation(( cb: FrameRequestCallback ) =>
+        {
+            rafQueue.push( cb );
+
+            return rafQueue.length;
+        });
+        vi.spyOn( window, 'cancelAnimationFrame' ).mockImplementation(() => {});
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const onTick = vi.fn(() =>
+        {
+            throw new Error( 'Consumer onTick failure' );
+        });
+        const onFlaw = vi.fn(() =>
+        {
+            throw new Error( 'Consumer onFlaw failure' );
+        });
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, tag : 'button', text : 'Click Me' }) ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.CLICK,
+                    timestamp : 400,
+                    x         : 50,
+                    y         : 25,
+                    targetId  : 1
+                },
+                {
+                    type       : REPLAY_EVENT_TYPE.FLAW,
+                    timestamp  : 500,
+                    kind       : REPLAY_FLAW_KIND.DEAD_CONTROL,
+                    priority   : REPLAY_FLAW_PRIORITY.LOW,
+                    x          : 50,
+                    y          : 25,
+                    clickCount : 1,
+                    targetId   : 1
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.CLICK,
+                    timestamp : 1000,
+                    x         : 70,
+                    y         : 35,
+                    targetId  : 1
+                }
+            ],
+            { duration : 2000 }
+        );
+
+        const player = createPlayer( host, recording, {
+            onTick : onTick,
+            onFlaw : onFlaw
+        });
+        activePlayers.push( player );
+
+        // Act
+        player.play();
+        nowMs += 600;
+        const frame1 = rafQueue.shift();
+        const runFrame1 = (): void =>
+        {
+            frame1?.( nowMs );
+        };
+        runFrame1();
+
+        const ripplesBeforeSeek = player.shadowRoot.querySelectorAll( '[data-replay-click-ripple="1"]' ).length;
+        const stillPlayingAfterThrow = player.isPlaying;
+        const scheduledNextFrame = rafQueue.length > 0;
+
+        player.seek( 800 );
+        const ripplesAfterSeek = player.shadowRoot.querySelectorAll( '[data-replay-click-ripple="1"]' ).length;
+
+        nowMs += 400;
+        const pendingFrame2 = rafQueue.splice( 0, rafQueue.length );
+
+        for( const cb of pendingFrame2 )
+        {
+            cb( nowMs );
+        }
+
+        const ripplesBeforeDestroy = player.shadowRoot.querySelectorAll( '[data-replay-click-ripple="1"]' ).length;
+
+        player.destroy();
+        vi.advanceTimersByTime( 1000 );
+
+        // Assert
+        expect( onTick ).toHaveBeenCalled();
+        expect( onFlaw ).toHaveBeenCalledTimes( 1 );
+        expect( ripplesBeforeSeek ).toBe( 1 );
+        expect( stillPlayingAfterThrow ).toBe( true );
+        expect( scheduledNextFrame ).toBe( true );
+        expect( ripplesAfterSeek ).toBe( 0 );
+        expect( ripplesBeforeDestroy ).toBe( 1 );
+        expect( host.children.length ).toBe( 0 );
+    });
+
+    it( 'omits non-visible boxes (hidden, display:none, opacity:0, zero-size, off-viewport, and scroll-clipped) from the rendered player DOM, rebases visible overflowing children, and restores DOM box.order on re-entry', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 32,
+                    skippedNodes  : 4,
+                    boxes :
+                    [
+                        createBox({ id : 1, x : 20, y : 20, w : 200, h : 50, styleId : 1, order : 1, text : 'Top Card' }),
+                        createBox({ id : 2, x : 20, y : 80, w : 200, h : 40, styleId : 1, order : 2, hidden : true, text : 'Hidden Flag' }),
+                        createBox({ id : 3, x : 20, y : 130, w : 200, h : 40, styleId : 2, order : 3, text : 'Display None' }),
+                        createBox({ id : 4, x : 20, y : 180, w : 200, h : 40, styleId : 3, order : 4, text : 'Opacity Zero' }),
+                        createBox({ id : 5, x : 20, y : 230, w : 0, h : 0, styleId : 4, order : 5 }),
+                        createBox({ id : 51, parentId : 5, x : 20, y : 10, w : 180, h : 36, styleId : 1, order : 6, text : 'Visible Child Of Zero Wrapper' }),
+                        createBox({ id : 6, x : 20, y : 1100, w : 240, h : 60, styleId : 1, order : 7, text : 'Below Fold' }),
+                        createBox({ id : 7, x : -500, y : 20, w : 120, h : 40, fixed : true, styleId : 1, order : 8, text : 'Offscreen Fixed' }),
+                        createBox({ id : 8, x : 300, y : 80, w : 260, h : 140, scrollable : true, scrollTop : 0, styleId : 5, order : 9 }),
+                        createBox({ id : 81, parentId : 8, x : 16, y : 16, w : 220, h : 36, styleId : 1, order : 10, text : 'Visible Scroll Row' }),
+                        createBox({ id : 82, parentId : 8, x : 16, y : 260, w : 220, h : 36, styleId : 1, order : 11, text : 'Clipped Scroll Row' }),
+                        createBox({ id : 9, x : 20, y : 950, w : 240, h : 80, styleId : 4, order : 12 }),
+                        createBox({ id : 91, parentId : 9, x : 20, y : -630, w : 200, h : 44, styleId : 1, order : 13, text : 'Overflowing Child In Viewport' }),
+                        createBox({ id : 12, x : 20, y : 420, w : 200, h : 44, styleId : 1, order : 14, text : 'Bottom Anchor' })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.SCROLL,
+                    timestamp : 1000,
+                    scrollX   : 0,
+                    scrollY   : 800
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 1200,
+                    upserts   : [ createBox({ id : 6, x : 20, y : 1100, w : 240, h : 60, styleId : 1, order : 7, text : 'Below Fold Updated' }) ],
+                    moves     : [],
+                    removals  : []
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.SCROLL,
+                    timestamp : 2000,
+                    scrollX   : 0,
+                    scrollY   : 0
+                }
+            ],
+            {
+                duration : 3000,
+                styles :
+                {
+                    1 : { bg : 'rgb(30, 41, 59)', color : 'rgb(248, 250, 252)' },
+                    2 : { display : 'none', bg : 'rgb(239, 68, 68)' },
+                    3 : { opacity : '0', bg : 'rgb(234, 179, 8)' },
+                    4 : { overflow : 'visible' },
+                    5 : { bg : 'rgb(15, 23, 42)', overflow : 'auto' }
+                }
+            }
+        );
+
+        // Act
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+
+        const initialBoxIds = Array.from( player.shadowRoot.querySelectorAll( '[data-box-id]' )).map(( el ) => Number( el.getAttribute( 'data-box-id' )));
+        const zeroChildEl   = player.shadowRoot.querySelector( '[data-box-id="51"]' ) as HTMLElement | null;
+        const overflowEl    = player.shadowRoot.querySelector( '[data-box-id="91"]' ) as HTMLElement | null;
+
+        player.seek( 1500 );
+        const midTopCardEl   = player.shadowRoot.querySelector( '[data-box-id="1"]' );
+        const midBelowFoldEl = player.shadowRoot.querySelector( '[data-box-id="6"]' );
+
+        player.seek( 2500 );
+        const endTopCardEl  = player.shadowRoot.querySelector( '[data-box-id="1"]' );
+        const docCanvas     = endTopCardEl?.parentElement;
+        const directOrderIds = Array.from( docCanvas?.children ?? []).map(( el ) => Number( el.getAttribute( 'data-box-id' )));
+
+        // Assert
+        expect( initialBoxIds ).toContain( 1 );
+        expect( initialBoxIds ).toContain( 51 );
+        expect( initialBoxIds ).toContain( 8 );
+        expect( initialBoxIds ).toContain( 81 );
+        expect( initialBoxIds ).toContain( 91 );
+        expect( initialBoxIds ).toContain( 12 );
+
+        expect( initialBoxIds ).not.toContain( 2 );
+        expect( initialBoxIds ).not.toContain( 3 );
+        expect( initialBoxIds ).not.toContain( 4 );
+        expect( initialBoxIds ).not.toContain( 5 );
+        expect( initialBoxIds ).not.toContain( 6 );
+        expect( initialBoxIds ).not.toContain( 7 );
+        expect( initialBoxIds ).not.toContain( 82 );
+        expect( initialBoxIds ).not.toContain( 9 );
+
+        expect( zeroChildEl?.style.left ).toBe( '40px' );
+        expect( zeroChildEl?.style.top ).toBe( '240px' );
+        expect( overflowEl?.style.left ).toBe( '40px' );
+        expect( overflowEl?.style.top ).toBe( '320px' );
+
+        expect( midTopCardEl ).toBeNull();
+        expect( midBelowFoldEl?.textContent ).toContain( 'Below Fold Updated' );
+        expect( endTopCardEl ).not.toBeNull();
+        expect( directOrderIds[ 0 ]).toBe( 1 );
+    });
+
+    it( 'renders recording.rootStyle, shared .r-s<id> CSS classes from ext, and preserveDormant keyframes', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 8,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({ id : 1, x : 20, y : 20, w : 200, h : 48, styleId : 2, text : 'Shared Base Card' }),
+                        createBox({ id : 2, x : 20, y : 1200, w : 200, h : 48, styleId : 3, text : 'Dormant Below Fold' })
+                    ]
+                },
+                {
+                    type            : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp       : 1000,
+                    viewportW       : 800,
+                    viewportH       : 600,
+                    scrollX         : 0,
+                    scrollY         : 0,
+                    background      : '#0f172a',
+                    totalDomNodes   : 8,
+                    skippedNodes    : 0,
+                    preserveDormant : true,
+                    boxes :
+                    [
+                        createBox({ id : 1, x : 20, y : 20, w : 200, h : 48, styleId : 2, text : 'Shared Base Card v2' })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.SCROLL,
+                    timestamp : 1500,
+                    scrollX   : 0,
+                    scrollY   : 900
+                }
+            ],
+            {
+                duration : 2000,
+                rootStyle :
+                {
+                    fontFamily : 'Inter, system-ui, sans-serif',
+                    fontSize   : '16px',
+                    color      : 'rgb(248, 250, 252)'
+                },
+                styles :
+                {
+                    1 : { radius : '12px', fontWeight : '600' },
+                    2 : { ext : [ 1 ], bg : 'rgb(37, 99, 235)' },
+                    3 : { ext : [ 1 ], bg : 'rgb(16, 185, 129)' }
+                }
+            }
+        );
+
+        // Act
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+
+        const styleText = player.shadowRoot.querySelector( 'style[data-replay-scoped-styles="1"]' )?.textContent ?? '';
+        const card1El   = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement | null;
+        const card1Cls  = card1El?.className ?? '';
+
+        player.seek( 1600 );
+        const dormantMountedEl = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLElement | null;
+
+        // Assert
+        expect( styleText ).toContain( 'font-family:Inter, system-ui, sans-serif' );
+        expect( styleText ).toContain( '.r-s1' );
+        expect( card1Cls ).toBe( 'r-s1' );
+        expect( dormantMountedEl ).not.toBeNull();
+        expect( dormantMountedEl?.textContent ).toBe( 'Dormant Below Fold' );
+        expect( dormantMountedEl?.className ).toBe( 'r-s1' );
+    });
+
+    it( 'renders the root style active at the current time so seeking back across a mid-session dark-mode toggle restores the earlier root colours', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const sessionDict = createSessionDictionaryState();
+        const lightRoot   = { color : 'rgb(15, 23, 42)', bg : 'rgb(255, 255, 255)', fontFamily : 'Inter, sans-serif' };
+        const darkRoot    = { color : 'rgb(241, 245, 249)', bg : 'rgb(2, 6, 23)', fontFamily : 'Inter, sans-serif' };
+
+        const lightChunk = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Themed Card' }) ]
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-theme',
+                frameNumber     : 1,
+                sessionOffsetMs : 0,
+                rootStyle       : lightRoot
+            },
+            sessionDict
+        );
+        const darkChunk = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.RESIZE,
+                    timestamp : 0,
+                    viewportW : 800,
+                    viewportH : 600
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-theme',
+                frameNumber     : 2,
+                sessionOffsetMs : 2000,
+                rootStyle       : darkRoot
+            },
+            sessionDict
+        );
+        const rootRule = (): string =>
+        {
+            const sr       = host.firstElementChild?.shadowRoot;
+            const stageUid = sr?.querySelector( '[data-replay-stage]' )?.getAttribute( 'data-replay-stage' ) ?? '';
+            const sheet    = sr?.querySelector( 'style[data-replay-scoped-styles="1"]' )?.textContent ?? '';
+
+            return sheet.split( '\n' ).find(( line ) => line.startsWith( `:where([data-replay-stage="${stageUid}"]){` )) ?? '';
+        };
+
+        // Act
+        const player = createPlayer( host, lightChunk );
+        activePlayers.push( player );
+        player.appendChunk( darkChunk );
+        const ruleAfterAppend = rootRule();
+
+        player.seek( 2500 );
+        const ruleInDark = rootRule();
+
+        player.seek( 500 );
+        const ruleBackInLight = rootRule();
+
+        player.loadRecording([ lightChunk, darkChunk ]);
+        const ruleAfterReload = rootRule();
+
+        // Assert
+        expect( darkChunk.rs ).toBeDefined();
+        expect( ruleAfterAppend ).toContain( 'color:rgb(15, 23, 42)' );
+        expect( ruleAfterAppend ).toContain( 'background-color:rgb(255, 255, 255)' );
+        expect( ruleInDark ).toContain( 'color:rgb(241, 245, 249)' );
+        expect( ruleInDark ).toContain( 'background-color:rgb(2, 6, 23)' );
+        expect( ruleBackInLight ).toContain( 'color:rgb(15, 23, 42)' );
+        expect( ruleBackInLight ).not.toContain( 'rgb(2, 6, 23)' );
+        expect( ruleAfterReload ).toContain( 'color:rgb(15, 23, 42)' );
+    });
+
+    it( 'switches the root style at the exact time of a RESIZE root-style carrier inside a chunk, lets a carrier override its chunk header at the same timestamp, and restores the header style when seeking back', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const sessionDict = createSessionDictionaryState();
+        const lightRoot   = { color : 'rgb(15, 23, 42)', bg : 'rgb(255, 255, 255)', fontFamily : 'Inter, sans-serif' };
+        const darkRoot    = { color : 'rgb(241, 245, 249)', bg : 'rgb(2, 6, 23)', fontFamily : 'Inter, sans-serif' };
+        const carrier     = ( timestamp: number, rootStyle?: typeof lightRoot ): ReplayEvent => ({
+            type      : REPLAY_EVENT_TYPE.RESIZE,
+            timestamp : timestamp,
+            viewportW : 800,
+            viewportH : 600,
+            ...( rootStyle ? { rootStyle : rootStyle } : {})
+        });
+        const chunkOpts = ( frameNumber: number, rootStyle: typeof lightRoot ): Partial<DecodedReplayFrame> => ({
+            duration        : 2000,
+            mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+            sessionId       : 'sess-carrier',
+            frameNumber     : frameNumber,
+            sessionOffsetMs : ( frameNumber - 1 ) * 2000,
+            rootStyle       : rootStyle
+        });
+        const firstChunk = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Themed Card' }) ]
+                },
+                carrier( 600 ),
+                carrier( 1000, darkRoot )
+            ],
+            chunkOpts( 1, lightRoot ),
+            sessionDict
+        );
+        const secondChunk = createRecording([ carrier( 0, lightRoot ), carrier( 1000 ) ], chunkOpts( 2, darkRoot ), sessionDict );
+        const rootRule    = (): string =>
+        {
+            const sr       = host.firstElementChild?.shadowRoot;
+            const stageUid = sr?.querySelector( '[data-replay-stage]' )?.getAttribute( 'data-replay-stage' ) ?? '';
+            const sheet    = sr?.querySelector( 'style[data-replay-scoped-styles="1"]' )?.textContent ?? '';
+
+            return sheet.split( '\n' ).find(( line ) => line.startsWith( `:where([data-replay-stage="${stageUid}"]){` )) ?? '';
+        };
+        const ruleAt = ( player: ReplayPlayer, timeMs: number ): string =>
+        {
+            player.seek( timeMs );
+
+            return rootRule();
+        };
+
+        // Act
+        const player       = createPlayer( host, firstChunk );
+        activePlayers.push( player );
+        const lightAt500   = ruleAt( player, 500 );
+        const lightAt999   = ruleAt( player, 999 );
+        const darkAt1000   = ruleAt( player, 1000 );
+        const darkAt1500   = ruleAt( player, 1500 );
+        const lightBack500 = ruleAt( player, 500 );
+        player.appendChunk( secondChunk );
+        const darkAt1900   = ruleAt( player, 1900 );
+        const lightAt2500  = ruleAt( player, 2500 );
+
+        // Assert
+        expect( lightAt500 ).toContain( 'color:rgb(15, 23, 42)' );
+        expect( lightAt500 ).toContain( 'background-color:rgb(255, 255, 255)' );
+        expect( lightAt999 ).toContain( 'background-color:rgb(255, 255, 255)' );
+        expect( darkAt1000 ).toContain( 'background-color:rgb(2, 6, 23)' );
+        expect( darkAt1500 ).toContain( 'color:rgb(241, 245, 249)' );
+        expect( darkAt1500 ).toContain( 'background-color:rgb(2, 6, 23)' );
+        expect( darkAt1500 ).toContain( 'font-family:Inter, sans-serif' );
+        expect( lightBack500 ).toContain( 'color:rgb(15, 23, 42)' );
+        expect( lightBack500 ).not.toContain( 'rgb(2, 6, 23)' );
+        expect( darkAt1900 ).toContain( 'background-color:rgb(2, 6, 23)' );
+        expect( lightAt2500 ).toContain( 'background-color:rgb(255, 255, 255)' );
+        expect( lightAt2500 ).not.toContain( 'rgb(2, 6, 23)' );
+    });
+
+    it( 'shifts RESIZE root-style carrier entries together with their chunk when an earlier ring-buffer clip rebases the timeline', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const lightRoot = { bg : 'rgb(255, 255, 255)' };
+        const darkRoot  = { bg : 'rgb(2, 6, 23)' };
+        const snapshot  = ( text: string ): ReplayEvent => ({
+            type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+            timestamp     : 0,
+            viewportW     : 800,
+            viewportH     : 600,
+            scrollX       : 0,
+            scrollY       : 0,
+            background    : '#ffffff',
+            totalDomNodes : 4,
+            skippedNodes  : 0,
+            boxes         : [ createBox({ id : 1, text : text }) ]
+        });
+        const clip = ( frameNumber: number, sessionOffsetMs: number, events: ReplayEvent[]): ReplayRecording => createRecording( events, {
+            duration        : 2000,
+            mode            : REPLAY_CAPTURE_MODE.RING_BUFFER,
+            sessionId       : 'sess-rebase',
+            frameNumber     : frameNumber,
+            sessionOffsetMs : sessionOffsetMs,
+            rootStyle       : lightRoot
+        });
+        const laterClip = clip( 2, 5000, [
+            snapshot( 'Later' ),
+            { type : REPLAY_EVENT_TYPE.RESIZE, timestamp : 1000, viewportW : 800, viewportH : 600, rootStyle : darkRoot }
+        ]);
+        const rootRule = (): string =>
+        {
+            const sr       = host.firstElementChild?.shadowRoot;
+            const stageUid = sr?.querySelector( '[data-replay-stage]' )?.getAttribute( 'data-replay-stage' ) ?? '';
+            const sheet    = sr?.querySelector( 'style[data-replay-scoped-styles="1"]' )?.textContent ?? '';
+
+            return sheet.split( '\n' ).find(( line ) => line.startsWith( `:where([data-replay-stage="${stageUid}"]){` )) ?? '';
+        };
+
+        // Act
+        const player = createPlayer( host, laterClip );
+        activePlayers.push( player );
+        player.appendChunk( clip( 1, 2000, [ snapshot( 'Earlier' ) ]));
+        player.seek( 1500 );
+        const ruleInEarlier = rootRule();
+        player.seek( 3500 );
+        const ruleBeforeCarrier = rootRule();
+        player.seek( 4500 );
+        const ruleAfterCarrier = rootRule();
+
+        // Assert
+        expect( player.duration ).toBe( 5000 );
+        expect( ruleInEarlier ).toContain( 'background-color:rgb(255, 255, 255)' );
+        expect( ruleBeforeCarrier ).toContain( 'background-color:rgb(255, 255, 255)' );
+        expect( ruleAfterCarrier ).toContain( 'background-color:rgb(2, 6, 23)' );
+    });
+
+    it( 'Covers Sync Overloads & Barrel Exports: mounts v3 ReplayRecording and JSON string inputs synchronously with zero await and exposes zero inspector or buildShortSelector symbols on ReplayIndex', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const initialFrame = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Mounted Sync 1' }) ]
+                }
+            ],
+            { duration : 1000 }
+        );
+
+        const sessionDict  = createSessionDictionaryState();
+        const sharedStyles =
+        {
+            1 : { bg : 'rgb(30, 41, 59)', color : 'rgb(248, 250, 252)' },
+            2 : { bg : 'rgb(37, 99, 235)', color : 'rgb(255, 255, 255)' }
+        };
+
+        const streamFrame1 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, styleId : 1, text : 'JSON String Frame 1' }) ]
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-sync',
+                frameNumber     : 1,
+                sessionOffsetMs : 0,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        const streamDeltaFrame2 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 500,
+                    upserts   : [ createBox({ id : 1, styleId : 2, text : 'Sync Delta Frame 2' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-sync',
+                frameNumber     : 2,
+                sessionOffsetMs : 2000,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        const streamDeltaFrame3 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 500,
+                    upserts   : [ createBox({ id : 1, styleId : 1, text : 'JSON Delta Frame 3' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            {
+                duration        : 1000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-sync',
+                frameNumber     : 3,
+                sessionOffsetMs : 4000,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        // Act
+        const player = createPlayer( host, initialFrame );
+        activePlayers.push( player );
+        const syncMountText = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        const loadReturn    = player.loadRecording( JSON.stringify( streamFrame1 ));
+        const afterJsonLoad = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        const appendObjReturn = player.appendChunk( streamDeltaFrame2 );
+        player.seek( 2600 );
+        const afterObjAppend = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        const appendStrReturn = player.appendChunk( JSON.stringify( streamDeltaFrame3 ));
+        player.seek( 4600 );
+        const afterStrAppend = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        const barrelRecord = ReplayIndex as Record<string, unknown>;
+
+        // Assert
+        expect( syncMountText ).toBe( 'Mounted Sync 1' );
+        expect( loadReturn ).toBeUndefined();
+        expect( afterJsonLoad ).toBe( 'JSON String Frame 1' );
+        expect( appendObjReturn ).toBeUndefined();
+        expect( afterObjAppend ).toBe( 'Sync Delta Frame 2' );
+        expect( appendStrReturn ).toBeUndefined();
+        expect( afterStrAppend ).toBe( 'JSON Delta Frame 3' );
+        expect( player.duration ).toBe( 5000 );
+        expect( player.ready ).toBeInstanceOf( Promise );
+
+        expect( ReplayIndex.REPLAY_PROTOCOL_VERSION ).toBe( 3 );
+        expect( ReplayIndex.REPLAY_PROTOCOL_VERSION ).toBe( REPLAY_PROTOCOL_VERSION );
+        expect( ReplayIndex.REPLAY_WIRE_MODE ).toBe( REPLAY_WIRE_MODE );
+        expect( ReplayIndex.REPLAY_EVENT_OPCODE ).toBe( REPLAY_EVENT_OPCODE );
+        expect( ReplayIndex.STYLE_PROP_KEYS.length ).toBeGreaterThan( 20 );
+        expect( typeof ReplayIndex.encodeReplayFrame ).toBe( 'function' );
+        expect( typeof ReplayIndex.decodeReplayFrame ).toBe( 'function' );
+        expect( typeof ReplayIndex.compressReplayFrame ).toBe( 'function' );
+        expect( typeof ReplayIndex.decompressReplayFrame ).toBe( 'function' );
+        expect( typeof ReplayIndex.createSessionDictionaryState ).toBe( 'function' );
+        expect( typeof ReplayIndex.cloneSessionDictionaryState ).toBe( 'function' );
+        expect( typeof ReplayIndex.commitSessionDictionaryState ).toBe( 'function' );
+        expect( typeof ReplayIndex.expandTransitiveStyleIds ).toBe( 'function' );
+        expect( typeof ReplayIndex.parseReplayRecordingInput ).toBe( 'function' );
+        expect( typeof ReplayIndex.createReplayDecodeContext ).toBe( 'function' );
+        expect( typeof ReplayIndex.resetReplayDecodeContext ).toBe( 'function' );
+        expect( typeof ReplayIndex.ingestContiguousReplayFrame ).toBe( 'function' );
+        expect( typeof ReplayIndex.isGzipBytes ).toBe( 'function' );
+        expect( typeof ReplayIndex.readBinaryInputBytes ).toBe( 'function' );
+        expect( typeof ReplayIndex.estimateCompactBoxBytes ).toBe( 'function' );
+        expect( typeof ReplayIndex.estimateCompactStyleBytes ).toBe( 'function' );
+        expect( typeof ReplayIndex.estimateCompactEventBytes ).toBe( 'function' );
+
+        expect( 'DesignerInspector' in barrelRecord ).toBe( false );
+        expect( 'isBoxVisibleInViewport' in barrelRecord ).toBe( false );
+        expect( 'buildShortSelector' in barrelRecord ).toBe( false );
+        expect( 'retargetStageCss' in barrelRecord ).toBe( false );
+        expect( 'splitTopLevel' in barrelRecord ).toBe( false );
+        expect( 'cloneClickCountsRecord' in barrelRecord ).toBe( false );
+    });
+
+    it( 'sorts and drains 3 delta-dictionary chunks [frame3, frame1, frame2] and out-of-order appendChunk(frame2 -> frame1 -> frame3) identically to a single-frame export', () =>
+    {
+        // Arrange
+        const singleHost = document.createElement( 'div' );
+        const batchHost  = document.createElement( 'div' );
+        const streamHost = document.createElement( 'div' );
+        document.body.appendChild( singleHost );
+        document.body.appendChild( batchHost );
+        document.body.appendChild( streamHost );
+
+        const sharedStyles =
+        {
+            1 : { color : 'rgb(248, 250, 252)', fontSize : '15px' },
+            2 : { ext : [ 1 ], bg : 'rgb(30, 41, 59)' },
+            3 : { ext : [ 1 ], bg : 'rgb(37, 99, 235)' }
+        };
+
+        const singleRecording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 6,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, styleId : 2, text : 'Step One' }) ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 2500,
+                    upserts   : [ createBox({ id : 1, styleId : 3, text : 'Step Two' }) ],
+                    moves     : [],
+                    removals  : []
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 4500,
+                    upserts   : [ createBox({ id : 1, styleId : 2, text : 'Step Three' }) ],
+                    moves     : [],
+                    removals  : []
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 5200,
+                    source    : 'onerror',
+                    message   : 'Final Crash'
+                }
+            ],
+            {
+                duration : 6000,
+                styles   : sharedStyles
+            }
+        );
+
+        const sessionDict = createSessionDictionaryState();
+        const frame1      = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 6,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, styleId : 2, text : 'Step One' }) ]
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-reorder',
+                frameNumber     : 1,
+                sessionOffsetMs : 0,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        const frame2 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 500,
+                    upserts   : [ createBox({ id : 1, styleId : 3, text : 'Step Two' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-reorder',
+                frameNumber     : 2,
+                sessionOffsetMs : 2000,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        const frame3 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 500,
+                    upserts   : [ createBox({ id : 1, styleId : 2, text : 'Step Three' }) ],
+                    moves     : [],
+                    removals  : []
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 1200,
+                    source    : 'onerror',
+                    message   : 'Final Crash'
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-reorder',
+                frameNumber     : 3,
+                sessionOffsetMs : 4000,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        // Act
+        const singlePlayer = createPlayer( singleHost, singleRecording );
+        const batchPlayer  = createPlayer( batchHost, [ frame3, frame1, frame2 ]);
+        const streamPlayer = createPlayer( streamHost, []);
+        activePlayers.push( singlePlayer, batchPlayer, streamPlayer );
+
+        streamPlayer.appendChunk( frame2 );
+        const durationBeforeFrame1 = streamPlayer.duration;
+        streamPlayer.appendChunk( frame1 );
+        const durationAfterFrame1And2 = streamPlayer.duration;
+        streamPlayer.appendChunk( frame3 );
+
+        const sampleTimes = [ 0, 2600, 4600, 5300 ];
+        const singleTexts: Array<string | undefined> = [];
+        const batchTexts: Array<string | undefined>  = [];
+        const streamTexts: Array<string | undefined> = [];
+
+        for( const t of sampleTimes )
+        {
+            singlePlayer.seek( t );
+            batchPlayer.seek( t );
+            streamPlayer.seek( t );
+            singleTexts.push( singlePlayer.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent ?? undefined );
+            batchTexts.push( batchPlayer.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent ?? undefined );
+            streamTexts.push( streamPlayer.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent ?? undefined );
+        }
+
+        // Assert
+        expect( durationBeforeFrame1 ).toBe( 0 );
+        expect( durationAfterFrame1And2 ).toBe( 4000 );
+        expect( batchPlayer.duration ).toBe( 6000 );
+        expect( streamPlayer.duration ).toBe( 6000 );
+        expect( batchTexts ).toEqual([ 'Step One', 'Step Two', 'Step Three', 'Step Three' ]);
+        expect( batchTexts ).toEqual( singleTexts );
+        expect( streamTexts ).toEqual( singleTexts );
+        expect( batchPlayer.getFlawWindows()).toEqual( singlePlayer.getFlawWindows());
+        expect( streamPlayer.getFlawWindows()).toEqual( singlePlayer.getFlawWindows());
+    });
+
+    it( 'auto-detects gzip Blob/ArrayBuffer vs raw UTF-8 unload tail bytes and preserves flawReel + autoPlay across createPlayer.ready', async () =>
+    {
+        // Arrange
+        vi.spyOn( window, 'requestAnimationFrame' ).mockImplementation(() => 42 );
+        vi.spyOn( window, 'cancelAnimationFrame' ).mockImplementation(() => {});
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const sessionDict  = createSessionDictionaryState();
+        const sharedStyles =
+        {
+            1 : { bg : 'rgb(30, 41, 59)', color : 'rgb(248, 250, 252)' }
+        };
+
+        const frame1 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Binary Frame 1' }) ]
+                }
+            ],
+            {
+                duration        : 5000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-bin',
+                frameNumber     : 1,
+                sessionOffsetMs : 0,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        const frame2 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 1000,
+                    upserts   : [ createBox({ id : 1, text : 'Binary Frame 2' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            {
+                duration        : 5000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-bin',
+                frameNumber     : 2,
+                sessionOffsetMs : 5000,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        const unloadTailFrame3 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 500,
+                    source    : 'onerror',
+                    message   : 'Binary Unload Crash'
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-bin',
+                frameNumber     : 3,
+                sessionOffsetMs : 10000,
+                truncatedUnload : true,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        const gzBytes1      = await compressReplayFrame( frame1 );
+        const gzBytes2      = await compressReplayFrame( frame2 );
+        const gzBlob1       = new Blob([ gzBytes1.slice().buffer ], { type : 'application/gzip' });
+        const gzArrayBuf2   = gzBytes2.slice().buffer;
+        const rawUtf8Bytes3 = new TextEncoder().encode( JSON.stringify( unloadTailFrame3 ));
+
+        // Act
+        const player = createPlayer( host, [ gzBlob1, gzArrayBuf2, rawUtf8Bytes3 ], {
+            flawReel : true,
+            autoPlay : true
+        });
+        activePlayers.push( player );
+        await player.ready;
+
+        const isPlayingAfterReady = player.isPlaying;
+        const flawReelAfterReady  = player.flawReel;
+        const startTimeAfterReady = player.currentTime;
+
+        player.pause();
+        player.seek( 6500 );
+        const textAt6500 = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        // Assert
+        expect( isGzipBytes( gzBytes1 )).toBe( true );
+        expect( isGzipBytes( rawUtf8Bytes3 )).toBe( false );
+        expect( player.duration ).toBe( 12000 );
+        expect( isPlayingAfterReady ).toBe( true );
+        expect( flawReelAfterReady ).toBe( true );
+        expect( startTimeAfterReady ).toBe( 8500 );
+        expect( textAt6500 ).toBe( 'Binary Frame 2' );
+    });
+
+    it( 'deduplicates repeated (sessionId, frameNumber), resets stage on sessionId change, and replaces standalone fn:undefined preview cleanly on numbered appendChunk', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const previewFrame = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 99, text : 'Standalone Preview' }) ]
+                }
+            ],
+            { duration : 1500 }
+        );
+
+        const alphaDict   = createSessionDictionaryState();
+        const alphaFrame1 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Alpha Frame 1' }) ]
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-alpha',
+                frameNumber     : 1,
+                sessionOffsetMs : 0
+            },
+            alphaDict
+        );
+
+        const alphaFrame2 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 500,
+                    source    : 'onerror',
+                    message   : 'Alpha Error'
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-alpha',
+                frameNumber     : 2,
+                sessionOffsetMs : 2000
+            },
+            alphaDict
+        );
+
+        const betaDict   = createSessionDictionaryState();
+        const betaFrame1 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 2, text : 'Beta Session Fresh' }) ]
+                }
+            ],
+            {
+                duration        : 1800,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-beta',
+                frameNumber     : 1,
+                sessionOffsetMs : 0
+            },
+            betaDict
+        );
+
+        // Act
+        const player = createPlayer( host, previewFrame );
+        activePlayers.push( player );
+        const previewBeforeNumbered = player.shadowRoot.querySelector( '[data-box-id="99"]' )?.textContent;
+
+        player.appendChunk( alphaFrame1 );
+        player.appendChunk( alphaFrame2 );
+        const previewAfterAlpha   = player.shadowRoot.querySelector( '[data-box-id="99"]' );
+        const alphaPinsFirstCount = player.getFlawWindows().flatMap(( w ) => w.pins ).length;
+
+        player.appendChunk( alphaFrame2 );
+        const alphaPinsAfterDup = player.getFlawWindows().flatMap(( w ) => w.pins ).length;
+
+        player.seek( 2500 );
+        player.appendChunk( betaFrame1 );
+        const alphaBoxAfterSessionChange = player.shadowRoot.querySelector( '[data-box-id="1"]' );
+        const betaBoxAfterSessionChange  = player.shadowRoot.querySelector( '[data-box-id="2"]' )?.textContent;
+
+        // Assert
+        expect( previewBeforeNumbered ).toBe( 'Standalone Preview' );
+        expect( previewAfterAlpha ).toBeNull();
+        expect( alphaPinsFirstCount ).toBe( 1 );
+        expect( alphaPinsAfterDup ).toBe( 1 );
+        expect( alphaBoxAfterSessionChange ).toBeNull();
+        expect( betaBoxAfterSessionChange ).toBe( 'Beta Session Fresh' );
+        expect( player.duration ).toBe( 1800 );
+        expect( player.currentTime ).toBe( 0 );
+    });
+
+    it( 'discards stale delayed gzip loads superseded by sync loadRecording or destroy() and recovers queue after malformed binary rejections', async () =>
+    {
+        // Arrange
+        const host1 = document.createElement( 'div' );
+        const host2 = document.createElement( 'div' );
+        const host3 = document.createElement( 'div' );
+        document.body.appendChild( host1 );
+        document.body.appendChild( host2 );
+        document.body.appendChild( host3 );
+
+        const staleFrameA = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 10, text : 'Stale Binary A' }) ]
+                }
+            ],
+            { duration : 4000 }
+        );
+
+        const syncFrameB = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 20, text : 'Fresh Sync B' }) ]
+                }
+            ],
+            { duration : 1500 }
+        );
+
+        const recoveredFrameC = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 30, text : 'Recovered Binary C' }) ]
+                }
+            ],
+            { duration : 2500 }
+        );
+
+        const gzBytesA  = await compressReplayFrame( staleFrameA );
+        const gzBytesC  = await compressReplayFrame( recoveredFrameC );
+        const gzipBlobA = new Blob([ gzBytesA.slice().buffer ], { type : 'application/gzip' });
+        const gzipBlobC = new Blob([ gzBytesC.slice().buffer ], { type : 'application/gzip' });
+
+        vi.useFakeTimers();
+        const restoreDelayedStreams = stubCompressionStreams({ delayMs : 60 });
+        cleanupCallbacks.push( restoreDelayedStreams );
+
+        // Act
+        const player1 = createPlayer( host1, []);
+        const player2 = createPlayer( host2, []);
+        activePlayers.push( player1, player2 );
+
+        const stalePromise = player1.loadRecording( gzipBlobA );
+        player1.loadRecording( syncFrameB );
+        const mountedImmediatelyB = player1.shadowRoot.querySelector( '[data-box-id="20"]' )?.textContent;
+
+        const destroyedPromise = player2.loadRecording( gzipBlobA );
+        player2.destroy();
+
+        await vi.advanceTimersByTimeAsync( 100 );
+        await stalePromise;
+        await destroyedPromise;
+
+        restoreDelayedStreams();
+        vi.useRealTimers();
+
+        const corruptGzipBytes = new Uint8Array([ 0x1f, 0x8b, 0x08, 0x00, 0xff, 0x00 ]);
+        const badCtorPlayer    = createPlayer( host3, corruptGzipBytes );
+        activePlayers.push( badCtorPlayer );
+
+        // Assert
+        expect( mountedImmediatelyB ).toBe( 'Fresh Sync B' );
+        expect( player1.shadowRoot.querySelector( '[data-box-id="10"]' )).toBeNull();
+        expect( player1.shadowRoot.querySelector( '[data-box-id="20"]' )?.textContent ).toBe( 'Fresh Sync B' );
+        expect( player1.duration ).toBe( 1500 );
+        expect( host2.childElementCount ).toBe( 0 );
+
+        await expect( badCtorPlayer.ready ).rejects.toThrow();
+        await expect( player1.loadRecording( corruptGzipBytes )).rejects.toThrow();
+
+        await player1.loadRecording( gzipBlobC );
+        expect( player1.shadowRoot.querySelector( '[data-box-id="30"]' )?.textContent ).toBe( 'Recovered Binary C' );
+        expect( player1.duration ).toBe( 2500 );
+    });
+
+    it( 'Covers R12 Protocol Cutover: rejects legacy { version: 1 }, { v: 2 }, and malformed JSON inputs synchronously with a v: 3 protocol error without leaking host DOM', async () =>
+    {
+        // Arrange
+        const ctorHost = document.createElement( 'div' );
+        const liveHost = document.createElement( 'div' );
+        document.body.appendChild( ctorHost );
+        document.body.appendChild( liveHost );
+
+        const legacyV1Object = {
+            version   : 1,
+            createdAt : 1700000000000,
+            duration  : 1000,
+            styles    : {},
+            events    : [],
+            stats     : createStats()
+        } as unknown as ReplayRecording;
+
+        const legacyV2Object = {
+            v  : 2,
+            ts : 1700000000000,
+            d  : 1000,
+            st : [ 4, 1, 0, 1, 0, 0, 0 ],
+            e  : []
+        } as unknown as ReplayRecording;
+
+        const validFrame = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Valid V3' }) ]
+                }
+            ],
+            { duration : 1000 }
+        );
+
+        const player = createPlayer( liveHost, validFrame );
+        activePlayers.push( player );
+        const legacyV2Bytes = new TextEncoder().encode( JSON.stringify( legacyV2Object ));
+
+        // Act
+        const createWithV1Obj   = (): ReplayPlayer => createPlayer( ctorHost, legacyV1Object );
+        const createWithV2Obj   = (): ReplayPlayer => createPlayer( ctorHost, legacyV2Object );
+        const createWithV2Json  = (): ReplayPlayer => createPlayer( ctorHost, '{"v":2,"ts":1,"d":1,"st":[0,0,0,0,0,0,0],"e":[]}' );
+        const createWithBadJson = (): ReplayPlayer => createPlayer( ctorHost, '{"v":3,' );
+        const loadWithV2Obj     = (): void => player.loadRecording( legacyV2Object );
+        const appendWithNonObj  = (): void => player.appendChunk( '[]' );
+
+        // Assert
+        expect( createWithV1Obj ).toThrow( /v:\s*3/i );
+        expect( ctorHost.childElementCount ).toBe( 0 );
+        expect( createWithV2Obj ).toThrow( /v:\s*3/i );
+        expect( ctorHost.childElementCount ).toBe( 0 );
+        expect( createWithV2Json ).toThrow( /v:\s*3/i );
+        expect( ctorHost.childElementCount ).toBe( 0 );
+        expect( createWithBadJson ).toThrow();
+        expect( ctorHost.childElementCount ).toBe( 0 );
+        expect( loadWithV2Obj ).toThrow( /v:\s*3/i );
+        expect( appendWithNonObj ).toThrow( /v:\s*3/i );
+        await expect( player.loadRecording( legacyV2Bytes )).rejects.toThrow( /v:\s*3/i );
+        expect( player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent ).toBe( 'Valid V3' );
+    });
+
+    it( 'Covers Findings #7 & #31: narrows loadRecording and appendChunk TypeScript overloads to void, Promise<void>, or void | Promise<void> and restores loadRecording autoPlay', async () =>
+    {
+        // Arrange
+        vi.spyOn( window, 'requestAnimationFrame' ).mockImplementation(() => 1 );
+        vi.spyOn( window, 'cancelAnimationFrame' ).mockImplementation(() => {});
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const syncFrame = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'AutoPlay Frame' }) ]
+                }
+            ],
+            { duration : 2000 }
+        );
+
+        const binaryInput = await compressReplayFrame( syncFrame ) as ReplayBinaryInput;
+        const wireInput   = syncFrame as ReplayFrameInput;
+
+        // Act
+        const player = createPlayer( host, []);
+        activePlayers.push( player );
+
+        const syncLoadRet       = player.loadRecording( syncFrame, true );
+        const playingAfterSync  = player.isPlaying;
+        player.pause();
+
+        const binaryLoadProm    = player.loadRecording( binaryInput, true );
+        await binaryLoadProm;
+        const playingAfterAsync = player.isPlaying;
+        player.pause();
+
+        const generalLoadRet    = player.loadRecording( wireInput );
+        const generalAppendRet  = player.appendChunk( wireInput );
+        const syncAppendRet     = player.appendChunk( syncFrame );
+        const binaryAppendProm  = player.appendChunk( binaryInput );
+        await binaryAppendProm;
+
+        // Assert
+        expectTypeOf( syncLoadRet ).toEqualTypeOf<void>();
+        expectTypeOf( syncAppendRet ).toEqualTypeOf<void>();
+        expectTypeOf( binaryLoadProm ).toEqualTypeOf<Promise<void>>();
+        expectTypeOf( binaryAppendProm ).toEqualTypeOf<Promise<void>>();
+        expectTypeOf( generalLoadRet ).toEqualTypeOf<void | Promise<void>>();
+        expectTypeOf( generalAppendRet ).toEqualTypeOf<void | Promise<void>>();
+
+        expect( syncLoadRet ).toBeUndefined();
+        expect( playingAfterSync ).toBe( true );
+        expect( playingAfterAsync ).toBe( true );
+    });
+
+    it( 'Covers Finding #8: queues synchronous non-binary appendChunk behind in-flight binary createPlayer, loadRecording, and appendChunk while keeping idle sync appendChunk immediate', async () =>
+    {
+        // Arrange
+        const ctorHost = document.createElement( 'div' );
+        const loadHost = document.createElement( 'div' );
+        document.body.appendChild( ctorHost );
+        document.body.appendChild( loadHost );
+
+        const sessionDict  = createSessionDictionaryState();
+        const sharedStyles = { 1 : { bg : 'rgb(30, 41, 59)' } };
+
+        const frame1 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Step 1' }) ]
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-race',
+                frameNumber     : 1,
+                sessionOffsetMs : 0,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        const frame2 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 500,
+                    upserts   : [ createBox({ id : 1, text : 'Step 2' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-race',
+                frameNumber     : 2,
+                sessionOffsetMs : 2000,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        const frame3 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 500,
+                    upserts   : [ createBox({ id : 1, text : 'Step 3' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-race',
+                frameNumber     : 3,
+                sessionOffsetMs : 4000,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        const frame4 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 500,
+                    upserts   : [ createBox({ id : 1, text : 'Step 4' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-race',
+                frameNumber     : 4,
+                sessionOffsetMs : 6000,
+                styles          : sharedStyles
+            },
+            sessionDict
+        );
+
+        const nextDict          = createSessionDictionaryState();
+        const nextSessionFrame1 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 2, text : 'Session Next' }) ]
+                }
+            ],
+            {
+                duration        : 1500,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-next',
+                frameNumber     : 1,
+                sessionOffsetMs : 0
+            },
+            nextDict
+        );
+
+        const gzipFrame1 = await compressReplayFrame( frame1 );
+        const gzipFrame3 = await compressReplayFrame( frame3 );
+
+        vi.useFakeTimers();
+        const restoreDelayed = stubCompressionStreams({ delayMs : 60 });
+        cleanupCallbacks.push( restoreDelayed );
+
+        // Act
+        const ctorPlayer    = createPlayer( ctorHost, gzipFrame1 );
+        activePlayers.push( ctorPlayer );
+        const ctorAppendRet = ctorPlayer.appendChunk( frame2 );
+
+        await vi.advanceTimersByTimeAsync( 80 );
+        await ctorPlayer.ready;
+
+        ctorPlayer.seek( 3000 );
+        const ctorTextAfterReady = ctorPlayer.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        const idleAppendRet = ctorPlayer.appendChunk( JSON.stringify( frame3 ));
+        ctorPlayer.seek( 5000 );
+        const immediateIdleText = ctorPlayer.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        const loadPlayer = createPlayer( loadHost, []);
+        activePlayers.push( loadPlayer );
+        void loadPlayer.loadRecording( gzipFrame1 );
+        loadPlayer.appendChunk( frame2 );
+        void loadPlayer.appendChunk( gzipFrame3 );
+        loadPlayer.appendChunk( frame4 );
+
+        await vi.advanceTimersByTimeAsync( 160 );
+        await loadPlayer.ready;
+
+        const durationAfterFour = loadPlayer.duration;
+        loadPlayer.seek( 7000 );
+        const textAtStep4 = loadPlayer.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        void loadPlayer.appendChunk( gzipFrame3 );
+        loadPlayer.appendChunk( nextSessionFrame1 );
+        await vi.advanceTimersByTimeAsync( 80 );
+        await loadPlayer.ready;
+
+        const nextSessionText = loadPlayer.shadowRoot.querySelector( '[data-box-id="2"]' )?.textContent;
+        const oldRaceBox      = loadPlayer.shadowRoot.querySelector( '[data-box-id="1"]' );
+
+        // Assert
+        expect( ctorAppendRet ).toBeUndefined();
+        expect( idleAppendRet ).toBeUndefined();
+        expect( ctorTextAfterReady ).toBe( 'Step 2' );
+        expect( immediateIdleText ).toBe( 'Step 3' );
+        expect( ctorPlayer.duration ).toBe( 6000 );
+        expect( durationAfterFour ).toBe( 8000 );
+        expect( textAtStep4 ).toBe( 'Step 4' );
+        expect( nextSessionText ).toBe( 'Session Next' );
+        expect( oldRaceBox ).toBeNull();
+        expect( loadPlayer.duration ).toBe( 1500 );
+    });
+
+    it( 'Covers Finding #29: sorts fn-numbered frames only within contiguous sessionId segments without scrambling multi-session batches [sessA_1, sessA_2, sessB_1, sessB_2]', () =>
+    {
+        // Arrange
+        const host1 = document.createElement( 'div' );
+        const host2 = document.createElement( 'div' );
+        document.body.appendChild( host1 );
+        document.body.appendChild( host2 );
+
+        const dictA  = createSessionDictionaryState();
+        const sessA1 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Alpha 1' }) ]
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-a',
+                frameNumber     : 1,
+                sessionOffsetMs : 0
+            },
+            dictA
+        );
+
+        const sessA2 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 500,
+                    upserts   : [ createBox({ id : 1, text : 'Alpha 2' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            {
+                duration        : 2000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-a',
+                frameNumber     : 2,
+                sessionOffsetMs : 2000
+            },
+            dictA
+        );
+
+        const dictB  = createSessionDictionaryState();
+        const sessB1 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 2, text : 'Beta 1' }) ]
+                }
+            ],
+            {
+                duration        : 2500,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-b',
+                frameNumber     : 1,
+                sessionOffsetMs : 0
+            },
+            dictB
+        );
+
+        const sessB2 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 800,
+                    upserts   : [ createBox({ id : 2, text : 'Beta 2' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            {
+                duration        : 2500,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-b',
+                frameNumber     : 2,
+                sessionOffsetMs : 2500
+            },
+            dictB
+        );
+
+        // Act
+        const player1 = createPlayer( host1, [ sessA1, sessA2, sessB1, sessB2 ]);
+        const player2 = createPlayer( host2, [ sessA2, sessA1, sessB2, sessB1 ]);
+        activePlayers.push( player1, player2 );
+
+        const p1StartText = player1.shadowRoot.querySelector( '[data-box-id="2"]' )?.textContent;
+        const p2StartText = player2.shadowRoot.querySelector( '[data-box-id="2"]' )?.textContent;
+
+        player1.seek( 4000 );
+        player2.seek( 4000 );
+        const p1EndText = player1.shadowRoot.querySelector( '[data-box-id="2"]' )?.textContent;
+        const p2EndText = player2.shadowRoot.querySelector( '[data-box-id="2"]' )?.textContent;
+
+        // Assert
+        expect( player1.shadowRoot.querySelector( '[data-box-id="1"]' )).toBeNull();
+        expect( player2.shadowRoot.querySelector( '[data-box-id="1"]' )).toBeNull();
+        expect( p1StartText ).toBe( 'Beta 1' );
+        expect( p2StartText ).toBe( 'Beta 1' );
+        expect( p1EndText ).toBe( 'Beta 2' );
+        expect( p2EndText ).toBe( 'Beta 2' );
+        expect( player1.duration ).toBe( 5000 );
+        expect( player2.duration ).toBe( 5000 );
+    });
+
+    it( 'Covers Finding #30: cleans up mounted stage DOM, ResizeObserver, and window keydown listener when async constructor binary ingestion rejects', async () =>
+    {
+        // Arrange
+        const resizeMock = installMockResizeObserver();
+        cleanupCallbacks.push( resizeMock.restore );
+
+        const addedKeydownHandlers: EventListenerOrEventListenerObject[]   = [];
+        const removedKeydownHandlers: EventListenerOrEventListenerObject[] = [];
+        const origAdd    = window.addEventListener.bind( window );
+        const origRemove = window.removeEventListener.bind( window );
+
+        vi.spyOn( window, 'addEventListener' ).mockImplementation((
+            type: string,
+            listener: EventListenerOrEventListenerObject,
+            options?: boolean | AddEventListenerOptions
+        ) =>
+        {
+            if( type === 'keydown' )
+            {
+                addedKeydownHandlers.push( listener );
+            }
+
+            origAdd( type, listener, options );
+        });
+
+        vi.spyOn( window, 'removeEventListener' ).mockImplementation((
+            type: string,
+            listener: EventListenerOrEventListenerObject,
+            options?: boolean | EventListenerOptions
+        ) =>
+        {
+            if( type === 'keydown' )
+            {
+                removedKeydownHandlers.push( listener );
+            }
+
+            origRemove( type, listener, options );
+        });
+
+        const host             = document.createElement( 'div' );
+        document.body.appendChild( host );
+        const corruptGzipBytes = new Uint8Array([ 0x1f, 0x8b, 0x08, 0x00, 0xff, 0x00 ]);
+
+        // Act
+        const badPlayer = createPlayer( host, corruptGzipBytes );
+        activePlayers.push( badPlayer );
+        const mountedWhileInFlight = host.childElementCount;
+        await expect( badPlayer.ready ).rejects.toThrow();
+
+        // Assert
+        expect( mountedWhileInFlight ).toBe( 1 );
+        expect( host.childElementCount ).toBe( 0 );
+        expect( resizeMock.instances.length ).toBeGreaterThan( 0 );
+        expect( resizeMock.instances.every(( inst ) => inst.disconnected )).toBe( true );
+        expect( addedKeydownHandlers.length ).toBe( 1 );
+        expect( removedKeydownHandlers ).toEqual( addedKeydownHandlers );
+    });
+
+    it( 'Covers Findings #5, #22 & #23: aborts sequential batch decompression on cancellation, blocks __proto__/constructor/prototype rootStyle keys, and avoids redundant style cloning', async () =>
+    {
+        // Arrange
+        const cancelHost = document.createElement( 'div' );
+        const dictHost   = document.createElement( 'div' );
+        document.body.appendChild( cancelHost );
+        document.body.appendChild( dictHost );
+
+        const baseFrame = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Batch Item' }) ]
+                }
+            ],
+            { duration : 1000 }
+        );
+
+        const gzip1 = await compressReplayFrame( baseFrame );
+        const gzip2 = await compressReplayFrame( baseFrame );
+        const gzip3 = await compressReplayFrame( baseFrame );
+        const gzip4 = await compressReplayFrame( baseFrame );
+
+        vi.useFakeTimers();
+        const restoreDelayed    = stubCompressionStreams({ delayMs : 50 });
+        const StubbedDecompress = globalThis.DecompressionStream;
+        let decompressCalls     = 0;
+
+        class CountedDecompressionStream extends StubbedDecompress
+        {
+            constructor( format: CompressionFormat )
+            {
+                super( format );
+                decompressCalls += 1;
+            }
+        }
+
+        globalThis.DecompressionStream = CountedDecompressionStream as typeof DecompressionStream;
+        cleanupCallbacks.push(() =>
+        {
+            restoreDelayed();
+        });
+
+        const sharedStyles =
+        {
+            1 : { color : 'rgb(248, 250, 252)', fontSize : '16px' },
+            2 : { ext : [ 1 ], bg : 'rgb(37, 99, 235)' }
+        };
+        const styleSessionDict = createSessionDictionaryState();
+
+        const dictFrame1 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, styleId : 2, text : 'Styled 1' }) ]
+                }
+            ],
+            {
+                duration        : 1000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-dict',
+                frameNumber     : 1,
+                sessionOffsetMs : 0,
+                styles          : sharedStyles,
+                rootStyle       : { fontFamily : 'Inter, sans-serif' }
+            },
+            styleSessionDict
+        );
+
+        const dictFrame2 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 500,
+                    upserts   : [ createBox({ id : 1, styleId : 2, text : 'Styled 2' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            {
+                duration        : 1000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-dict',
+                frameNumber     : 2,
+                sessionOffsetMs : 1000,
+                styles          : sharedStyles
+            },
+            styleSessionDict
+        );
+
+        // Act
+        const cancelPlayer = createPlayer( cancelHost, []);
+        activePlayers.push( cancelPlayer );
+        const batchPromise = cancelPlayer.loadRecording([ gzip1, gzip2, gzip3, gzip4 ]);
+
+        await vi.advanceTimersByTimeAsync( 10 );
+        const inFlightDecompressCount = decompressCalls;
+        cancelPlayer.destroy();
+        await vi.advanceTimersByTimeAsync( 300 );
+        await batchPromise;
+
+        const dictPlayer = createPlayer( dictHost, dictFrame1 );
+        activePlayers.push( dictPlayer );
+        dictPlayer.appendChunk( dictFrame2 );
+        dictPlayer.seek( 1500 );
+
+        const scopedCssText = dictPlayer.shadowRoot.querySelector( 'style' )?.textContent ?? '';
+        const styledEl      = dictPlayer.shadowRoot.querySelector( '[data-box-id="1"]' );
+
+        // Assert
+        expect( inFlightDecompressCount ).toBe( 1 );
+        expect( decompressCalls ).toBe( 1 );
+        expect( scopedCssText ).toContain( 'font-family:Inter, sans-serif' );
+        expect( styledEl?.textContent ).toBe( 'Styled 2' );
+        expect( styledEl?.classList.contains( 'r-s1' )).toBe( true );
+    });
+
+    it( 'Covers Findings #3 & #17: blocks CSS URL, backslash-escaped string, image-set(), non-bgImage url(), malformed bgImage url(), and snapshot.background shorthand injection', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : 'url("https://evil.example/stage-beacon") #0f172a',
+                    totalDomNodes : 6,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({ id : 1, styleId : 1, text : 'Cursor URL' }),
+                        createBox({ id : 2, styleId : 2, text : 'ImageSet' }),
+                        createBox({ id : 3, styleId : 3, text : 'Escaped Quote' }),
+                        createBox({ id : 4, styleId : 4, text : 'Malformed URL' }),
+                        createBox({ id : 5, styleId : 5, text : 'Safe Layer' })
+                    ]
+                }
+            ],
+            {
+                duration : 1000,
+                styles :
+                {
+                    1 : { cursor : 'url("https://evil.example/cursor.png"), pointer', color : '#f8fafc' },
+                    2 : { bgImage : 'image-set("https://evil.example/set.png" 1x)' },
+                    3 : { bgImage : 'url("https://evil.example/\\"bypass")' },
+                    4 : { bgImage : 'url ("https://evil.example/space.png")' },
+                    5 :
+                    {
+                        fontFamily : '"Inter", sans-serif',
+                        bgImage    : 'url("https://cdn.example.com/safe.png"), linear-gradient(90deg, #000, #fff)'
+                    }
+                }
+            }
+        );
+
+        // Act
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+
+        const scopedCssText = player.shadowRoot.querySelector( 'style' )?.textContent ?? '';
+        const stageEl       = player.shadowRoot.querySelector( '[data-replay-stage]' ) as HTMLElement | null;
+
+        // Assert
+        expect( scopedCssText ).not.toContain( 'evil.example' );
+        expect( scopedCssText ).not.toContain( 'image-set' );
+        expect( scopedCssText ).toContain( 'font-family:"Inter", sans-serif' );
+        expect( scopedCssText ).toContain( 'https://cdn.example.com/safe.png' );
+        expect( stageEl?.style.backgroundImage ).toBe( '' );
+        expect( stageEl?.style.backgroundColor ).toBe( 'rgb(255, 255, 255)' );
+    });
+
+    it( 'Covers Finding #29: merges concurrent animation inline styles on one box and keeps independent WAAPI handles without per-rAF cancel thrashing', () =>
+    {
+        // Arrange
+        vi.useFakeTimers();
+
+        let nowMs                              = 1000;
+        const rafQueue: FrameRequestCallback[] = [];
+        vi.spyOn( performance, 'now' ).mockImplementation(() => nowMs );
+        vi.spyOn( window, 'requestAnimationFrame' ).mockImplementation(( cb: FrameRequestCallback ) =>
+        {
+            rafQueue.push( cb );
+
+            return rafQueue.length;
+        });
+        vi.spyOn( window, 'cancelAnimationFrame' ).mockImplementation(() => {});
+
+        const createdHandles: Array<{ cancel : ReturnType<typeof vi.fn>, currentTime : number, playbackRate : number }> = [];
+        const origAnimate = HTMLElement.prototype.animate;
+        HTMLElement.prototype.animate = vi.fn(() =>
+        {
+            const mockHandle =
+            {
+                cancel       : vi.fn(),
+                currentTime  : 0,
+                playbackRate : 1
+            };
+            createdHandles.push( mockHandle );
+
+            return mockHandle as unknown as Animation;
+        });
+        cleanupCallbacks.push(() =>
+        {
+            HTMLElement.prototype.animate = origAnimate;
+        });
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 2,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, x : 10, y : 20, text : 'Dual Anim' }) ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ANIMATION,
+                    timestamp : 0,
+                    targetId  : 1,
+                    duration  : 400,
+                    easing    : 'linear',
+                    keyframes :
+                    [
+                        { offset : 0, x : 10, opacity : '0.2' },
+                        { offset : 1, x : 90, opacity : '1' }
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ANIMATION,
+                    timestamp : 0,
+                    targetId  : 1,
+                    duration  : 1000,
+                    easing    : 'linear',
+                    keyframes :
+                    [
+                        { offset : 0, transform : 'translateX(0px)', bg : 'rgb(0, 0, 0)' },
+                        { offset : 1, transform : 'translateX(100px)', bg : 'rgb(200, 0, 0)' }
+                    ]
+                }
+            ],
+            { duration : 1000 }
+        );
+
+        // Act
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+        player.seek( 200 );
+
+        const boxEl          = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement | null;
+        const opacityAt200   = boxEl?.style.opacity;
+        const transformAt200 = boxEl?.style.transform;
+        const bgAt200        = boxEl?.style.backgroundColor;
+        const leftAt200      = boxEl?.style.left;
+
+        player.play();
+        const handlesAfterPlay = createdHandles.length;
+
+        nowMs += 16;
+        rafQueue.shift()?.( nowMs );
+        nowMs += 16;
+        rafQueue.shift()?.( nowMs );
+        const handlesDuringOverlap = createdHandles.length;
+        const cancelsDuringOverlap = createdHandles.reduce(( sum, h ) => sum + h.cancel.mock.calls.length, 0 );
+
+        nowMs += 300;
+        rafQueue.shift()?.( nowMs );
+        const firstHandleCancelsAfterEnd  = createdHandles[ 0 ]?.cancel.mock.calls.length ?? 0;
+        const secondHandleCancelsAfterEnd = createdHandles[ 1 ]?.cancel.mock.calls.length ?? 0;
+
+        // Assert
+        expect( opacityAt200 ).toBe( '0.6' );
+        expect( transformAt200 ).toBe( 'translateX(20px)' );
+        expect( bgAt200 ).toBe( 'rgb(40, 0, 0)' );
+        expect( leftAt200 ).toBe( '50px' );
+        expect( handlesAfterPlay ).toBe( 2 );
+        expect( handlesDuringOverlap ).toBe( 2 );
+        expect( cancelsDuringOverlap ).toBe( 0 );
+        expect( firstHandleCancelsAfterEnd ).toBe( 1 );
+        expect( secondHandleCancelsAfterEnd ).toBe( 0 );
+    });
+
+    it( 'Covers Finding #30: preserves active session stage and dictionary state when appendChunk rejects a malformed new-session frame', () =>
+    {
+        // Arrange
+        const host        = document.createElement( 'div' );
+        document.body.appendChild( host );
+        const sessionDict = createSessionDictionaryState();
+
+        const frameA1 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 2,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Session A Frame 1' }) ]
+                }
+            ],
+            {
+                duration        : 500,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-A',
+                frameNumber     : 1,
+                sessionOffsetMs : 0
+            },
+            sessionDict
+        );
+
+        const frameA2 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 200,
+                    upserts   : [ createBox({ id : 1, text : 'Session A Frame 2' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            {
+                duration        : 500,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-A',
+                frameNumber     : 2,
+                sessionOffsetMs : 500
+            },
+            sessionDict
+        );
+
+        const malformedNewSession: ReplayRecording =
+        {
+            ...frameA1,
+            sid : 'sess-B',
+            fn  : 1,
+            sb  : 4
+        };
+
+        // Act
+        const player = createPlayer( host, frameA1 );
+        activePlayers.push( player );
+
+        expect(() => player.appendChunk( malformedNewSession )).toThrow();
+        const textAfterFailedSwitch = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        player.appendChunk( frameA2 );
+        player.seek( 800 );
+        const textAfterA2 = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        // Assert
+        expect( textAfterFailedSwitch ).toBe( 'Session A Frame 1' );
+        expect( textAfterA2 ).toBe( 'Session A Frame 2' );
+    });
+
+    it( 'Covers Finding #31: invalidates same-epoch queued appendChunk calls when a binary loadRecording rejects', async () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const validInitial = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 2,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Preserved Recording' }) ]
+                }
+            ],
+            { duration : 1000 }
+        );
+
+        const rogueChunk = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 2,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Corrupted By Queued Chunk' }) ]
+                }
+            ],
+            { duration : 2000 }
+        );
+        const rogueBinary      = await compressReplayFrame( rogueChunk );
+        const corruptGzipBytes = new Uint8Array([ 0x1f, 0x8b, 0x08, 0x00, 0xff, 0x00 ]);
+
+        // Act
+        const player = createPlayer( host, validInitial );
+        activePlayers.push( player );
+
+        const rejectedLoad = player.loadRecording( corruptGzipBytes );
+        const queuedAppend = player.appendChunk( rogueBinary );
+
+        await expect( rejectedLoad ).rejects.toThrow();
+        await queuedAppend;
+        player.seek( 0 );
+
+        const preservedText = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        // Assert
+        expect( preservedText ).toBe( 'Preserved Recording' );
+        expect( player.duration ).toBe( 1000 );
+    });
+
+    it( 'Covers Finding #40 & #2: ignores stale detached img error events across loadRecording resets and skips redundant DOM mutations on unchanged forward seeks', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const makeImgRecording = ( scrollTop: number ): ReplayRecording =>
+            createRecording(
+                [
+                    {
+                        type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                        timestamp     : 0,
+                        viewportW     : 800,
+                        viewportH     : 600,
+                        scrollX       : 0,
+                        scrollY       : 0,
+                        background    : '#0f172a',
+                        totalDomNodes : 4,
+                        skippedNodes  : 0,
+                        boxes :
+                        [
+                            createBox({ id : 1, tag : 'img', src : 'https://cdn.example.com/shared.png' }),
+                            createBox({ id : 2, tag : 'div', x : 0, y : 60, w : 200, h : 100, scrollable : true, scrollTop : 0 })
+                        ]
+                    },
+                    {
+                        type      : REPLAY_EVENT_TYPE.SCROLL,
+                        timestamp : 200,
+                        targetId  : 2,
+                        scrollX   : 0,
+                        scrollY   : scrollTop
+                    }
+                ],
+                { duration : 500 }
+            );
+
+        // Act
+        const player = createPlayer( host, makeImgRecording( 40 ));
+        activePlayers.push( player );
+        const detachedImg = player.shadowRoot.querySelector( 'img[data-box-id="1"]' ) as HTMLImageElement;
+
+        player.loadRecording( makeImgRecording( 75 ));
+        detachedImg.dispatchEvent( new Event( 'error' ));
+
+        const currentImg   = player.shadowRoot.querySelector( 'img[data-box-id="1"]' ) as HTMLImageElement | null;
+        const setAttrSpy   = currentImg ? vi.spyOn( currentImg, 'setAttribute' ) : null;
+        player.seek( 250 );
+        const scrollContainer = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLElement | null;
+
+        // Assert
+        expect( currentImg ).not.toBeNull();
+        expect( player.shadowRoot.querySelector( '[data-box-id="1"][data-replay-placeholder="1"]' )).toBeNull();
+        expect( setAttrSpy?.mock.calls.length ).toBe( 0 );
+        expect( scrollContainer?.scrollTop ).toBe( 75 );
+    });
+
+    it( 'resets UA form-control styles on [data-box-id] stage boxes and omits viewport dimension/scale debug labels from the player control bar', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 1440,
+                    viewportH     : 863,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({ id : 1, tag : 'button', x : 20, y : 20, w : 140, h : 40, text : 'Borderless CTA' })
+                    ]
+                }
+            ],
+            { duration : 1000 }
+        );
+
+        // Act
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+
+        const styleEl = player.shadowRoot.querySelector( 'style' );
+        const cssText = styleEl?.textContent ?? '';
+        const rootTxt = player.shadowRoot.textContent ?? '';
+
+        // Assert
+        expect( cssText ).toContain( '[data-box-id]){box-sizing:border-box;margin:0;padding:0;border:0;background:0 0;appearance:none}' );
+        expect( rootTxt ).not.toContain( '1440×863' );
+        expect( rootTxt ).not.toContain( '1:1' );
+    });
+
+    it( 'injects re-sanitized @font-face rules from snapshot.fonts into the scoped stage stylesheet and ignores unsafe payloads', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+        const recording = createRecording([
+            {
+                type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                timestamp     : 0,
+                viewportW     : 400,
+                viewportH     : 300,
+                scrollX       : 0,
+                scrollY       : 0,
+                background    : '#ffffff',
+                totalDomNodes : 2,
+                skippedNodes  : 0,
+                boxes         : [ createBox({ id : 1, text : 'Hello' }) ],
+                fonts :
+                    '@font-face{font-family:Inter;src:url("data:font/woff2;base64,AAAA") format("woff2")}'
+                    + '@font-face{font-family:Evil;src:url(javascript:alert(1))}'
+                    + '@import url(https://evil.example/x.css);'
+            }
+        ]);
+
+        // Act
+        const player    = createPlayer( host, recording );
+        activePlayers.push( player );
+        const styleText = player.shadowRoot.querySelector( 'style[data-replay-scoped-styles="1"]' )?.textContent ?? '';
+
+        // Assert
+        expect( styleText ).toContain( '@font-face{font-family:Inter;src:url("data:font/woff2;base64,AAAA") format("woff2")}' );
+        expect( styleText ).not.toContain( 'Evil' );
+        expect( styleText ).not.toContain( '@import' );
+    });
+
+    it( 'accepts viewportMarginPx and mounts lead-captured boxes at the reveal SCROLL sample (U3/U4)', async () =>
+    {
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording([
+            {
+                type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                timestamp     : 0,
+                viewportW     : 800,
+                viewportH     : 600,
+                scrollX       : 0,
+                scrollY       : 0,
+                background    : '#0f172a',
+                totalDomNodes : 4,
+                skippedNodes  : 0,
+                boxes :
+                [
+                    createBox({ id : 1, x : 0, y : 0, w : 400, h : 80, text : 'Above' }),
+                    // Lead-captured: below tight viewport at scrollY=0, in stream before reveal
+                    createBox({ id : 2, x : 0, y : 650, w : 400, h : 80, text : 'Lead Card' })
+                ]
+            },
+            {
+                type      : REPLAY_EVENT_TYPE.SCROLL,
+                timestamp : 500,
+                scrollX   : 0,
+                scrollY   : 200
+            }
+        ]);
+
+        const player = createPlayer( host, recording, { viewportMarginPx : 0, controls : false });
+        activePlayers.push( player );
+        await player.ready;
+
+        player.seek( 0 );
+        expect( player.shadowRoot.querySelector( '[data-box-id="2"]' )).toBeNull();
+
+        player.seek( 500 );
+        expect( player.shadowRoot.querySelector( '[data-box-id="2"]' )).not.toBeNull();
+        expect( player.shadowRoot.querySelector( '[data-box-id="2"]' )?.textContent ).toContain( 'Lead Card' );
+    });
+
+    it( 'pre-mounts boxes inside an explicit viewportMarginPx lead band before the reveal scroll', async () =>
+    {
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording([
+            {
+                type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                timestamp     : 0,
+                viewportW     : 800,
+                viewportH     : 600,
+                scrollX       : 0,
+                scrollY       : 0,
+                background    : '#0f172a',
+                totalDomNodes : 4,
+                skippedNodes  : 0,
+                boxes :
+                [
+                    createBox({ id : 1, x : 0, y : 0, w : 400, h : 80, text : 'Above' }),
+                    createBox({ id : 2, x : 0, y : 650, w : 400, h : 80, text : 'Lead Card' }),
+                    createBox({ id : 3, x : 0, y : 2000, w : 400, h : 80, text : 'Far Card' })
+                ]
+            }
+        ]);
+
+        const player = createPlayer( host, recording, { viewportMarginPx : 200, controls : false });
+        activePlayers.push( player );
+        await player.ready;
+
+        player.seek( 0 );
+        expect( player.shadowRoot.querySelector( '[data-box-id="2"]' )).not.toBeNull();
+        expect( player.shadowRoot.querySelector( '[data-box-id="3"]' )).toBeNull();
+    });
+
+    it( 'does not cull children of a scaled ancestor by their unscaled local position (slide thumbnail at scale 0.25)', async () =>
+    {
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording([
+            {
+                type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                timestamp     : 0,
+                viewportW     : 800,
+                viewportH     : 600,
+                scrollX       : 0,
+                scrollY       : 0,
+                background    : '#0f172a',
+                totalDomNodes : 4,
+                skippedNodes  : 0,
+                boxes :
+                [
+                    createBox({ id : 1, x : 0, y : 0, w : 800, h : 2400, styleId : 2, text : 'Thumb' }),
+                    createBox({ id : 2, parentId : 1, x : 0, y : 1800, w : 400, h : 80, text : 'Scaled Child' })
+                ]
+            }
+        ], {
+            styles :
+            {
+                1 : { bg : 'rgb(30, 41, 59)', color : 'rgb(248, 250, 252)' },
+                2 : { bg : 'rgb(15, 23, 42)', transform : 'matrix(0.25, 0, 0, 0.25, 0, 0)', transformOrigin : '0px 0px' }
+            }
+        });
+
+        const player = createPlayer( host, recording, { controls : false });
+        activePlayers.push( player );
+        await player.ready;
+
+        player.seek( 0 );
+        expect( player.shadowRoot.querySelector( '[data-box-id="2"]' )).not.toBeNull();
+    });
+
+    it( 'isolates stage DOM inside an open ShadowRoot, syncs and cleans up @font-face rules in document.head, enforces assetBaseUrl, preserves masked non-text inputs, and fires t=0 / destroy callbacks', async () =>
+    {
+        // Arrange
+        vi.useFakeTimers();
+        const hostLeakStyle = document.createElement( 'style' );
+        hostLeakStyle.textContent = 'div { background-color: rgb(255, 0, 0) !important; }';
+        document.head.appendChild( hostLeakStyle );
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+        mockElementLayout( host, { width : 800, height : 600 });
+        const fontRule   = '@font-face{font-family:"ReplaySans";src:url("https://cdn.example.com/replay.woff2") format("woff2")}';
+        const errorCalls : string[] = [];
+        const fsStates   : boolean[] = [];
+
+        const recordingNoBase = createRecording([
+            {
+                type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                timestamp     : 0,
+                viewportW     : 800,
+                viewportH     : 600,
+                scrollX       : 0,
+                scrollY       : 0,
+                background    : 'rgb(255, 255, 255)',
+                totalDomNodes : 4,
+                skippedNodes  : 0,
+                fonts         : fontRule,
+                boxes :
+                [
+                    createBox({ id : 1, tag : 'img', src : './relative-logo.png' }),
+                    createBox({ id : 2, tag : 'input', inputType : 'number', value : '••••••••' }),
+                    createBox({ id : 3, tag : 'div', styleId : 2, text : 'Card' })
+                ]
+            },
+            {
+                type      : REPLAY_EVENT_TYPE.ERROR,
+                timestamp : 0,
+                source    : 'onerror',
+                message   : 'Zero-ms boot error'
+            },
+            {
+                type      : REPLAY_EVENT_TYPE.POINTER,
+                timestamp : 400,
+                x         : 50,
+                y         : 50
+            }
+        ], {
+            styles :
+            {
+                1 : { bg : 'rgb(248, 250, 252)', color : 'rgb(15, 23, 42)' },
+                2 : { bg : 'rgb(30, 41, 59)', bgImage : 'url("./banner.png")' }
+            }
+        });
+
+        // Act
+        const player = createPlayer( host, recordingNoBase, {
+            controls           : true,
+            onError            : ( ev ) => errorCalls.push( ev.message ),
+            onFullscreenChange : ( isFs ) => fsStates.push( isFs )
+        });
+        activePlayers.push( player );
+        await player.ready;
+
+        const imgBlocked    = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLImageElement;
+        const maskedNumIn   = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLInputElement;
+        const cardComputed  = readShadowComputedStyle( player.shadowRoot.querySelector( '[data-box-id="3"]' ) as HTMLElement );
+        const shadowCss     = Array.from( player.shadowRoot.querySelectorAll( 'style' )).map(( s ) => s.textContent ?? '' ).join( '\n' );
+        const headFontCount = document.head.querySelectorAll( 'style[data-replay-fonts]' ).length;
+
+        player.play();
+        vi.advanceTimersByTime( 32 );
+        player.pause();
+        player.setFullscreen( true );
+
+        const hostWithBase = document.createElement( 'div' );
+        document.body.appendChild( hostWithBase );
+        mockElementLayout( hostWithBase, { width : 800, height : 600 });
+        const playerBase   = createPlayer( hostWithBase, recordingNoBase, {
+            controls     : false,
+            assetBaseUrl : 'https://recorded.example.com/app/page'
+        });
+        activePlayers.push( playerBase );
+        await playerBase.ready;
+        const imgResolved = playerBase.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLImageElement;
+
+        player.destroy();
+        playerBase.destroy();
+        hostLeakStyle.remove();
+
+        // Assert
+        expect( player.shadowRoot.mode ).toBe( 'open' );
+        expect( host.querySelector( '[data-box-id="1"]' )).toBeNull();
+        expect( headFontCount ).toBe( 1 );
+        expect( document.head.querySelectorAll( 'style[data-replay-fonts]' ).length ).toBe( 0 );
+        expect( imgBlocked.getAttribute( 'src' )).toBeNull();
+        expect( imgResolved.getAttribute( 'src' )).toBe( 'https://recorded.example.com/app/relative-logo.png' );
+        expect( maskedNumIn.type ).toBe( 'text' );
+        expect( maskedNumIn.value ).toBe( '••••••••' );
+        expect( cardComputed.backgroundColor ).toBe( 'rgb(30, 41, 59)' );
+        expect( shadowCss ).not.toContain( 'banner.png' );
+        expect( shadowCss ).not.toContain( 'url("")' );
+        expect( errorCalls ).toContain( 'Zero-ms boot error' );
+        expect( fsStates ).toEqual([ true, false ]);
+    });
+});

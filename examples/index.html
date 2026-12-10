@@ -1,0 +1,1102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>@webergency-utils/replay — Lookahead Approximate Video Replay &amp; UX Flaw Studio</title>
+    <style>
+        :root {
+            --brand-accent: #38bdf8;
+            --brand-purple: #7c3aed;
+            --surface-bg: #111827;
+            --surface-border: #1e293b;
+        }
+        * {
+            box-sizing: border-box;
+        }
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #0b1120;
+            color: #f1f5f9;
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+            min-height: 240vh;
+        }
+        button, input, select, textarea {
+            font-family: inherit;
+        }
+        .top-nav {
+            position: sticky;
+            top: 0;
+            z-index: 40;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 14px 32px;
+            background-color: rgba(15, 23, 42, 0.92);
+            border-bottom: 1px solid #1e293b;
+            backdrop-filter: blur(8px);
+        }
+        .brand-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 10px;
+            font-weight: 700;
+            font-size: 16px;
+            color: var(--brand-accent);
+        }
+        .status-pill {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            background-color: rgba(16, 185, 129, 0.15);
+            border: 1px solid #10b981;
+            color: #34d399;
+            padding: 5px 12px;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 600;
+            transition: transform 180ms ease, background-color 180ms ease, box-shadow 180ms ease;
+        }
+        .status-pill:hover {
+            transform: translateY(-2px);
+            background-color: rgba(16, 185, 129, 0.3);
+            box-shadow: 0 6px 20px rgba(16, 185, 129, 0.35);
+        }
+        .page-shell {
+            max-width: 860px;
+            margin: 0 auto;
+            padding: 28px 24px 180px 24px;
+        }
+        .layout-shift-banner {
+            display: none;
+            margin-bottom: 20px;
+            padding: 14px 18px;
+            border-radius: 10px;
+            background-color: #1e3a8a;
+            border: 1px solid #3b82f6;
+            color: #dbeafe;
+            font-size: 14px;
+            font-weight: 600;
+            box-shadow: 0 10px 25px rgba(37, 99, 235, 0.35);
+        }
+        /* Wrapper soup demonstration: #wrap and .invisible-nested-wrapper have NO visual surface */
+        #box {
+            background-color: var(--surface-bg);
+            border: 1px solid #1f2937;
+            border-radius: 14px;
+            padding: 22px;
+            margin-bottom: 24px;
+            box-shadow: 0 12px 30px rgba(0, 0, 0, 0.35);
+            transition: border-color 200ms ease, box-shadow 200ms ease;
+        }
+        #box:hover {
+            border-color: var(--brand-accent);
+            box-shadow: 0 16px 36px rgba(56, 189, 248, 0.18);
+        }
+        #wrap {
+            display: flex;
+            flex-direction: column;
+            gap: 14px;
+            padding: 8px;
+        }
+        .invisible-nested-wrapper {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 16px;
+            flex-wrap: wrap;
+        }
+        #test {
+            background-color: #2563eb;
+            color: #ffffff;
+            padding: 12px 18px;
+            border-radius: 8px;
+            font-weight: 600;
+            font-size: 14px;
+            cursor: pointer;
+            transition: transform 180ms ease, background-color 180ms ease, box-shadow 180ms ease;
+        }
+        #test:hover {
+            background-color: var(--brand-purple);
+            transform: translateY(-4px);
+            box-shadow: 0 10px 24px rgba(124, 58, 237, 0.45);
+        }
+        .section-title {
+            font-size: 18px;
+            font-weight: 700;
+            color: #f8fafc;
+            margin: 0 0 6px 0;
+        }
+        .section-subtitle {
+            font-size: 13px;
+            color: #94a3b8;
+            margin: 0;
+            line-height: 1.45;
+        }
+
+        /* UX Flaw Critique Lab (R11 Misleading Badge + R12 Dead Control) */
+        .flaw-lab-card {
+            background: linear-gradient(160deg, #111827 0%, #172036 100%);
+            border: 1px solid #334155;
+            border-radius: 14px;
+            padding: 22px;
+            margin-bottom: 24px;
+            box-shadow: 0 14px 32px rgba(0, 0, 0, 0.4);
+        }
+        .flaw-lab-row {
+            display: flex;
+            align-items: center;
+            gap: 14px;
+            margin-top: 16px;
+            flex-wrap: wrap;
+        }
+        /* Misleading non-clickable badge: looks like a CTA pill, but is a static <span> */
+        .pricing-badge {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 10px 16px;
+            border-radius: 999px;
+            background-color: #1d4ed8;
+            border: 1px solid #60a5fa;
+            color: #ffffff;
+            font-size: 13px;
+            font-weight: 700;
+            letter-spacing: 0.02em;
+            box-shadow: 0 6px 18px rgba(37, 99, 235, 0.45);
+            user-select: none;
+            transition: background-color 160ms ease, transform 160ms ease, border-color 160ms ease;
+        }
+        .pricing-badge:hover {
+            background-color: #7c3aed;
+            border-color: #c4b5fd;
+            transform: translateY(-2px);
+        }
+        .dead-btn {
+            border: 1px solid #06b6d4;
+            border-radius: 8px;
+            padding: 10px 16px;
+            font-size: 13px;
+            font-weight: 600;
+            cursor: pointer;
+            background-color: rgba(8, 145, 178, 0.25);
+            color: #cffafe;
+            transition: background-color 160ms ease, border-color 160ms ease;
+        }
+        .dead-btn:hover {
+            background-color: rgba(8, 145, 178, 0.42);
+            border-color: #22d3ee;
+        }
+        .flaw-hint-strip {
+            margin-top: 14px;
+            padding: 10px 14px;
+            border-radius: 8px;
+            background-color: rgba(15, 23, 42, 0.85);
+            border: 1px solid #1e293b;
+            color: #cbd5e1;
+            font-size: 12px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+
+        /* Hover & Animation Showcase Grid */
+        .hover-grid {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 14px;
+            margin-bottom: 24px;
+        }
+        .hover-tile {
+            background-color: #111827;
+            border: 1px solid #1e293b;
+            border-radius: 12px;
+            padding: 16px;
+            cursor: pointer;
+            transition: transform 180ms ease, background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+        }
+        .hover-tile:hover {
+            transform: translateY(-6px);
+            background-color: #1e293b;
+            border-color: #38bdf8;
+            box-shadow: 0 14px 28px rgba(56, 189, 248, 0.25);
+        }
+        .hover-tile-badge {
+            display: inline-block;
+            padding: 4px 9px;
+            border-radius: 6px;
+            font-size: 11px;
+            font-weight: 700;
+            background-color: rgba(56, 189, 248, 0.15);
+            color: #38bdf8;
+            margin-bottom: 8px;
+            transition: background-color 180ms ease, color 180ms ease;
+        }
+        .hover-tile:hover .hover-tile-badge {
+            background-color: #38bdf8;
+            color: #090d16;
+        }
+        .hover-tile-title {
+            font-size: 14px;
+            font-weight: 700;
+            color: #f8fafc;
+            margin: 0 0 4px 0;
+        }
+        .hover-tile-desc {
+            font-size: 12px;
+            color: #94a3b8;
+            margin: 0;
+        }
+
+        /* 5s Opacity Fade & Animated Track */
+        .anim-stage-card {
+            background-color: #111827;
+            border: 1px solid #1e293b;
+            border-radius: 14px;
+            padding: 20px;
+            margin-bottom: 24px;
+        }
+        .fade-demo-box {
+            margin-top: 14px;
+            padding: 16px 18px;
+            border-radius: 10px;
+            background: linear-gradient(135deg, #1e3a8a 0%, #4c1d95 100%);
+            border: 1px solid #60a5fa;
+            color: #f8fafc;
+            font-size: 13px;
+            font-weight: 600;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            opacity: 1;
+            transition: opacity 5000ms linear;
+        }
+        .fade-demo-box.is-faded {
+            opacity: 0;
+        }
+        .anim-track {
+            position: relative;
+            height: 44px;
+            background-color: #090d16;
+            border: 1px solid #1e293b;
+            border-radius: 10px;
+            margin-top: 14px;
+            overflow: hidden;
+            padding: 6px;
+        }
+        .anim-runner {
+            position: relative;
+            width: 150px;
+            height: 30px;
+            border-radius: 7px;
+            background-color: #10b981;
+            color: #06281e;
+            font-size: 12px;
+            font-weight: 700;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            box-shadow: 0 4px 14px rgba(16, 185, 129, 0.4);
+        }
+        .progress-bar-outer {
+            height: 12px;
+            background-color: #090d16;
+            border: 1px solid #1e293b;
+            border-radius: 999px;
+            margin-top: 12px;
+            overflow: hidden;
+        }
+        .progress-bar-fill {
+            height: 100%;
+            width: 35%;
+            background-color: #38bdf8;
+            border-radius: 999px;
+            transition: width 320ms ease, background-color 320ms ease;
+        }
+
+        /* Nested Scroll Container Showcase */
+        .nested-scroll-card {
+            background-color: #111827;
+            border: 1px solid #1e293b;
+            border-radius: 14px;
+            padding: 20px;
+            margin-bottom: 24px;
+        }
+        .nested-scroll-pane {
+            margin-top: 14px;
+            max-height: 168px;
+            overflow-y: auto;
+            border: 1px solid #334155;
+            border-radius: 10px;
+            background-color: #090d16;
+            padding: 10px;
+        }
+        .nested-scroll-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 9px 12px;
+            margin-bottom: 8px;
+            border-radius: 7px;
+            background-color: #111827;
+            border: 1px solid #1e293b;
+            font-size: 12px;
+            color: #e2e8f0;
+        }
+        .nested-scroll-row:last-child {
+            margin-bottom: 0;
+        }
+
+        .card-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+            margin-bottom: 24px;
+        }
+        .panel-card {
+            background-color: #111827;
+            border: 1px solid #1e293b;
+            border-radius: 14px;
+            padding: 20px;
+            transition: border-color 180ms ease, box-shadow 180ms ease;
+        }
+        .panel-card:hover {
+            border-color: #334155;
+            box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+        }
+        .counter-row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-top: 14px;
+            flex-wrap: wrap;
+        }
+        .btn {
+            border: 1px solid transparent;
+            border-radius: 8px;
+            padding: 9px 14px;
+            font-size: 13px;
+            font-weight: 600;
+            font-family: inherit;
+            cursor: pointer;
+            background-color: #334155;
+            color: #f8fafc;
+            transition: transform 150ms ease, background-color 150ms ease, box-shadow 150ms ease, border-color 150ms ease;
+        }
+        .btn:hover {
+            transform: translateY(-2px);
+            background-color: #475569;
+            border-color: #94a3b8;
+            box-shadow: 0 6px 16px rgba(15, 23, 42, 0.5);
+        }
+        .btn-primary {
+            background-color: #2563eb;
+            color: #ffffff;
+        }
+        .btn-primary:hover {
+            background-color: #1d4ed8;
+            border-color: #60a5fa;
+            box-shadow: 0 8px 20px rgba(37, 99, 235, 0.45);
+        }
+        .btn-danger {
+            background-color: #dc2626;
+            color: #ffffff;
+        }
+        .btn-danger:hover {
+            background-color: #b91c1c;
+            border-color: #f87171;
+            box-shadow: 0 8px 20px rgba(220, 38, 38, 0.45);
+        }
+        .btn-warning {
+            background-color: #d97706;
+            color: #ffffff;
+        }
+        .btn-warning:hover {
+            background-color: #b45309;
+            border-color: #fbbf24;
+            box-shadow: 0 8px 20px rgba(217, 119, 6, 0.45);
+        }
+        .counter-value {
+            min-width: 56px;
+            text-align: center;
+            padding: 8px 12px;
+            border-radius: 8px;
+            background-color: #0f172a;
+            border: 1px solid #334155;
+            font-size: 16px;
+            font-weight: 700;
+            color: #38bdf8;
+            transition: transform 180ms ease, background-color 180ms ease;
+        }
+        .form-field {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            margin-top: 12px;
+        }
+        .form-label {
+            font-size: 12px;
+            font-weight: 600;
+            color: #cbd5e1;
+        }
+        .form-input {
+            padding: 9px 12px;
+            border-radius: 8px;
+            border: 1px solid #334155;
+            background-color: #0f172a;
+            color: #f8fafc;
+            font-size: 13px;
+            transition: border-color 150ms ease, box-shadow 150ms ease;
+        }
+        .form-input:hover,
+        .form-input:focus {
+            outline: none;
+            border-color: #38bdf8;
+            box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.2);
+        }
+        .live-error-toast {
+            display: none;
+            margin-top: 14px;
+            padding: 12px 14px;
+            border-radius: 8px;
+            background-color: rgba(127, 29, 29, 0.9);
+            border: 1px solid #ef4444;
+            color: #fecaca;
+            font-size: 12px;
+            font-family: ui-monospace, monospace;
+        }
+        .feed-item {
+            background-color: #111827;
+            border: 1px solid #1e293b;
+            border-radius: 10px;
+            padding: 14px 18px;
+            margin-bottom: 12px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            transition: transform 160ms ease, border-color 160ms ease, background-color 160ms ease;
+        }
+        .feed-item:hover {
+            transform: translateX(6px);
+            background-color: #172033;
+            border-color: #38bdf8;
+        }
+        .feed-badge {
+            background-color: #1e293b;
+            color: #93c5fd;
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-size: 12px;
+            font-weight: 600;
+        }
+
+        /* Replay Studio Dock (Ignored by Recorder via data-replay-ignore) */
+        #replay-studio {
+            position: fixed;
+            right: 20px;
+            bottom: 20px;
+            width: 600px;
+            z-index: 99999;
+            background-color: #090d16;
+            border: 1px solid #334155;
+            border-radius: 14px;
+            box-shadow: 0 25px 60px rgba(0, 0, 0, 0.85);
+            overflow: hidden;
+            font-family: system-ui, -apple-system, sans-serif;
+        }
+        .studio-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 10px 14px;
+            background-color: #0f172a;
+            border-bottom: 1px solid #1e293b;
+            flex-wrap: wrap;
+        }
+        .studio-title {
+            font-size: 13px;
+            font-weight: 700;
+            color: #f8fafc;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+        .rec-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background-color: #ef4444;
+            box-shadow: 0 0 8px #ef4444;
+        }
+        .mode-chip {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 3px 8px;
+            border-radius: 999px;
+            font-size: 11px;
+            font-weight: 700;
+            background-color: #1e293b;
+            border: 1px solid #38bdf8;
+            color: #38bdf8;
+            cursor: pointer;
+        }
+        .player-mount {
+            height: 390px;
+            padding: 10px;
+            background-color: #090d16;
+        }
+        .studio-actions {
+            display: flex;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+        .studio-btn {
+            padding: 5px 10px;
+            font-size: 11px;
+        }
+    </style>
+</head>
+<body>
+
+    <header class="top-nav">
+        <div class="brand-badge">@webergency-utils/replay v3</div>
+        <div id="live-Banner-Pill" class="status-pill">Lookahead Approximate Video + Compact v3 Wire Protocol Active</div>
+    </header>
+
+    <main class="page-shell demo-stage">
+        <div id="shift-banner" class="layout-shift-banner">
+            ⚡ Layout Shift Banner Active — Parent-relative left/top geometry updated cleanly with resting transform empty!
+        </div>
+
+        <!-- 1. UX Flaw Critique Lab (R11 + R12 + Flaw-Reel + 5-Tier Scrubber Pins) -->
+        <section class="flaw-lab-card" id="ux-flaw-lab">
+            <h2 class="section-title">1. UX Flaw Critique Lab (R11 Amber &amp; R12 Cyan Timeline Pins)</h2>
+            <p class="section-subtitle">
+                Test passive UX friction detection, <strong>⚡ Flaw-Reel</strong> idle-gap skipping, and chronological 5-tier scrubber pins across <code>ERROR</code>, <code>FLAW</code>, <code>CLICK</code> &amp; coalesced <code>INPUT</code> interactions.
+            </p>
+            <div class="flaw-lab-row">
+                <span id="misleading-pricing-badge" class="pricing-badge">
+                    ★ PRO PLAN • SAVE 20% → (Click 3–4× Rapidly)
+                </span>
+                <button id="dead-export-btn" class="dead-btn" type="button">
+                    ⬇ Export Invoice CSV (Unresponsive Control)
+                </button>
+            </div>
+            <div class="flaw-hint-strip">
+                <span id="flaw-lab-status">
+                    Tip: Click the blue Pro Plan pill 3–4× for an R11 high-priority amber pin, or click Export Invoice CSV once for an R12 cyan pin after 600ms.
+                </span>
+            </div>
+        </section>
+
+        <!-- 2. Wrapper Soup Test: div#box > div#wrap > div#test -->
+        <div id="box">
+            <div id="wrap">
+                <h2 class="section-title">2. Wrapper Pruning &amp; Computed Hover Style Registry (div#box &gt; div#wrap &gt; div#test)</h2>
+                <p class="section-subtitle">
+                    <code>div#wrap</code> is pruned while <code>div#test</code> preserves parent-relative <code>left/top</code> inside <code>div#box</code> and deterministic <code>[data-hover-style-id][data-replay-hover="true"]</code> styling without sliced CSS.
+                </p>
+                <div class="invisible-nested-wrapper">
+                    <div id="test">Hover Me — div#test (Lifts &amp; turns purple)</div>
+                    <button id="toggle-banner-btn" class="btn btn-primary" type="button">
+                        Toggle Layout Shift Banner
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <!-- 3. Hover States Showcase -->
+        <div class="hover-grid">
+            <div class="hover-tile" id="hover-tile-1">
+                <span class="hover-tile-badge">UNINSPECTABLE STAGE</span>
+                <h4 class="hover-tile-title">Pure Video Stage</h4>
+                <p class="hover-tile-desc">Approximate video display-list playback with zero live DOM selector or inspector overhead.</p>
+            </div>
+            <div class="hover-tile" id="hover-tile-2">
+                <span class="hover-tile-badge">COMPUTED HOVER</span>
+                <h4 class="hover-tile-title">Direct Hover Registry</h4>
+                <p class="hover-tile-desc">Resting styles yield cleanly to captured computed hover style IDs without author stylesheet slicing.</p>
+            </div>
+            <div class="hover-tile" id="hover-tile-3">
+                <span class="hover-tile-badge">REVERSE PLAY</span>
+                <h4 class="hover-tile-title">-2x to 8x Speed</h4>
+                <p class="hover-tile-desc">Scrub or play backwards through transitions and Flaw-Reel windows.</p>
+            </div>
+        </div>
+
+        <!-- 4. 5s Opacity Fade Scrubbing + Motion Playground -->
+        <div class="anim-stage-card" id="anim-stage-card">
+            <div class="invisible-nested-wrapper">
+                <div>
+                    <h3 class="section-title">3. 5s Mid-Animation Scrubbing &amp; Reverse Playback (AE3)</h3>
+                    <p class="section-subtitle">
+                        Trigger the 5.0s opacity fade, click <strong>↻ Sync &amp; Play</strong>, pause mid-fade (e.g. 2.5s → exact 0.5 opacity), or select <strong>-1x</strong> speed!
+                    </p>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                    <button id="trigger-fade-btn" class="btn btn-primary" type="button">
+                        ✨ Trigger 5s Opacity Fade
+                    </button>
+                    <button id="toggle-anim-btn" class="btn" type="button">
+                        ▶ Start Motion Loop
+                    </button>
+                    <button id="step-progress-btn" class="btn" type="button">
+                        ⚡ Pulse Progress
+                    </button>
+                </div>
+            </div>
+
+            <div id="fade-demo-card" class="fade-demo-box">
+                <span>5.0s Linear Opacity Transition Card (1.0 → 0.0)</span>
+                <span id="fade-state-label" style="font-family:ui-monospace,monospace;font-size:12px;">opacity: 1.0</span>
+            </div>
+
+            <div class="anim-track" id="anim-track">
+                <div class="anim-runner" id="anim-runner">Animated Box</div>
+            </div>
+
+            <div class="progress-bar-outer">
+                <div class="progress-bar-fill" id="progress-fill"></div>
+            </div>
+        </div>
+
+        <!-- 5. Nested Scrollable Container Plane -->
+        <section class="nested-scroll-card" id="nested-scroll-section">
+            <h3 class="section-title">4. Nested Scroll Plane (Container scrollTop Without Child Reflow)</h3>
+            <p class="section-subtitle">
+                Scroll inside this audit log: only the container's <code>scrollTop</code> updates while child coordinates remain constant relative to the scroll plane.
+            </p>
+            <div id="nested-scroll-log" class="nested-scroll-pane"></div>
+        </section>
+
+        <!-- 6. Interactive Controls & Error Triggers -->
+        <div class="card-grid">
+            <div id="interactive-card" class="panel-card">
+                <h3 class="section-title">5. Interactive State &amp; Masked Inputs</h3>
+                <p class="section-subtitle">Click buttons or type below—passwords mask automatically.</p>
+
+                <div class="counter-row">
+                    <button id="dec-btn" class="btn" type="button">−1</button>
+                    <div id="counter-display" class="counter-value">1</div>
+                    <button id="inc-btn" class="btn btn-primary" type="button">+1</button>
+                    <button id="theme-btn" class="btn" type="button">Cycle Card Color</button>
+                </div>
+
+                <div class="form-field">
+                    <label class="form-label" for="customer-input">Customer Name (Recorded)</label>
+                    <input id="customer-input" class="form-input" type="text" placeholder="Type your name..." value="Alice V." />
+                </div>
+
+                <div class="form-field">
+                    <label class="form-label" for="secret-input">API Token / Password (Auto-Masked)</label>
+                    <input id="secret-input" class="form-input" type="password" value="super-secret-key" />
+                </div>
+            </div>
+
+            <div id="error-card" class="panel-card">
+                <h3 class="section-title">6. Error &amp; Crash Triggers (R10 Red Pins)</h3>
+                <p class="section-subtitle">Trigger an error to drop a red timeline pin (and auto-flush in Ring-Buffer mode).</p>
+
+                <div class="counter-row">
+                    <button id="trigger-error-btn" class="btn btn-danger" type="button">
+                        💥 Trigger Uncaught Error
+                    </button>
+                    <button id="trigger-console-btn" class="btn btn-warning" type="button">
+                        ⚠ Trigger console.error
+                    </button>
+                </div>
+
+                <div id="error-toast" class="live-error-toast"></div>
+            </div>
+        </div>
+
+        <!-- 7. Scrollable Viewport Hydration Feed -->
+        <div class="panel-card" style="margin-bottom: 16px;">
+            <h3 class="section-title">7. Viewport-Only Scroll Feed (30 Items Below)</h3>
+            <p class="section-subtitle">
+                Items below the fold are NOT captured until you scroll them into the viewport!
+            </p>
+        </div>
+        <div id="scroll-feed"></div>
+    </main>
+
+    <!-- Docked Replay Studio (Excluded from recording via data-replay-ignore) -->
+    <aside id="replay-studio" data-replay-ignore="true">
+        <div class="studio-header">
+            <div class="studio-title">
+                <span id="rec-dot" class="rec-dot"></span>
+                <span>Replay Studio</span>
+                <button id="toggle-mode-btn" class="mode-chip" type="button">
+                    Mode: Continuous
+                </button>
+            </div>
+            <div class="studio-actions">
+                <button id="refresh-replay-btn" class="btn btn-primary studio-btn" type="button">
+                    ↻ Sync &amp; Play
+                </button>
+                <button id="studio-fullscreen-btn" class="btn studio-btn" type="button">
+                    ⛶ Fullscreen
+                </button>
+                <button id="clear-replay-btn" class="btn studio-btn" type="button">
+                    Reset
+                </button>
+            </div>
+        </div>
+
+        <div id="player-container" class="player-mount"></div>
+    </aside>
+
+    <script src="../dist/index.global.js"></script>
+    <script>
+        (function () {
+            const {
+                createRecorder,
+                createPlayer,
+                REPLAY_CAPTURE_MODE,
+                REPLAY_WIRE_MODE,
+                createReplayDecodeContext,
+                resetReplayDecodeContext,
+                ingestContiguousReplayFrame
+            } = window.WebergencyReplay;
+
+            // Populate 14 rows inside the nested scrollable container
+            const nestedLogEl = document.getElementById('nested-scroll-log');
+            for (let i = 1; i <= 14; i++) {
+                const row = document.createElement('div');
+                row.className = 'nested-scroll-row';
+                row.id = 'audit-row-' + i;
+
+                const label = document.createElement('span');
+                label.textContent = 'Design Critique Event #' + i + ' — Token & Layout Check';
+
+                const tag = document.createElement('span');
+                tag.className = 'feed-badge';
+                tag.textContent = (i * 120) + 'ms';
+
+                row.appendChild(label);
+                row.appendChild(tag);
+                nestedLogEl.appendChild(row);
+            }
+
+            // Populate 30 scroll items so most are initially off-screen
+            const feedEl = document.getElementById('scroll-feed');
+            for (let i = 1; i <= 30; i++) {
+                const wrapperSoup = document.createElement('div');
+                const item = document.createElement('div');
+                item.className = 'feed-item';
+                item.id = 'feed-item-' + i;
+
+                const title = document.createElement('span');
+                title.textContent = 'Viewport Activity Item #' + i + ' — Hydrated only when visible';
+                title.style.fontWeight = '600';
+                title.style.fontSize = '13px';
+
+                const badge = document.createElement('span');
+                badge.className = 'feed-badge';
+                badge.textContent = 'Row ' + i;
+
+                item.appendChild(title);
+                item.appendChild(badge);
+                wrapperSoup.appendChild(item);
+                feedEl.appendChild(wrapperSoup);
+            }
+
+            const toggleModeBtn = document.getElementById('toggle-mode-btn');
+            const flawLabStatus = document.getElementById('flaw-lab-status');
+            const playerContainer = document.getElementById('player-container');
+
+            let currentMode = REPLAY_CAPTURE_MODE.CONTINUOUS;
+            const decodeCtx = createReplayDecodeContext();
+            const flushedMetaByFn = new Map();
+            let sessionContinuousFrames = [];
+            let sessionContinuousId = null;
+            let recorder = null;
+            let player = null;
+            let playerShowingStandalonePreview = true;
+
+            function resetSessionWireTracking() {
+                resetReplayDecodeContext(decodeCtx);
+                flushedMetaByFn.clear();
+                sessionContinuousFrames = [];
+                sessionContinuousId = null;
+                playerShowingStandalonePreview = true;
+            }
+
+            function bootRecorder(mode) {
+                if (recorder) {
+                    recorder.stop();
+                }
+
+                currentMode = mode;
+                resetSessionWireTracking();
+                toggleModeBtn.textContent = mode === REPLAY_CAPTURE_MODE.RING_BUFFER
+                    ? 'Mode: 30s Ring-Buffer'
+                    : 'Mode: Continuous';
+
+                const recorderInstance = createRecorder({
+                    root: document.body,
+                    mode: mode,
+                    ringBufferMs: 30000,
+                    chunkIntervalMs: 2000,
+                    onFlush: function (payload, meta) {
+                        if (recorder !== null && recorder !== recorderInstance) {
+                            return;
+                        }
+                        const frameNumber = meta && meta.frameNumber !== undefined ? meta.frameNumber : payload.fn;
+                        const sessionId = meta && meta.sessionId !== undefined ? meta.sessionId : payload.sid;
+                        const isRingClip = payload.m === REPLAY_WIRE_MODE.RING_BUFFER || mode === REPLAY_CAPTURE_MODE.RING_BUFFER;
+
+                        if (isRingClip || frameNumber === undefined) {
+                            if (player) {
+                                flawLabStatus.textContent = '⚡ Auto-flushed 30s Ring-Buffer clip into Replay Player!';
+                                player.loadRecording(payload);
+                                playerShowingStandalonePreview = false;
+                            }
+                            return;
+                        }
+
+                        if (sessionId !== undefined) {
+                            if (sessionContinuousId !== null && sessionId !== sessionContinuousId) {
+                                resetReplayDecodeContext(decodeCtx);
+                                flushedMetaByFn.clear();
+                                sessionContinuousFrames = [];
+                                playerShowingStandalonePreview = true;
+                            }
+                            sessionContinuousId = sessionId;
+                        }
+
+                        flushedMetaByFn.set(frameNumber, payload);
+
+                        const contiguousDecoded = ingestContiguousReplayFrame(payload, decodeCtx);
+                        for (let cIdx = 0; cIdx < contiguousDecoded.length; cIdx++) {
+                            const decFrame = contiguousDecoded[cIdx];
+                            const storedPayload = flushedMetaByFn.get(decFrame.frameNumber) || payload;
+                            flushedMetaByFn.delete(decFrame.frameNumber);
+
+                            sessionContinuousFrames.push(storedPayload);
+
+                            if (player) {
+                                if (playerShowingStandalonePreview) {
+                                    if (!playerIsPlaying) {
+                                        player.loadRecording(sessionContinuousFrames.slice());
+                                        playerShowingStandalonePreview = false;
+                                    }
+                                } else {
+                                    player.appendChunk(storedPayload);
+                                }
+                            }
+                        }
+                    },
+                    onEvent: function (evt) {
+                        if (recorder !== null && recorder !== recorderInstance) {
+                            return;
+                        }
+                        if (evt.type === 'flaw') {
+                            const flawTarget = evt.selector || (evt.targetId ? 'box #' + evt.targetId : 'element');
+                            flawLabStatus.textContent = evt.priority === 'high'
+                                ? '🟠 High-Priority R11 Flaw recorded on ' + flawTarget + ' (' + evt.clickCount + ' clicks)!'
+                                : '🔵 Low-Priority R12 Dead-Control Flaw recorded on ' + flawTarget + '!';
+                        }
+                    }
+                });
+                recorder = recorderInstance;
+                window.__replayRecorder = recorderInstance;
+
+                recorder.start();
+
+                if (player) {
+                    player.loadRecording(recorder.exportRecording());
+                    playerShowingStandalonePreview = true;
+                }
+            }
+
+            let playerIsPlaying = false;
+            let syncingOnPlay = false;
+            let hasUnsyncedActivity = false;
+
+            const demoStage = document.querySelector('main.page-shell') || document.querySelector('main');
+            if (demoStage) {
+                const markUnsyncedActivity = function () {
+                    hasUnsyncedActivity = true;
+                };
+                demoStage.addEventListener('click', markUnsyncedActivity, true);
+                demoStage.addEventListener('input', markUnsyncedActivity, true);
+                demoStage.addEventListener('scroll', markUnsyncedActivity, true);
+                demoStage.addEventListener('mouseover', markUnsyncedActivity, true);
+            }
+
+            bootRecorder(REPLAY_CAPTURE_MODE.CONTINUOUS);
+
+            player = createPlayer(playerContainer, recorder.exportRecording(), {
+                autoPlay: false,
+                controls: true,
+                onStateChange: function (isPlaying) {
+                    const wasPlaying = playerIsPlaying;
+                    playerIsPlaying = Boolean(isPlaying);
+                    if (isPlaying && !wasPlaying && !syncingOnPlay && (hasUnsyncedActivity || (playerShowingStandalonePreview && (!player || player.duration <= 0)))) {
+                        syncingOnPlay = true;
+                        syncToPlayer(true).finally(function () {
+                            syncingOnPlay = false;
+                        });
+                    }
+                }
+            });
+            playerShowingStandalonePreview = true;
+
+            async function syncToPlayer(autoPlay) {
+                hasUnsyncedActivity = false;
+                recorder.flushDiff();
+                if (currentMode === REPLAY_CAPTURE_MODE.RING_BUFFER) {
+                    const clip = await recorder.flushClip();
+                    if (clip) {
+                        player.loadRecording(clip);
+                        playerShowingStandalonePreview = false;
+                        if (autoPlay) {
+                            player.play();
+                        }
+                        return;
+                    }
+                }
+                const recording = recorder.exportRecording();
+                player.loadRecording(recording);
+                playerShowingStandalonePreview = true;
+                if (autoPlay) {
+                    player.play();
+                }
+            }
+
+            toggleModeBtn.addEventListener('click', function () {
+                const nextMode = currentMode === REPLAY_CAPTURE_MODE.CONTINUOUS
+                    ? REPLAY_CAPTURE_MODE.RING_BUFFER
+                    : REPLAY_CAPTURE_MODE.CONTINUOUS;
+                bootRecorder(nextMode);
+            });
+
+            // Intentional Dead-Control Button (R12): deliberately performs zero UI/DOM/navigation effect
+            document.getElementById('dead-export-btn').addEventListener('click', function () {
+                // Intentionally unresponsive to showcase R12 dead-control detection after 600ms
+            });
+
+            // 5s Opacity Fade Trigger (AE3)
+            const fadeCard = document.getElementById('fade-demo-card');
+            const fadeLabel = document.getElementById('fade-state-label');
+            document.getElementById('trigger-fade-btn').addEventListener('click', function () {
+                const willFadeOut = !fadeCard.classList.contains('is-faded');
+                fadeCard.classList.toggle('is-faded', willFadeOut);
+                fadeLabel.textContent = willFadeOut ? 'opacity: 1.0 → 0.0 (5.0s)' : 'opacity: 0.0 → 1.0 (5.0s)';
+            });
+
+            // Motion Loop Animation
+            let animTimer = null;
+            let animStep = 0;
+            const animRunner = document.getElementById('anim-runner');
+            const animTrack = document.getElementById('anim-track');
+            const toggleAnimBtn = document.getElementById('toggle-anim-btn');
+            const runnerColors = ['#10b981', '#38bdf8', '#a855f7', '#f59e0b'];
+
+            toggleAnimBtn.addEventListener('click', function () {
+                if (animTimer !== null) {
+                    clearInterval(animTimer);
+                    animTimer = null;
+                    toggleAnimBtn.textContent = '▶ Start Motion Loop';
+                    return;
+                }
+                toggleAnimBtn.textContent = '⏹ Stop Motion Loop';
+                animTimer = setInterval(function () {
+                    animStep++;
+                    const maxTravel = Math.max(80, animTrack.clientWidth - 170);
+                    const ratio = (Math.sin(animStep * 0.35) + 1) / 2;
+                    const offsetPx = Math.round(ratio * maxTravel);
+                    animRunner.style.transform = 'translateX(' + offsetPx + 'px)';
+                    animRunner.style.backgroundColor = runnerColors[animStep % runnerColors.length];
+                    recorder.flushDiff();
+                }, 90);
+            });
+
+            // Progress Bar Animation
+            const progressFill = document.getElementById('progress-fill');
+            const progressWidths = ['20%', '55%', '88%', '100%', '35%'];
+            const progressColors = ['#38bdf8', '#10b981', '#a855f7', '#ef4444', '#38bdf8'];
+            let progIdx = 0;
+            document.getElementById('step-progress-btn').addEventListener('click', function () {
+                progIdx = (progIdx + 1) % progressWidths.length;
+                progressFill.style.width = progressWidths[progIdx];
+                progressFill.style.backgroundColor = progressColors[progIdx];
+            });
+
+            // Counter & Theme
+            let count = 1;
+            const counterDisplay = document.getElementById('counter-display');
+            document.getElementById('inc-btn').addEventListener('click', function () {
+                count++;
+                counterDisplay.textContent = String(count);
+                counterDisplay.style.transform = 'scale(1.14)';
+                setTimeout(function () {
+                    counterDisplay.style.transform = 'scale(1)';
+                }, 160);
+            });
+            document.getElementById('dec-btn').addEventListener('click', function () {
+                count--;
+                counterDisplay.textContent = String(count);
+            });
+
+            const colors = ['#111827', '#1e1b4b', '#064e3b', '#3b0764'];
+            let colorIdx = 0;
+            const interactiveCard = document.getElementById('interactive-card');
+            document.getElementById('theme-btn').addEventListener('click', function () {
+                colorIdx = (colorIdx + 1) % colors.length;
+                interactiveCard.style.backgroundColor = colors[colorIdx];
+            });
+
+            const shiftBanner = document.getElementById('shift-banner');
+            document.getElementById('toggle-banner-btn').addEventListener('click', function () {
+                const hidden = getComputedStyle(shiftBanner).display === 'none';
+                shiftBanner.style.display = hidden ? 'block' : 'none';
+            });
+
+            const errorToast = document.getElementById('error-toast');
+            document.getElementById('trigger-error-btn').addEventListener('click', function () {
+                const errMessage = 'TypeError: Cannot read properties of undefined (reading "checkoutSessionId")';
+                errorToast.style.display = 'block';
+                errorToast.textContent = '💥 ' + errMessage;
+                recorder.recordError(new TypeError('Cannot read properties of undefined (reading "checkoutSessionId")'), {
+                    component: 'CheckoutButton',
+                    count: count
+                });
+                void syncToPlayer(true);
+            });
+
+            document.getElementById('trigger-console-btn').addEventListener('click', function () {
+                errorToast.style.display = 'block';
+                errorToast.textContent = '⚠ console.error: Payment gateway timeout (HTTP 504)';
+                console.error('Payment gateway timeout (HTTP 504) for item count:', count);
+                void syncToPlayer(true);
+            });
+
+            document.getElementById('refresh-replay-btn').addEventListener('click', function () {
+                void syncToPlayer(true);
+            });
+
+            document.getElementById('studio-fullscreen-btn').addEventListener('click', function () {
+                void syncToPlayer(false).then(function () {
+                    player.setFullscreen(true);
+                });
+            });
+
+            document.getElementById('clear-replay-btn').addEventListener('click', function () {
+                errorToast.style.display = 'none';
+                resetSessionWireTracking();
+                recorder.clear();
+                const freshPreview = recorder.exportRecording();
+                player.loadRecording(freshPreview);
+                playerShowingStandalonePreview = true;
+            });
+        })();
+    </script>
+</body>
+</html>

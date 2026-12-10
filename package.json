@@ -1,0 +1,99 @@
+{
+  "name": "@webergency-utils/replay",
+  "version": "1.0.0",
+  "type": "module",
+  "sideEffects": false,
+  "description": "A zero-dependency lookahead approximate visual session video recorder and player with idle dirty-scanning, loop and trajectory motion compaction, and timeline scrubber pins.",
+  "author": "radixxko",
+  "license": "MIT",
+  "main": "dist/index.cjs",
+  "module": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    },
+    "./recorder": {
+      "import": {
+        "types": "./dist/recorder.d.ts",
+        "default": "./dist/recorder.js"
+      },
+      "require": {
+        "types": "./dist/recorder.d.cts",
+        "default": "./dist/recorder.cjs"
+      }
+    },
+    "./player": {
+      "import": {
+        "types": "./dist/player.d.ts",
+        "default": "./dist/player.js"
+      },
+      "require": {
+        "types": "./dist/player.d.cts",
+        "default": "./dist/player.cjs"
+      }
+    },
+    "./codec": {
+      "import": {
+        "types": "./dist/codec.d.ts",
+        "default": "./dist/codec.js"
+      },
+      "require": {
+        "types": "./dist/codec.d.cts",
+        "default": "./dist/codec.cjs"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "files": [
+    "dist/**/*"
+  ],
+  "scripts": {
+    "lint": "eslint .",
+    "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
+    "test": "npm run build && vitest run",
+    "fuzz": "npm run build && jazzer fuzz_index.cjs",
+    "coverage": "npm run build && vitest run --coverage",
+    "clean": "rm -rf ./dist",
+    "reset": "npm run clean && rm -rf node_modules package-lock.json && npm i",
+    "build": "npm run clean && tsup",
+    "demo": "npx serve .",
+    "commit": "node -e \"const version = require('./package.json').version.trim(); require('child_process').execSync('git add . && git commit -m \\\"Version ' + version + '\\\"');\"",
+    "version": "npm run build && npm publish --access public && npm run commit && git push"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/webergency-utils/replay.git"
+  },
+  "bugs": {
+    "url": "https://github.com/webergency-utils/replay/issues"
+  },
+  "homepage": "https://github.com/webergency-utils/replay#readme",
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@jazzer.js/core": "^4.0.0",
+    "@stylistic/eslint-plugin": "^5.10.0",
+    "@types/node": "^26.1.1",
+    "@vitest/coverage-v8": "^5.0.0",
+    "eslint": "^10.4.1",
+    "jsdom": "^26.0.0",
+    "tsup": "^9.0.0",
+    "typescript": "~5.7.0",
+    "typescript-eslint": "^8.60.0",
+    "vitest": "^5.0.0"
+  },
+  "overrides": {
+    "esbuild": "^0.28.1",
+    "nanoid": "^3.3.18"
+  }
+}
