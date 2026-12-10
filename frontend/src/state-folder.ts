@@ -969,12 +969,18 @@ export function applyBoxMutationEvent(
 
         for( const upsert of ev.upserts )
         {
+            if( boxes.has( upsert.id ))
+            {
+                cancelAnimationsForTarget( inFlightAnimations, upsert.id );
+            }
+
             boxes.set( upsert.id, cloneVisualBox( upsert ));
             owned?.add( upsert.id );
         }
 
         for( const move of ev.moves )
         {
+            cancelAnimationsForTarget( inFlightAnimations, move.id );
             let existing = boxes.get( move.id );
 
             if( existing )
@@ -1834,18 +1840,7 @@ function createRingBufferCore( rawWindowMs: number )
 
             const slot = cloned.type === T_PTR ? 0 : ( cloned.type === T_HOVER ? 1 : -1 );
 
-            if( slot === -1 )
-            {
-                setAnchor( buildSnapshotFromFolded(
-                    foldEventsToState( anchor, [ cloned ], anchor.timestamp ),
-                    anchor.timestamp,
-                    anchor.totalDomNodes,
-                    anchor.skippedNodes,
-                    anchor
-                ));
-
-                return;
-            }
+            if( slot === -1 ){ return }
 
             if( cloned.timestamp < carriedSrc[ slot ]){ return }
 

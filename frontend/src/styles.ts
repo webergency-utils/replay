@@ -259,6 +259,62 @@ export function resolveAssetUrl(
     }
 }
 
+function rewriteImageSetUrls(
+    cssValue: string,
+    baseHref?: string | null,
+    options?: ResolveAssetUrlOptions
+): string
+{
+    if( !/image-set\s*\(/i.test( cssValue )){ return cssValue }
+
+    return scanCssOutsideQuotes( cssValue, ( ch, i ) =>
+    {
+        if(( ch !== 'i' && ch !== 'I' && ch !== '-' ) || ( i > 0 && /[\w-]/.test( cssValue[ i - 1 ]! ))){ return null }
+
+        const match = /^(?:-\w+-)?image-set\s*\(/i.exec( cssValue.slice( i ));
+
+        if( !match ){ return null }
+
+        const prefix    = match[ 0 ];
+        const bodyStart = i + prefix.length;
+        let j           = bodyStart;
+        let depth       = 1;
+        let quote       = '';
+
+        for( ; j < cssValue.length && depth > 0; j++ )
+        {
+            const jc = cssValue[ j ]!;
+
+            if( quote )
+            {
+                if( jc === '\\' && j + 1 < cssValue.length ){ j++ }
+                else if( jc === quote ){ quote = '' }
+            }
+            else if( jc === '"' || jc === '\'' ){ quote = jc }
+            else if( jc === '(' ){ depth++ }
+            else if( jc === ')' ){ depth-- }
+            else if( depth === 1 && ( jc === ';' || jc === '{' || jc === '}' )){ break }
+        }
+
+        const hasClose = depth === 0;
+        const body     = cssValue.slice( bodyStart, hasClose ? j - 1 : j );
+        const safeBody = splitTopLevel( body, ',' ).map(( part ) =>
+            part.replace(
+                /^(\s*)(?:"((?:\\.|[^"\\])*)"|'((?:\\.|[^'\\])*)')/,
+                ( _tok: string, lead: string, dq?: string, sq?: string ): string =>
+                {
+                    const raw      = ( dq ?? sq ?? '' ).trim();
+                    const resolved = resolveAssetUrl( raw, baseHref, options );
+
+                    return `${lead}${resolved ? `url("${resolved.replace( /\\/g, '\\\\' ).replace( /"/g, '\\"' )}")` : 'url("")'}`;
+                }
+            )
+        ).join( ',' );
+
+        return [ `${prefix}${safeBody}${hasClose ? ')' : ''}`, j ];
+    });
+}
+
 export function rewriteCssUrls(
     cssValue: string,
     baseHref?: string | null,
@@ -281,26 +337,7 @@ export function rewriteCssUrls(
         }
     );
 
-    if( !/image-set\s*\(/i.test( rewrittenUrls )){ return rewrittenUrls }
-
-    return rewrittenUrls.replace(
-        /((?:-\w+-)?image-set\s*\()([^;{}]*)/gi,
-        ( _m: string, prefix: string, body: string ): string =>
-        {
-            const safeBody = body.replace(
-                /(^|[,(]\s*)(?:"([^"]*)"|'([^']*)')(?!\s*\))/g,
-                ( _tok: string, lead: string, dq?: string, sq?: string ): string =>
-                {
-                    const raw      = ( dq ?? sq ?? '' ).trim();
-                    const resolved = resolveAssetUrl( raw, baseHref, options );
-
-                    return `${lead}${resolved ? `url("${resolved.replace( /\\/g, '\\\\' ).replace( /"/g, '\\"' )}")` : 'url("")'}`;
-                }
-            );
-
-            return `${prefix}${safeBody}`;
-        }
-    );
+    return rewriteImageSetUrls( rewrittenUrls, baseHref, options );
 }
 
 const FONT_FACE_PROPS         = /* @__PURE__ */ new Set<string>(
@@ -525,7 +562,22 @@ function readActiveFontFamilies(): Set<string>
 
 export function collectFontFaceCss( opts: FontFaceSanitizeOptions = {}): string
 {
-    if( typeof document === 'undefined' || !document.styleSheets ){ return '' }
+    if( typeof document === 'undefined' ){ return '' }
+
+    const sheets: CSSStyleSheet[] = [];
+
+    if( document.styleSheets ){ sheets.push( ...Array.from( document.styleSheets )) }
+
+    try
+    {
+        if( document.adoptedStyleSheets ){ sheets.push( ...Array.from( document.adoptedStyleSheets )) }
+    }
+    catch
+    {
+        // adoptedStyleSheets may be unavailable or throw in locked-down hosts
+    }
+
+    if( sheets.length === 0 ){ return '' }
 
     const maxBytes = opts.maxBytes ?? DEFAULT_MAX_FONT_FACE_BYTES;
     const active   = readActiveFontFamilies();
@@ -561,7 +613,7 @@ export function collectFontFaceCss( opts: FontFaceSanitizeOptions = {}): string
         }
     };
 
-    for( const sheet of Array.from( document.styleSheets ))
+    for( const sheet of sheets )
     {
         try
         {

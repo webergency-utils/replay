@@ -6,10 +6,12 @@ import
     buildVisualBox,
     createIncrementalScanContext,
     extractVisualStyle,
+    getElementRect,
     getPseudoBoxIds,
     invertTransformRect,
     maskText,
     projectUntransformedBoxGeometry,
+    readCombinedTransform,
     resolveEffectiveStyleRecord,
     resolveLazyEventSelector,
     sampleElementHoverStyle,
@@ -1849,11 +1851,12 @@ describe( 'scanner module (v3 VisualBox, Incremental Dirty Slices, Micro-Checkpo
         const direct   = scannerModule.getDirectText( copy, scanOptions );
 
         // Assert
-        expect( copyBox.text ).toBe( 'Card on file thanks' );
+        expect( copyBox.text ).toBe( 'Card \uFFFC on file thanks' );
         expect( copyBox.text ).not.toContain( '4111' );
         expect( copyBox.text ).not.toContain( 'tracker' );
-        expect( direct ).toBe( 'Card on file thanks' );
+        expect( direct ).toBe( 'Card \uFFFC on file thanks' );
         expect( piiBox?.text ).toBe( maskText( '4111 1111 1111 1111' ));
+        expect( piiBox?.inline ).toBe( true );
         expect( skipBox ).toBeUndefined();
     });
 
@@ -1911,8 +1914,9 @@ describe( 'scanner module (v3 VisualBox, Incremental Dirty Slices, Micro-Checkpo
         expect( redBox ).toBeDefined();
         expect( redBox?.text ).toBe( 'failed' );
         expect( redBox?.parentId ).toBe( copyBox.id );
+        expect( redBox?.inline ).toBe( true );
         expect( copyBox.text ).not.toContain( 'failed' );
-        expect( copyBox.text ).toBe( 'Status: twice ok' );
+        expect( copyBox.text ).toBe( 'Status: \uFFFC twice ok' );
         expect( plainBox ).toBeUndefined();
     });
 
@@ -2855,6 +2859,205 @@ describe( 'scanner module (v3 VisualBox, Incremental Dirty Slices, Micro-Checkpo
             expect( styleRec.transform ).toContain( 'translate(12px, 24px)' );
             expect( styleRec.transform ).toContain( 'rotate(15deg)' );
             expect( styleRec.transform ).toContain( 'scale(1.5)' );
+        });
+
+        it( 'emits U+FFFC placeholders and inline:true flags for mixed inline code/strong children while leaving non-mixed, block, and absolute children unchanged', () =>
+        {
+            // Arrange
+            document.body.innerHTML = `
+                <div id="inline-root">
+                    <p id="subtitle" style="font-family: system-ui; font-weight: 400; color: rgb(148, 163, 184);">
+                        <code id="c1" style="font-family: monospace;">div#wrap</code> is pruned while <code id="c2" style="font-family: monospace;">div#test</code> preserves <strong id="s1" style="font-weight: 700;">parent-relative</strong> <code id="c3" style="font-family: monospace;">left/top</code> inside <code id="c4" style="font-family: monospace;">div#box</code>.<span id="abs-badge" style="position: absolute; background-color: rgb(239, 68, 68); color: rgb(255, 255, 255);">NEW</span>
+                    </p>
+                    <div id="block-host" style="color: rgb(15, 23, 42);">
+                        Leading text <div id="block-child" style="display: block; background-color: rgb(30, 41, 59); color: rgb(255, 255, 255);">Block</div>
+                    </div>
+                    <p id="pure-inline-only" style="color: rgb(15, 23, 42);"><code id="only-code" style="font-family: monospace;">solo</code></p>
+                </div>
+            `;
+
+            const root      = byId( 'inline-root' );
+            const subtitle  = byId( 'subtitle' );
+            const c1        = byId( 'c1' );
+            const c2        = byId( 'c2' );
+            const s1        = byId( 's1' );
+            const c3        = byId( 'c3' );
+            const c4        = byId( 'c4' );
+            const absBadge  = byId( 'abs-badge' );
+            const blockHost = byId( 'block-host' );
+            const blockCh   = byId( 'block-child' );
+            const pureOnly  = byId( 'pure-inline-only' );
+            const onlyCode  = byId( 'only-code' );
+
+            mockElementLayout( root, { left : 0, top : 0, width : 900, height : 600 });
+            mockElementLayout( subtitle, { left : 16, top : 20, width : 680, height : 48 });
+            mockElementLayout( c1, { left : 16, top : 20, width : 64, height : 18 });
+            mockElementLayout( c2, { left : 140, top : 20, width : 64, height : 18 });
+            mockElementLayout( s1, { left : 260, top : 20, width : 100, height : 18 });
+            mockElementLayout( c3, { left : 370, top : 20, width : 60, height : 18 });
+            mockElementLayout( c4, { left : 470, top : 20, width : 56, height : 18 });
+            mockElementLayout( absBadge, { left : 640, top : 20, width : 40, height : 18 });
+            mockElementLayout( blockHost, { left : 16, top : 100, width : 400, height : 60 });
+            mockElementLayout( blockCh, { left : 16, top : 124, width : 400, height : 24 });
+            mockElementLayout( pureOnly, { left : 16, top : 180, width : 200, height : 24 });
+            mockElementLayout( onlyCode, { left : 16, top : 180, width : 40, height : 18 });
+
+            // Act
+            const viewport = scanViewport( root, { styleRegistry : new StyleRegistry() });
+            const subBox   = findBoxForElement( viewport.boxes, viewport.elementById, subtitle )!;
+            const c1Box    = findBoxForElement( viewport.boxes, viewport.elementById, c1 )!;
+            const c2Box    = findBoxForElement( viewport.boxes, viewport.elementById, c2 )!;
+            const s1Box    = findBoxForElement( viewport.boxes, viewport.elementById, s1 )!;
+            const c3Box    = findBoxForElement( viewport.boxes, viewport.elementById, c3 )!;
+            const c4Box    = findBoxForElement( viewport.boxes, viewport.elementById, c4 )!;
+            const absBox   = findBoxForElement( viewport.boxes, viewport.elementById, absBadge )!;
+            const hostBox  = findBoxForElement( viewport.boxes, viewport.elementById, blockHost )!;
+            const blkBox   = findBoxForElement( viewport.boxes, viewport.elementById, blockCh )!;
+            const soloBox  = findBoxForElement( viewport.boxes, viewport.elementById, onlyCode )!;
+
+            // Assert
+            expect( subBox.text ).toBe( '\uFFFC is pruned while \uFFFC preserves \uFFFC \uFFFC inside \uFFFC.' );
+            expect([ c1Box, c2Box, s1Box, c3Box, c4Box ].every(( b ) => b.inline === true && b.parentId === subBox.id )).toBe( true );
+            expect( c1Box.order ).toBeLessThan( c2Box.order );
+            expect( c2Box.order ).toBeLessThan( s1Box.order );
+            expect( s1Box.order ).toBeLessThan( c3Box.order );
+            expect( c3Box.order ).toBeLessThan( c4Box.order );
+            expect( absBox.inline ).toBeUndefined();
+            expect( hostBox.text ).toBe( 'Leading text' );
+            expect( blkBox.inline ).toBeUndefined();
+            expect( soloBox.inline ).toBeUndefined();
+        });
+
+        it( 'does not emit ghost boxes for display:none descendants with inline dimensions and ignores non-pixel units in getElementRect', () =>
+        {
+            // Arrange
+            document.body.innerHTML = `
+                <div id="ghost-root">
+                    <div id="hidden-anc" style="display: none;">
+                        <div id="ghost-child" style="width: 200px; height: 100px; background-color: rgb(239, 68, 68);">Hidden</div>
+                    </div>
+                    <div id="offscreen-clip" style="overflow: hidden; position: relative;">
+                        <div id="hidden-fixed-wrap" style="display: none;">
+                            <div id="ghost-fixed" style="position: fixed; left: 10px; top: 10px; width: 120px; height: 40px; background-color: rgb(37, 99, 235);">Ghost Fixed</div>
+                        </div>
+                    </div>
+                    <div id="pct-box" style="width: 50%; height: 100vh; left: 10vw; top: 0;">Pct</div>
+                    <div id="px-box" style="width: 140px; height: 48px; left: 12px; top: 8px;">Px</div>
+                </div>
+            `;
+            const root          = byId( 'ghost-root' );
+            const ghostChild    = byId( 'ghost-child' );
+            const offscreenClip = byId( 'offscreen-clip' );
+            const ghostFixed    = byId( 'ghost-fixed' );
+            const pctBox        = byId( 'pct-box' );
+            const pxBox         = byId( 'px-box' );
+
+            mockElementLayout( root, { left : 0, top : 0, width : 1024, height : 768 });
+            mockElementLayout( offscreenClip, { left : 0, top : 20000, width : 400, height : 200 });
+
+            // Act
+            const ghostRect = getElementRect( ghostChild );
+            const pctRect   = getElementRect( pctBox );
+            const pxRect    = getElementRect( pxBox );
+            const options   = { styleRegistry : new StyleRegistry() };
+            const full      = scanViewport( root, options );
+            const context   = createIncrementalScanContext( root, options );
+            const slice     = scanDirtySlice( new Set<Element>([ ghostChild, offscreenClip ]), context, 100 );
+
+            // Assert
+            expect( ghostRect ).toEqual({ left : 0, top : 0, width : 0, height : 0 });
+            expect( pctRect ).toEqual({ left : 0, top : 0, width : 0, height : 0 });
+            expect( pxRect ).toEqual({ left : 12, top : 8, width : 140, height : 48 });
+            expect( findBoxForElement( full.boxes, full.elementById, ghostChild )).toBeUndefined();
+            expect( findBoxForElement( full.boxes, full.elementById, ghostFixed )).toBeUndefined();
+            expect( slice.upserts ).toHaveLength( 0 );
+            expect( context.boxById.size ).toBe( 0 );
+        });
+
+        it( 'retains transparent position:sticky wrappers in scanViewport and scanDirtySlice so sticky children move with their wrapper', () =>
+        {
+            // Arrange
+            document.body.innerHTML = `
+                <div id="sticky-root">
+                    <div id="sticky-bar" style="position: sticky; top: 0px;">
+                        <button id="sticky-btn" type="button" style="background-color: rgb(37, 99, 235); color: rgb(255, 255, 255);">Save</button>
+                    </div>
+                </div>
+            `;
+            const root      = byId( 'sticky-root' );
+            const stickyBar = byId( 'sticky-bar' );
+            const stickyBtn = byId( 'sticky-btn' );
+
+            mockElementLayout( root, { left : 0, top : 0, width : 1024, height : 2400 });
+            mockElementLayout( stickyBar, { left : 0, top : 100, width : 1024, height : 48 });
+            mockElementLayout( stickyBtn, { left : 16, top : 108, width : 100, height : 32 });
+
+            const options = { styleRegistry : new StyleRegistry() };
+            const context = createIncrementalScanContext( root, options );
+            const full    = scanViewport( root, options, context );
+            const barBox  = findBoxForElement( full.boxes, full.elementById, stickyBar );
+            const btnBox  = findBoxForElement( full.boxes, full.elementById, stickyBtn );
+
+            // Act: simulate scroll by 400px where sticky wrapper stays pinned at viewport top=0
+            mockElementLayout( stickyBar, { left : 0, top : 0, width : 1024, height : 48 });
+            mockElementLayout( stickyBtn, { left : 16, top : 8, width : 100, height : 32 });
+            context.options = { ...options, scrollY : 400 };
+            const slice     = scanDirtySlice( new Set<Element>([ stickyBar ]), context, 100 );
+            const movedBar  = slice.upserts.find(( b ) => b.id === barBox?.id );
+
+            // Assert
+            expect( barBox ).toBeDefined();
+            expect( btnBox?.parentId ).toBe( barBox?.id );
+            expect( btnBox?.y ).toBe( 8 );
+            expect( movedBar?.y ).toBe( 400 );
+        });
+
+        it( 'captures escaping position:absolute descendants of offscreen position:static overflow:hidden containers while clipping position:relative overflow:hidden', () =>
+        {
+            // Arrange
+            document.body.innerHTML = `
+                <div id="esc-root">
+                    <div id="static-clip" style="overflow: hidden; position: static;">
+                        <div id="escaped-pop" style="position: absolute; background-color: rgb(37, 99, 235); color: rgb(255, 255, 255);">Escaped Popover</div>
+                    </div>
+                    <div id="rel-clip" style="overflow: hidden; position: relative;">
+                        <div id="clipped-pop" style="position: absolute; background-color: rgb(239, 68, 68); color: rgb(255, 255, 255);">Clipped Popover</div>
+                    </div>
+                </div>
+            `;
+            const root       = byId( 'esc-root' );
+            const staticClip = byId( 'static-clip' );
+            const escapedPop = byId( 'escaped-pop' );
+            const relClip    = byId( 'rel-clip' );
+            const clippedPop = byId( 'clipped-pop' );
+
+            mockElementLayout( root, { left : 0, top : 0, width : 1024, height : 20000 });
+            mockElementLayout( staticClip, { left : 0, top : 15000, width : 300, height : 100 });
+            mockElementLayout( escapedPop, { left : 40, top : 60, width : 180, height : 40 });
+            mockElementLayout( relClip, { left : 0, top : 16000, width : 300, height : 100 });
+            mockElementLayout( clippedPop, { left : 40, top : 120, width : 180, height : 40 });
+
+            // Act
+            const options = { styleRegistry : new StyleRegistry() };
+            const full    = scanViewport( root, options );
+            const context = createIncrementalScanContext( root, options );
+            const slice   = scanDirtySlice( new Set<Element>([ staticClip, relClip ]), context, 100 );
+
+            // Assert
+            expect( findBoxForElement( full.boxes, full.elementById, escapedPop )).toBeDefined();
+            expect( findBoxForElement( full.boxes, full.elementById, clippedPop )).toBeUndefined();
+            expect( slice.upserts.some(( b ) => b.text === 'Escaped Popover' )).toBe( true );
+            expect( slice.upserts.some(( b ) => b.text === 'Clipped Popover' )).toBe( false );
+        });
+
+        it( 'synthesizes CSS translate, rotate, and scale with transform via exported readCombinedTransform', () =>
+        {
+            // Act & Assert
+            expect( readCombinedTransform({ translate : '100px 20px', rotate : '45deg', scale : '1.5', transform : 'skewX(5deg)' } as unknown as CSSStyleDeclaration ))
+                .toBe( 'translate(100px, 20px) rotate(45deg) scale(1.5) skewX(5deg)' );
+            expect( readCombinedTransform({ rotate : '360deg', transform : 'none' } as unknown as CSSStyleDeclaration ))
+                .toBe( 'rotate(360deg)' );
+            expect( readCombinedTransform( null )).toBe( 'none' );
         });
     });
 });

@@ -1,5 +1,34 @@
 const { FuzzedDataProvider } = require('@jazzer.js/core');
-const replay = require('./dist/index.cjs');
+const path                   = require('path');
+const replay                 = require('./dist/index.cjs');
+
+function loadStateFolderModule()
+{
+    if( replay.StateFolder && replay.RollingRingBuffer )
+    {
+        return replay;
+    }
+
+    const esbuild = require('esbuild');
+    const result  = esbuild.buildSync({
+        entryPoints : [ path.join( __dirname, 'src', 'state-folder.ts' ) ],
+        bundle      : true,
+        write       : false,
+        format      : 'cjs',
+        platform    : 'node'
+    });
+    const mod = { exports : {} };
+    const fn  = new Function( 'exports', 'require', 'module', result.outputFiles[ 0 ].text );
+
+    fn( mod.exports, require, mod );
+
+    return mod.exports;
+}
+
+const {
+    RollingRingBuffer,
+    StateFolder
+} = loadStateFolderModule();
 
 const {
     REPLAY_PROTOCOL_VERSION,
@@ -87,8 +116,14 @@ function buildRandomBox(provider, id, maxStyleId) {
     if (provider.consumeBoolean()) {
         box.hoverStyleId = provider.consumeIntegralInRange(1, Math.max(1, maxStyleId));
     }
-    if (provider.consumeBoolean()) {
+    if( provider.consumeBoolean())
+    {
         box.fixed = provider.consumeBoolean();
+    }
+
+    if( provider.consumeBoolean())
+    {
+        box.inline = true;
     }
     if (provider.consumeBoolean()) {
         box.interactive = true;
@@ -184,20 +219,24 @@ function buildRandomEvent(provider, timestamp, maxBoxId) {
                 colno: provider.consumeBoolean() ? provider.consumeIntegralInRange(1, 500) : undefined,
                 meta: provider.consumeBoolean() ? { code: provider.consumeIntegralInRange(0, 999), tag: provider.consumeString(8) } : undefined
             };
-        case 8: {
-            const loop = provider.consumeBoolean();
+        case 8:
+        {
+            const isLoop = provider.consumeBoolean();
+
             return {
-                type: 'animation',
+                type          : 'animation',
                 timestamp,
                 targetId,
-                duration: provider.consumeIntegralInRange(50, 2000),
-                easing: provider.pickValue(['linear', 'ease', 'ease-in-out', 'steps(4)']),
-                loop: loop ? true : undefined,
-                periodMs: loop ? provider.consumeIntegralInRange(100, 2000) : undefined,
-                alternate: loop && provider.consumeBoolean() ? true : undefined,
-                keyframes: [
-                    { offset: 0, opacity: '0', transform: provider.pickValue(SAMPLE_TRANSFORMS) },
-                    { offset: 1, opacity: '1', transform: provider.pickValue(SAMPLE_TRANSFORMS) }
+                duration      : provider.consumeIntegralInRange( 50, 2000 ),
+                easing        : provider.pickValue([ 'linear', 'ease', 'ease-in-out', 'steps(4)' ]),
+                truncated     : provider.consumeBoolean() ? true : undefined,
+                periodMs      : isLoop ? provider.consumeIntegralInRange( 100, 2000 ) : undefined,
+                phaseOffsetMs : isLoop && provider.consumeBoolean() ? provider.consumeIntegralInRange( 0, 500 ) : undefined,
+                alternate     : isLoop && provider.consumeBoolean() ? true : undefined,
+                keyframes     :
+                [
+                    { offset : 0, opacity : '0', transform : provider.pickValue( SAMPLE_TRANSFORMS ) },
+                    { offset : 1, opacity : '1', transform : provider.pickValue( SAMPLE_TRANSFORMS ) }
                 ]
             };
         }
@@ -220,6 +259,100 @@ function buildRandomEvent(provider, timestamp, maxBoxId) {
                 hoveredIds: provider.consumeBoolean() ? [targetId] : []
             };
     }
+}
+
+function assertBoxListFidelity( expectedBoxes, actualBoxes, label )
+{
+    if( actualBoxes.length !== expectedBoxes.length )
+    {
+        throw new Error( `${label}: box count mismatch (expected ${expectedBoxes.length}, got ${actualBoxes.length})` );
+    }
+
+    for( let j = 0; j < expectedBoxes.length; j++ )
+    {
+        const expBox = expectedBoxes[ j ];
+        const actBox = actualBoxes[ j ];
+
+        if( actBox.id !== expBox.id )
+        {
+            throw new Error( `${label}[${j}]: box id mismatch (expected ${expBox.id}, got ${actBox.id})` );
+        }
+
+        if( Boolean( actBox.inline ) !== Boolean( expBox.inline ))
+        {
+            throw new Error( `${label}[${j}]: VisualBox.inline mismatch (expected ${Boolean( expBox.inline )}, got ${Boolean( actBox.inline )})` );
+        }
+    }
+}
+
+function assertCodecRoundTrip( expectedEvents, actualEvents )
+{
+    if( actualEvents.length !== expectedEvents.length )
+    {
+        throw new Error( `Codec round-trip event count mismatch (expected ${expectedEvents.length}, got ${actualEvents.length})` );
+    }
+
+    for( let i = 0; i < expectedEvents.length; i++ )
+    {
+        const exp = expectedEvents[ i ];
+        const act = actualEvents[ i ];
+
+        if( act.type !== exp.type )
+        {
+            throw new Error( `Codec round-trip event[${i}] type mismatch (expected ${exp.type}, got ${act.type})` );
+        }
+
+        if( act.timestamp !== exp.timestamp )
+        {
+            throw new Error( `Codec round-trip event[${i}] timestamp mismatch (expected ${exp.timestamp}, got ${act.timestamp})` );
+        }
+
+        if( exp.type === 'snapshot' )
+        {
+            assertBoxListFidelity( exp.boxes, act.boxes, `snapshot[${i}].boxes` );
+
+            if( act.fonts !== exp.fonts )
+            {
+                throw new Error( `Codec round-trip snapshot[${i}].fonts mismatch` );
+            }
+        }
+        else if( exp.type === 'patch' )
+        {
+            assertBoxListFidelity( exp.upserts, act.upserts, `patch[${i}].upserts` );
+
+            if( act.moves.length !== exp.moves.length )
+            {
+                throw new Error( `Codec round-trip patch[${i}].moves length mismatch` );
+            }
+
+            if( act.removals.length !== exp.removals.length )
+            {
+                throw new Error( `Codec round-trip patch[${i}].removals length mismatch` );
+            }
+        }
+        else if( exp.type === 'animation' )
+        {
+            if( act.targetId !== exp.targetId )
+            {
+                throw new Error( `Codec round-trip animation[${i}].targetId mismatch` );
+            }
+
+            if( act.periodMs !== exp.periodMs )
+            {
+                throw new Error( `Codec round-trip animation[${i}].periodMs mismatch` );
+            }
+
+            if( Boolean( act.alternate ) !== Boolean( exp.alternate ))
+            {
+                throw new Error( `Codec round-trip animation[${i}].alternate mismatch` );
+            }
+        }
+    }
+}
+
+function sortedBoxIds( boxMap )
+{
+    return Array.from( boxMap.keys()).sort(( a, b ) => a - b );
 }
 
 module.exports.fuzz = function (data) {
@@ -339,14 +472,15 @@ module.exports.fuzz = function (data) {
 
         const encoded = encodeReplayFrame(decodedFrame, stagedDict);
         commitSessionDictionaryState(sessionDict, stagedDict);
-        wireChunks.push({ fn, encoded, expectedCount: events.length, hasRootStyle });
+        wireChunks.push({ fn, encoded, expectedEvents: events, hasRootStyle });
     }
 
     for (const item of wireChunks) {
         const out = decodeReplayFrame(JSON.stringify(item.encoded), decodeCtx);
-        if (out.version !== REPLAY_PROTOCOL_VERSION || out.events.length !== item.expectedCount) {
-            throw new Error('Codec round-trip event count or version mismatch');
+        if (out.version !== REPLAY_PROTOCOL_VERSION) {
+            throw new Error('Codec round-trip version mismatch');
         }
+        assertCodecRoundTrip( item.expectedEvents, out.events );
         if (!item.hasRootStyle && out.rootStyle !== undefined) {
             throw new Error('Codec failed to clear rootStyle on empty rs reset');
         }
@@ -461,5 +595,230 @@ module.exports.fuzz = function (data) {
         if (!Number.isFinite(ev.timestamp)) {
             throw new Error('Non-finite timestamp emitted on hydrated compactor flushAll');
         }
+    }
+
+    // 5. StateFolder seek equivalence (random seek vs sequential forward seek)
+    const sfBoxCount = provider.consumeIntegralInRange( 1, 5 );
+    const sfInitialBoxes = [];
+
+    for( let b = 1; b <= sfBoxCount; b++ )
+    {
+        sfInitialBoxes.push( buildRandomBox( provider, b, maxStyleId ));
+    }
+
+    const sfEvents =
+    [
+        {
+            type          : 'snapshot',
+            timestamp     : 0,
+            viewportW     : 1280,
+            viewportH     : 720,
+            scrollX       : 0,
+            scrollY       : 0,
+            background    : '#ffffff',
+            boxes         : sfInitialBoxes,
+            totalDomNodes : sfBoxCount + 2,
+            skippedNodes  : 0
+        }
+    ];
+
+    let sfTs = 0;
+    const sfEvCount = provider.consumeIntegralInRange( 1, 10 );
+
+    for( let i = 0; i < sfEvCount; i++ )
+    {
+        sfTs += provider.consumeIntegralInRange( 0, 200 );
+
+        if( provider.consumeIntegralInRange( 0, 5 ) === 0 )
+        {
+            const snapBoxes = [];
+            const cnt       = provider.consumeIntegralInRange( 1, 4 );
+
+            for( let b = 1; b <= cnt; b++ )
+            {
+                snapBoxes.push( buildRandomBox( provider, b, maxStyleId ));
+            }
+
+            sfEvents.push({
+                type            : 'snapshot',
+                timestamp       : sfTs,
+                viewportW       : provider.consumeIntegralInRange( 320, 1920 ),
+                viewportH       : provider.consumeIntegralInRange( 240, 1080 ),
+                scrollX         : provider.consumeIntegralInRange( 0, 500 ),
+                scrollY         : provider.consumeIntegralInRange( 0, 1000 ),
+                background      : '#ffffff',
+                boxes           : snapBoxes,
+                totalDomNodes   : cnt + 2,
+                skippedNodes    : 0,
+                preserveDormant : provider.consumeBoolean() ? true : undefined
+            });
+        }
+        else
+        {
+            sfEvents.push( buildRandomEvent( provider, sfTs, sfBoxCount + 2 ));
+        }
+    }
+
+    const probeTimestamps =
+    [
+        0,
+        provider.consumeIntegralInRange( 0, Math.max( 1, sfTs )),
+        provider.consumeIntegralInRange( 0, Math.max( 1, sfTs )),
+        sfTs,
+        sfTs + 250
+    ];
+    const ascProbes = Array.from( new Set( probeTimestamps )).sort(( a, b ) => a - b );
+
+    const seqFolder  = new StateFolder( sfEvents );
+    const seqResults = new Map();
+
+    for( const t of ascProbes )
+    {
+        const st = seqFolder.seek( t );
+
+        seqResults.set( t, {
+            count     : st.boxes.size,
+            ids       : sortedBoxIds( st.boxes ),
+            viewportW : st.viewportW,
+            viewportH : st.viewportH,
+            scrollX   : st.scrollX,
+            scrollY   : st.scrollY
+        });
+    }
+
+    const randFolder = new StateFolder( sfEvents );
+    const randOrder  = [ ...ascProbes ].reverse();
+
+    // Perform random forward/backward jumps before checking every probe timestamp
+    for( let j = 0; j < 4; j++ )
+    {
+        randFolder.seek( provider.consumeIntegralInRange( 0, sfTs + 500 ));
+    }
+
+    for( const t of randOrder )
+    {
+        const st  = randFolder.seek( t );
+        const exp = seqResults.get( t );
+        const ids = sortedBoxIds( st.boxes );
+
+        if( st.boxes.size !== exp.count || ids.join(',') !== exp.ids.join(','))
+        {
+            throw new Error( `StateFolder seek mismatch at t=${t}: expected boxes [${exp.ids.join(',')}], got [${ids.join(',')}]` );
+        }
+
+        if(
+            st.viewportW !== exp.viewportW
+            || st.viewportH !== exp.viewportH
+            || st.scrollX !== exp.scrollX
+            || st.scrollY !== exp.scrollY
+        )
+        {
+            throw new Error( `StateFolder viewport/scroll mismatch at t=${t}` );
+        }
+    }
+
+    // 6. RollingRingBuffer eviction & out-of-order / stale timestamp invariants
+    const windowMs = provider.consumeIntegralInRange( 100, 1000 );
+    const rb       = new RollingRingBuffer( windowMs );
+
+    rb.push( sfEvents[ 0 ] );
+
+    let rbTs = 0;
+    const rbPushCount = provider.consumeIntegralInRange( 3, 10 );
+
+    for( let i = 0; i < rbPushCount; i++ )
+    {
+        rbTs += provider.consumeIntegralInRange( 50, 450 );
+        const ev = buildRandomEvent( provider, rbTs, sfBoxCount + 2 );
+
+        if( provider.consumeBoolean())
+        {
+            rb.push( ev );
+        }
+        else
+        {
+            rb.pushMany([ ev ]);
+        }
+    }
+
+    // Feed out-of-order / stale events with timestamp <= anchor.timestamp (rb.sessionOffsetMs)
+    const staleAnchorTs = rb.sessionOffsetMs;
+    const staleCount    = provider.consumeIntegralInRange( 2, 6 );
+
+    for( let i = 0; i < staleCount; i++ )
+    {
+        const delta   = provider.consumeIntegralInRange( 0, Math.max( 1, staleAnchorTs + 50 ));
+        const staleTs = Math.max( 0, staleAnchorTs - delta );
+
+        if( provider.consumeIntegralInRange( 0, 4 ) === 0 )
+        {
+            rb.push({
+                type          : 'snapshot',
+                timestamp     : staleTs,
+                viewportW     : 800,
+                viewportH     : 600,
+                scrollX       : 0,
+                scrollY       : 0,
+                background    : '#eeeeee',
+                boxes         : [ buildRandomBox( provider, 1, maxStyleId ) ],
+                totalDomNodes : 3,
+                skippedNodes  : 0
+            });
+        }
+        else
+        {
+            rb.push( buildRandomEvent( provider, staleTs, sfBoxCount + 2 ));
+        }
+    }
+
+    if( !Number.isFinite( rb.sessionOffsetMs ) || rb.sessionOffsetMs < 0 )
+    {
+        throw new Error( `Invalid RollingRingBuffer sessionOffsetMs: ${rb.sessionOffsetMs}` );
+    }
+
+    if( rb.eventCount < 0 )
+    {
+        throw new Error( `Invalid RollingRingBuffer eventCount: ${rb.eventCount}` );
+    }
+
+    const rbCtx =
+    {
+        styles,
+        sessionId   : 'rb-fuzz',
+        frameNumber : 1,
+        createdAt   : 1700000000000
+    };
+    const rbStats = rb.getStats( rbCtx );
+
+    if( rbStats.eventCount !== rb.eventCount )
+    {
+        throw new Error( `RollingRingBuffer stats eventCount mismatch (${rbStats.eventCount} !== ${rb.eventCount})` );
+    }
+
+    const rbDecoded = rb.exportDecodedClip( rbCtx );
+
+    if( rbDecoded.version !== REPLAY_PROTOCOL_VERSION || rbDecoded.events.length !== rb.eventCount )
+    {
+        throw new Error( 'RollingRingBuffer exportDecodedClip version or eventCount mismatch' );
+    }
+
+    let prevClipTs = 0;
+
+    for( const ev of rbDecoded.events )
+    {
+        if( !Number.isFinite( ev.timestamp ) || ev.timestamp < prevClipTs )
+        {
+            throw new Error( `RollingRingBuffer clip event timestamp non-monotonic or invalid: ${ev.timestamp} < ${prevClipTs}` );
+        }
+
+        prevClipTs = ev.timestamp;
+    }
+
+    const rbWire        = rb.exportClip( rbCtx );
+    const rbRoundTripped = decodeReplayFrame( rbWire );
+
+    if( rbRoundTripped.events.length !== rbDecoded.events.length )
+    {
+        throw new Error( 'RollingRingBuffer exportClip decode round-trip event count mismatch' );
     }
 };

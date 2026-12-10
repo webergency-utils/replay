@@ -57,7 +57,7 @@ import type
 export { measureUtf8Bytes };
 
 const [
-    T_SNAP, T_PATCH, T_PTR, T_CLICK, , , T_INPUT, T_ERR, T_ANIM, T_FLAW, T_HOVER
+    T_SNAP, T_PATCH, T_PTR, T_CLICK, , T_RESIZE, T_INPUT, T_ERR, T_ANIM, T_FLAW, T_HOVER
 ] = OP_NAMES;
 
 const { max, min, round : rnd } = Math;
@@ -65,6 +65,7 @@ const { isFinite : isFin }      = Number;
 const objKeys                   = Object.keys;
 const objEntries                = Object.entries;
 const JSON_MIME                 = 'application/json';
+const BEACON_MIME               = 'text/plain;charset=UTF-8';
 const NO_FETCH_MSG              = 'Global fetch API is unavailable';
 
 export type ReplayTransportOptions
@@ -222,19 +223,29 @@ function encodeTrialCandidate(
 
 function trimPreFlawHistory( rec: DecodedReplayFrame, minPrerollMs: number ): boolean
 {
-    const firstHighPrioTs = min( ...rec.events.filter( isHighPriorityTriggerEvent ).map(( ev ) => ev.timestamp ));
-    const anchor          = getAnchorSnapshot( rec.events );
-    const cutoff          = firstHighPrioTs - minPrerollMs;
+    let firstHighPrioTs = Infinity;
+
+    for( const ev of rec.events )
+    {
+        if( isHighPriorityTriggerEvent( ev ) && ev.timestamp < firstHighPrioTs )
+        {
+            firstHighPrioTs = ev.timestamp;
+        }
+    }
+
+    const anchor = getAnchorSnapshot( rec.events );
+    const cutoff = firstHighPrioTs - minPrerollMs;
 
     if( !isFin( firstHighPrioTs ) || cutoff <= 0 || !anchor || cutoff <= anchor.timestamp )
     {
         return false;
     }
 
-    const evicted: ReplayEvent[]  = [];
-    const retained: ReplayEvent[] = [];
-    let totalDomNodes             = anchor.totalDomNodes;
-    let skippedNodes              = anchor.skippedNodes;
+    const evicted: ReplayEvent[]                = [];
+    const retained: ReplayEvent[]               = [];
+    let totalDomNodes                           = anchor.totalDomNodes;
+    let skippedNodes                            = anchor.skippedNodes;
+    let latestRootStyle: VisualStyleRecord | undefined;
 
     for( let i = 1; i < rec.events.length; i++ )
     {
@@ -246,6 +257,10 @@ function trimPreFlawHistory( rec: DecodedReplayFrame, minPrerollMs: number ): bo
             {
                 totalDomNodes = ev.totalDomNodes;
                 skippedNodes  = ev.skippedNodes;
+            }
+            else if( ev.type === T_RESIZE && ev.rootStyle != null )
+            {
+                latestRootStyle = ev.rootStyle;
             }
 
             evicted.push( ev );
@@ -261,9 +276,14 @@ function trimPreFlawHistory( rec: DecodedReplayFrame, minPrerollMs: number ): bo
         .filter(( a ) => a.timestamp <= cutoff )
         .map(( a ): ReplayAnimationEvent => ({ ...sliceAnimationAtCutoff( a, cutoff ), timestamp : 0 }));
 
+    if( latestRootStyle != null )
+    {
+        rec.rootStyle = cloneVisualStyleRecord( latestRootStyle );
+    }
+
     rec.events =
     [
-        buildSnapshotFromFolded( folded, 0, totalDomNodes, skippedNodes ),
+        buildSnapshotFromFolded( folded, 0, totalDomNodes, skippedNodes, anchor ),
         ...crossing,
         ...retained
     ];
@@ -869,10 +889,10 @@ function createTransportCore(
         if( !res ){ return false }
 
         const p = isPromiseLike( res[ 0 ])
-            ? ( res[ 0 ].then(() => ae == null || !isStale( se, ae ), ( err: unknown ) => failWith( err, se, ae )) as Promise<boolean> )
+            ? ( res[ 0 ].then(() => ae == null ? ( !disposed && sessionEpoch === se ) : !isStale( se, ae ), ( err: unknown ) => failWith( err, se, ae )) as Promise<boolean> )
             : null;
 
-        return ae == null ? true : ( p ?? !isStale( se, ae ));
+        return p ?? ( ae == null ? !disposed : !isStale( se, ae ));
     };
 
     const settleFetch = ( promise: Promise<Response>, se: number, ae?: number, onAnswer?: ( ok: boolean ) => void ): Promise<boolean> =>
@@ -1192,9 +1212,12 @@ function createTransportCore(
             if( !shedWrap ){ return null }
 
             const [[ frame, byteLength, trialDict, strippedIds ], shedJson ] = shedWrap[ 0 ];
-            const meta      = buildFlushMeta( frame, 'identity', byteLength, byteLength, shedJson, true );
-            const onFlushOk = onFlush ? ( invokeOnFlush( frame, meta, sessionEpoch ) as boolean ) : false;
-            let networkOk   = false;
+            const meta                                                       = buildFlushMeta( frame, 'identity', byteLength, byteLength, shedJson, true );
+            const se                                       = sessionEpoch;
+            const pendingConfirms: Array<Promise<boolean>> = [];
+            const res                                      = onFlush ? invokeOnFlush( frame, meta, se ) : false;
+            const onFlushOk                                = isPromiseLike( res ) ? ( pendingConfirms.push( res ), true ) : res;
+            let networkOk                                  = false;
 
             if( endpoint )
             {
@@ -1212,7 +1235,7 @@ function createTransportCore(
                     )
                     {
                         beaconOk = tryInternal(
-                            () => navigator.sendBeacon( url, new Blob([ shedJson ], { type : JSON_MIME }))
+                            () => navigator.sendBeacon( url, new Blob([ shedJson ], { type : BEACON_MIME }))
                         )?.[ 0 ] === true;
                     }
 
@@ -1220,22 +1243,25 @@ function createTransportCore(
                     {
                         networkOk = true;
                     }
-                    else if( !disposed && byteLength <= 65536 )
+                    else if( !disposed )
                     {
-                        if( typeof fetch !== 'function' )
+                        if( byteLength > 65536 )
+                        {
+                            reportError( new Error( `Unload exceeds 65536B (${ byteLength }B)` ));
+                        }
+                        else if( typeof fetch !== 'function' )
                         {
                             reportError( new Error( NO_FETCH_MSG ));
                         }
                         else
                         {
-                            const se      = sessionEpoch;
                             const wrapped = tryInternal(() =>
                                 fetch( url, makePostInit( JSON_MIME, extraHeaders, shedJson, true ))
                             );
 
                             if( wrapped )
                             {
-                                void settleFetch( wrapped[ 0 ], se );
+                                pendingConfirms.push( settleFetch( wrapped[ 0 ], se ));
                                 networkOk = true;
                             }
                         }
@@ -1251,7 +1277,16 @@ function createTransportCore(
 
             if( sessionDict && trialDict )
             {
-                commitSessionDictionaryState( sessionDict, trialDict, strippedIds );
+                const commit = (): void => commitSessionDictionaryState( sessionDict, trialDict, strippedIds );
+
+                if( pendingConfirms.length === 0 ){ commit() }
+                else
+                {
+                    void Promise.all( pendingConfirms ).then(( r ) =>
+                    {
+                        if( !disposed && sessionEpoch === se && r.every( Boolean )){ commit() }
+                    });
+                }
             }
 
             return frame;

@@ -83,7 +83,7 @@ type PlayerCore = readonly [
 
 const isArr = Array.isArray;
 const isFin = Number.isFinite;
-const { max, min, round } = Math;
+const { abs, max, min, round } = Math;
 const clamp   = ( v: number, lo: number, hi: number ): number => max( lo, min( hi, v ));
 const low     = ( s: string ): string => s.toLowerCase();
 const nowMs   = (): number => performance.now();
@@ -96,10 +96,12 @@ const [
 
 const SVG_NS        = 'http://www.w3.org/2000/svg';
 const XLINK_NS      = 'http://www.w3.org/1999/xlink';
-const ATTR_SENTINEL = 'data-ss';
-const ATTR_SVG      = 'data-replay-svg';
-const ATTR_TEXT     = 'data-replay-text';
-const ATTR_PH       = 'data-replay-placeholder';
+const ATTR_SENTINEL      = 'data-ss';
+const ATTR_SVG           = 'data-replay-svg';
+const ATTR_TEXT          = 'data-replay-text';
+const ATTR_INLINE        = 'data-replay-inline';
+const ATTR_PH            = 'data-replay-placeholder';
+const INLINE_PLACEHOLDER = '\uFFFC';
 const SPEED_OPTIONS = [ -2, -1, -0.5, 0.5, 1, 2, 4, 8 ] as const;
 const isPh          = ( el: Element ): boolean => getAttr( el, ATTR_PH ) === '1';
 
@@ -108,7 +110,7 @@ const makeCanonicalMap = ( raw: string ): Map<string, string> =>
     new Map( raw.split( ' ' ).map(( s ) => [ low( s ), s ]));
 
 const SVG_TEXT_RAW            = 'text tspan title desc';
-const SVG_URL_RAW             = 'fill stroke clip-path mask filter marker-start marker-mid marker-end';
+const SVG_URL_RAW             = 'fill stroke clip-path mask';
 const VOID_STAGE_TAGS         = /* @__PURE__ */ makeSet( 'img input textarea select hr' );
 const SVG_TEXT_CONTAINER_TAGS = /* @__PURE__ */ makeSet( SVG_TEXT_RAW );
 const SVG_URL_REF_ATTRS       = /* @__PURE__ */ makeSet( SVG_URL_RAW );
@@ -143,52 +145,53 @@ const SVG_URL_TOKEN_RE      = /("[^"]*"|'[^']*')|(?<![A-Za-z0-9_-])url\s*\(\s*(?
 const CHROME_CSS
     = '@,@>footer,@ .c5,@ .c6{display:flex}'
     + '@,@>footer{flex-direction:column}'
-    + '@ .c5,@ .c6,? [data-replay-placeholder]{align-items:center}'
-    + ':where(? [data-box-id]),@ [data-replay-stage-wrap],@ .c1,?>.c3,? [data-ss],? [data-replay-flaw-ring],? [data-replay-click-ripple],@ [data-replay-banner],@ .p0,?{position:absolute}'
-    + '? [data-replay-flaw-ring],? [data-replay-click-ripple],@ .p0{border-radius:50%}'
-    + '@{position:relative;width:100%;height:100%;background:#0f172a;color:#fff;font:12px system-ui,sans-serif;border-radius:12px;overflow:hidden;border:1px solid #1e293b;user-select:none}'
+    + '@ .c5,@ .c6,? [~placeholder]{align-items:center}'
+    + ':where(? [data-box-id]),@ [~stage-wrap],@ .c1,?>.c3,? [data-ss],? [~flaw-ring],? [~click-ripple],@ [~banner],@ .p0,?{position:absolute}'
+    + '? [~flaw-ring],? [~click-ripple],@ .p0{border-radius:50%}'
+    + '@{position:relative;width:100%;height:100%;`#0f172a;color:#fff;font:12px system-ui,sans-serif;border-radius:12px;overflow:hidden;border:1px solid #1e293b;user-select:none}'
     + '@.fs{position:fixed;inset:0;width:100vw;height:100vh;z-index:2147483646;border-radius:0}'
     + '@.pa ?,@.pa ? *{animation-play-state:paused!important}'
-    + '@>.c0{position:relative;flex:1;min-height:240px;overflow:hidden;background:#0f172a}'
-    + '@ [data-replay-stage-wrap],@ .c1{inset:0}'
-    + '@ [data-replay-stage-wrap]{overflow:hidden}'
-    + '?{left:50%;top:50%;flex-shrink:0;overflow:hidden;background:#fff;border-radius:6px;container-type:size;container-name:replay-stage}'
+    + '@>.c0{position:relative;flex:1;min-height:240px;overflow:hidden;`#0f172a}'
+    + '@ [~stage-wrap],@ .c1{inset:0}'
+    + '@ [~stage-wrap]{overflow:hidden}'
+    + '?{left:50%;top:50%;flex-shrink:0;overflow:hidden;`#fff;border-radius:6px;container-type:size;container-name:replay-stage}'
     + ':where(?){color:#000;font:16px serif;line-height:normal;text-align:initial;letter-spacing:normal;text-transform:none;white-space:normal}'
     + '?.ac{position:relative;left:auto;top:auto;margin:16px auto}'
     + '?>.c2{z-index:2147483638}'
     + '?>.c3{left:0;top:0;width:22px;height:22px;z-index:2147483640;transform:translate3d(-100px,-100px,0)}'
-    + ':where(?,? *),@ [data-replay-banner],@ .c1{pointer-events:none}'
-    + ':where(? [data-box-id]){box-sizing:border-box;margin:0;padding:0;border:0;background:0 0;appearance:none}'
+    + ':where(?,? *),@ [~banner],@ .c1{pointer-events:none}'
+    + ':where(? [data-box-id]){box-sizing:border-box;margin:0;padding:0;border:0;`0 0;appearance:none}'
+    + ':where(? [~inline="1"]){position:static;left:auto;top:auto;width:auto;height:auto;display:inline}'
     + ':where(? input[type="checkbox"],? input[type="radio"],? input[type="range"]){appearance:auto}'
-    + '? [data-replay-placeholder]{display:flex!important;justify-content:center;padding:4px;background:#1e293b59!important;border:1px dashed #94a3b8!important;color:#94a3b8!important;font:11px monospace!important;overflow:hidden!important;white-space:nowrap;text-overflow:ellipsis}'
-    + '? [data-replay-svg],? [data-replay-svg]>svg{display:block;width:100%;height:100%}'
+    + '? [~placeholder]{display:flex!important;justify-content:center;padding:4px;`#1e293b59!important;border:1px dashed #94a3b8!important;color:#94a3b8!important;font:11px monospace!important;overflow:hidden!important;white-space:nowrap;text-overflow:ellipsis}'
+    + '? [~svg],? [~svg]>svg{display:block;width:100%;height:100%}'
     + '? [data-ss]{width:1px;height:1px;visibility:hidden}'
-    + '? [data-replay-flaw-ring]{width:36px;height:36px;margin:-18px 0 0 -18px;border:2px solid #06b6d4;background:#06b6d433}'
-    + '? [data-replay-flaw-ring="high"]{border-color:#f59e0b;background:#f59e0b33}'
-    + '? [data-replay-click-ripple]{width:28px;height:28px;margin:-14px 0 0 -14px;border:2px solid #ef4444;background:#ef444447;z-index:2147483639;transition:.38s ease-out;transform:scale(.3)}'
-    + '@ [data-replay-banner]{left:12px;right:12px;bottom:12px;z-index:2147483645;background:#1e293bf2;border:1px solid #ef4444;color:#fff;padding:10px 14px;border-radius:8px;font:12px monospace}'
-    + '@ [data-replay-banner].t1{border-color:#f59e0b}'
-    + '@ [data-replay-banner].t2{border-color:#06b6d4}'
-    + '@>footer{gap:8px;padding:10px 14px;background:#0f172a;border-top:1px solid #1e293b}'
+    + '? [~flaw-ring]{width:36px;height:36px;margin:-18px 0 0 -18px;border:2px solid #06b6d4;`#06b6d433}'
+    + '? [~flaw-ring="high"]{border-color:#f59e0b;`#f59e0b33}'
+    + '? [~click-ripple]{width:28px;height:28px;margin:-14px 0 0 -14px;border:2px solid #ef4444;`#ef444447;z-index:2147483639;transition:.38s ease-out;transform:scale(.3)}'
+    + '@ [~banner]{left:12px;right:12px;bottom:12px;z-index:2147483645;`#1e293bf2;border:1px solid #ef4444;color:#fff;padding:10px 14px;border-radius:8px;font:12px monospace}'
+    + '@ [~banner].t1{border-color:#f59e0b}'
+    + '@ [~banner].t2{border-color:#06b6d4}'
+    + '@>footer{gap:8px;padding:10px 14px;`#0f172a;border-top:1px solid #1e293b}'
     + '@ .c5{position:relative;height:22px}'
     + '@ .c5>input{width:100%;cursor:pointer;accent-color:#3b82f6;margin:0}'
     + '@ .c6{gap:6px;flex-wrap:wrap}'
     + '@ .c7{justify-content:space-between}'
-    + '@>footer button,@>footer select{background:#1e293b;color:#fff;border:1px solid #334155;border-radius:5px;padding:4px 8px;font:600 11px system-ui,sans-serif;cursor:pointer}'
+    + '@>footer button,@>footer select{`#1e293b;color:#fff;border:1px solid #334155;border-radius:5px;padding:4px 8px;font:600 11px system-ui,sans-serif;cursor:pointer}'
     + '@>footer button:disabled{opacity:.5}'
-    + '@ .b1{background:#3b82f6;border:0;padding:5px 11px;font-size:12px}'
+    + '@ .b1{`#3b82f6;border:0;padding:5px 11px;font-size:12px}'
     + '@ .on{border-color:#3b82f6}'
     + '@ .b2{color:#f59e0b}'
     + '@ .b2.on{border-color:#f59e0b}'
-    + '@ .b3{background:#334155}'
-    + '@.fs .b3{background:#ef4444}'
+    + '@ .b3{`#334155}'
+    + '@.fs .b3{`#ef4444}'
     + '@ .c8{font:11px monospace;color:#94a3b8}'
     + '@ .p0{top:5px;width:7px;height:7px;padding:0;transform:translateX(-50%);pointer-events:auto}'
-    + '@ .p5{top:2px;width:9px;height:9px;border-color:#fff;background:#ef4444}'
-    + '@ .p4{top:3px;width:9px;height:9px;border-radius:2px;border-color:#fff;background:#f59e0b;transform:translateX(-50%) rotate(45deg)}'
-    + '@ .p3{border-color:#06b6d4;background:#06b6d4}'
-    + '@ .p2{top:6px;width:6px;height:6px;border-color:#3b82f6;background:#3b82f6}'
-    + '@ .p1{width:5px;height:8px;border-radius:2px;border-color:#a855f7;background:#a855f7}';
+    + '@ .p5{top:2px;width:9px;height:9px;border-color:#fff;`#ef4444}'
+    + '@ .p4{top:3px;width:9px;height:9px;border-radius:2px;border-color:#fff;`#f59e0b;transform:translateX(-50%) rotate(45deg)}'
+    + '@ .p3{border-color:#06b6d4;`#06b6d4}'
+    + '@ .p2{top:6px;width:6px;height:6px;border-color:#3b82f6;`#3b82f6}'
+    + '@ .p1{width:5px;height:8px;border-radius:2px;border-color:#a855f7;`#a855f7}';
 
 let nextStageInstanceCounter = 0;
 
@@ -315,20 +318,55 @@ function sanitizeStyleValue(
     return n.replace( /url\(""\)/g, 'none' );
 }
 
+const FONT_SHORTHAND_SIZE_RE = /^([\s\S]*?(?:^|\s)(?:\d+(?:\.\d+)?(?:%|p[xtc]|r?em|in|[cm]m|ex|ch|v[wh]|vmin|vmax)|(?:x{1,3}-)?(?:small|large)|medium|smaller|larger)(?:\s*\/\s*\S+)?\s+)([\s\S]+)$/i;
+
+const unquoteFontFamily = ( raw: string ): string =>
+    raw.trim().replace( /^(['"])([\s\S]*)\1$/, '$2' ).trim();
+
+const quoteFontFamily = ( name: string ): string => JSON.stringify( name );
+
+const rewriteFontFamilyList = ( val: string, map: ReadonlyMap<string, string> ): string =>
+    map.size === 0
+        ? val
+        : ( val.match( /(?:[^,"']|"[^"]*"|'[^']*')+/g ) ?? []).map(( seg ) =>
+        {
+            const t = seg.trim();
+            const s = t && map.get( low( unquoteFontFamily( t )));
+
+            return s ? quoteFontFamily( s ) : t;
+        }).filter( Boolean ).join( ', ' );
+
+const rewriteFontShorthand = ( val: string, map: ReadonlyMap<string, string> ): string =>
+{
+    const m = map.size > 0 ? FONT_SHORTHAND_SIZE_RE.exec( val ) : null;
+
+    return m ? `${m[ 1 ]!}${rewriteFontFamilyList( m[ 2 ]!, map )}` : val;
+};
+
 function styleRecordToDeclarations(
     record: VisualStyleRecord,
     baseHref?: string,
-    urlOptions?: ResolveAssetUrlOptions
+    urlOptions?: ResolveAssetUrlOptions,
+    scopedFontFamilies?: ReadonlyMap<string, string>
 ): string
 {
     const parts: string[] = [];
 
     for( let i = 0; i < STYLE_PROP_KEYS.length; i++ )
     {
-        const key   = STYLE_PROP_KEYS[ i ]!;
-        const clean = sanitizeStyleValue( record[ key ], key === 'bgImage', baseHref, urlOptions );
+        const key = STYLE_PROP_KEYS[ i ]!;
+        let clean = sanitizeStyleValue( record[ key ], key === 'bgImage', baseHref, urlOptions );
 
-        if( clean ){ parts.push( `${STYLE_CSS_PROPS[ i ]}:${clean}` ) }
+        if( clean )
+        {
+            if( scopedFontFamilies && scopedFontFamilies.size > 0 )
+            {
+                if( key === 'fontFamily' ){ clean = rewriteFontFamilyList( clean, scopedFontFamilies ) }
+                else if( key === 'font' ){ clean = rewriteFontShorthand( clean, scopedFontFamilies ) }
+            }
+
+            parts.push( `${STYLE_CSS_PROPS[ i ]}:${clean}` );
+        }
     }
 
     return parts.join( ';' );
@@ -583,15 +621,11 @@ function sanitizeSvgElement( rawSvg: string, svgIdPrefix = '' ): SVGSVGElement |
     return cloneAllowedNode( root ) as SVGSVGElement | null;
 }
 
-function findDirectChildByDataAttr( parent: HTMLElement, attrName: string ): HTMLElement | null
-{
-    for( const child of parent.children )
-    {
-        if( getAttr( child, attrName ) === '1' ){ return child as HTMLElement }
-    }
+const findDirectChildrenByDataAttr = ( parent: HTMLElement, attrName: string ): HTMLElement[] =>
+    Array.from( parent.children ).filter(( child ) => getAttr( child, attrName ) === '1' ) as HTMLElement[];
 
-    return null;
-}
+const findDirectChildByDataAttr = ( parent: HTMLElement, attrName: string ): HTMLElement | null =>
+    findDirectChildrenByDataAttr( parent, attrName )[ 0 ] ?? null;
 
 function syncChildSpan( parent: HTMLElement, attr: string, keep: boolean, prepend = true ): HTMLElement | null
 {
@@ -679,7 +713,7 @@ function findNeighborOrder( start: Element | null, prev: boolean, fallback: numb
 {
     for( let cur = start; cur; cur = prev ? cur.previousElementSibling : cur.nextElementSibling )
     {
-        if( cur instanceof HTMLElement && cur.dataset.boxOrder !== undefined )
+        if( cur instanceof HTMLElement && cur.dataset.boxOrder !== undefined && getAttr( cur, ATTR_INLINE ) !== '1' )
         {
             return Number( cur.dataset.boxOrder );
         }
@@ -711,10 +745,11 @@ function createPlayerCore(
 {
     const stageUid           = `rs-${++nextStageInstanceCounter}`;
     const stageSel           = `[data-replay-stage="${stageUid}"]`;
-    const chromeCss          = CHROME_CSS.replace( /@/g, `[data-rp="${stageUid}"]` ).replace( /\?/g, stageSel );
+    const chromeCss          = CHROME_CSS.replace( /@/g, `[data-rp="${stageUid}"]` ).replace( /\?/g, stageSel ).replace( /~/g, 'data-replay-' ).replace( /`/g, 'background:' );
     let speed                = options.speed !== undefined && options.speed !== 0 ? clampPlaybackSpeed( options.speed ) : 1;
     const loop               = Boolean( options.loop );
     const showControls       = options.controls !== false;
+    const showSkipped        = Boolean( options.showSkipped );
     let scaleMode            = options.scaleMode || 'fit';
     const stageLeadPx        = max( 0, options.viewportMarginPx ?? 0 );
     const assetBaseUrl       = options.assetBaseUrl?.trim() || undefined;
@@ -746,6 +781,7 @@ function createPlayerCore(
     let hasStandalonePreview   = false;
     let flawReelTouched        = false;
     let ingestEpoch            = 0;
+    let playbackGen            = 0;
     let pendingAsyncOps        = 0;
     let constructorError: unknown = null;
     let ingestChain: Promise<void>  = Promise.resolve();
@@ -770,16 +806,18 @@ function createPlayerCore(
         return resolved;
     };
 
-    let mergedEvents: ReplayEvent[]                     = [];
-    let mergedStyles: Record<number, VisualStyleRecord> = {};
-    let rootStyleTimeline: Array<[ number, string ]>    = [];
-    let renderedRootDecls: string | null                = null;
-    let scopedSheetHead                                 = '';
-    let scopedSheetTail                                 = '';
-    let stylesDirty                                     = true;
-    const mergedFontRules                               = new Set<string>();
-    let headFontStyleEl: HTMLStyleElement | null        = null;
-    let renderedHeadFontCss                             = '';
+    let mergedEvents: ReplayEvent[]                               = [];
+    let mergedStyles: Record<number, VisualStyleRecord>           = {};
+    let rootStyleTimeline: Array<[ number, VisualStyleRecord, string ]> = [];
+    let renderedRootDecls: string | null                          = null;
+    let scopedSheetHead                                           = '';
+    let scopedSheetTail                                           = '';
+    let stylesDirty                                               = true;
+    const fontPrefix                                              = `__rp_${stageUid}_`;
+    const mergedFontRules                                         = new Set<string>();
+    const scopedFontFamilies                                      = new Map<string, string>();
+    let headFontStyleEl: HTMLStyleElement | null                  = null;
+    let renderedHeadFontCss                                       = '';
 
     let stateFolder = new StateFolder([]);
     let hasState    = false;
@@ -797,9 +835,11 @@ function createPlayerCore(
     const activeRipples    = new Set<() => void>();
     let lastFlawRingSignature = '';
 
+    const prevIgnoreAttr   = getAttr( container, 'data-replay-ignore' );
+    const didSetIgnore     = prevIgnoreAttr !== 'true';
     const hostEl           = mkEl( 'div', { 'data-replay-player-host' : '1', 'data-replay-ignore' : 'true' });
     const shadowRoot       = hostEl.attachShadow({ mode : 'open', delegatesFocus : true });
-    const playerRootEl     = mkEl( 'div', { 'data-rp' : stageUid, class : 'pa' });
+    const playerRootEl     = mkEl( 'div', { 'data-rp' : stageUid, class : 'pa', tabindex : '0' });
     const scopedStyleEl    = mkEl( 'style', { 'data-replay-scoped-styles' : '1' });
     const stageFrameEl     = mkEl( 'div', { class : 'c0' });
     const stageWrapEl      = mkEl( 'div', { 'data-replay-stage-wrap' : '1' });
@@ -864,6 +904,9 @@ function createPlayerCore(
         for( const id of Array.from( waapiHandles.keys())){ cancelWaapiForBox( id ) }
     };
 
+    const boxCaches        = [ boxSvgCache, boxCoordOffsets, renderedBoxCache, boxScrollCache ] as const;
+    const dropBoxCaches    = ( id: number ): void => { for( const m of boxCaches ){ m.delete( id ) } };
+
     const clearClickRipples = (): void =>
     {
         for( const cleanup of Array.from( activeRipples )){ cleanup() }
@@ -878,10 +921,9 @@ function createPlayerCore(
         flawRingsLayerEl.replaceChildren();
         lastFlawRingSignature = '';
         boxElements.clear();
-        boxSvgCache.clear();
-        boxCoordOffsets.clear();
-        renderedBoxCache.clear();
-        boxScrollCache.clear();
+
+        for( const m of boxCaches ){ m.clear() }
+
         animatedBoxIds.clear();
         hasState                    = false;
         errorBannerEl.style.display = 'none';
@@ -890,28 +932,35 @@ function createPlayerCore(
 
     const syncHeadFonts = (): void =>
     {
-        const css = !destroyed && mergedFontRules.size > 0 ? [ ...mergedFontRules ].join( '\n' ) : '';
+        const css = !destroyed && mergedFontRules.size ? [ ...mergedFontRules ].join( '\n' ) : '';
 
         if( !css )
         {
             headFontStyleEl?.remove();
             headFontStyleEl     = null;
             renderedHeadFontCss = '';
-
-            return;
         }
-
-        if( css === renderedHeadFontCss && headFontStyleEl?.isConnected ){ return }
-
-        if( !headFontStyleEl )
+        else if( css !== renderedHeadFontCss || !headFontStyleEl?.isConnected )
         {
-            headFontStyleEl = mkEl( 'style', { 'data-replay-fonts' : stageUid, 'data-replay-ignore' : 'true' });
+            headFontStyleEl ??= mkEl( 'style', { 'data-replay-fonts' : stageUid, 'data-replay-ignore' : 'true' });
+            headFontStyleEl.textContent = renderedHeadFontCss = css;
+
+            if( !headFontStyleEl.isConnected ){ document.head?.appendChild( headFontStyleEl ) }
         }
+    };
 
-        headFontStyleEl.textContent = css;
-        renderedHeadFontCss         = css;
+    const scopeFontFaceRule = ( rule: string ): string =>
+    {
+        const m = /^@font-face\{font-family:([^;}]+);/.exec( rule );
+        const r = m ? unquoteFontFamily( m[ 1 ]! ) : '';
 
-        if( !headFontStyleEl.isConnected ){ document.head?.appendChild( headFontStyleEl ) }
+        if( !r ){ return '' }
+
+        const k = low( r );
+        const s = scopedFontFamilies.get( k ) ?? `${fontPrefix}${r}`;
+        scopedFontFamilies.set( k, s );
+
+        return `@font-face{font-family:${quoteFontFamily( s )};${rule.slice( m![ 0 ].length )}`;
     };
 
     const resetStageAndTimeline = ( clearBroken: boolean ): void =>
@@ -921,6 +970,7 @@ function createPlayerCore(
         rootStyleTimeline    = [];
         stylesDirty          = true;
         mergedFontRules.clear();
+        scopedFontFamilies.clear();
         syncHeadFonts();
         styleSharedClasses.clear();
         effectiveStyles.clear();
@@ -1092,11 +1142,14 @@ function createPlayerCore(
         if( el.className !== desiredClass ){ el.className = desiredClass }
 
         toggleAttr( el, 'data-replay-hover', hoveredSet.has( box.id ), 'true' );
-        setBoxPos( el, box.x, box.y, box.w, box.h );
+
+        if( !box.inline || asPlaceholder ){ setBoxPos( el, box.x, box.y, box.w, box.h ) }
 
         if( asPlaceholder )
         {
-            const labelText = box.placeholderLabel || `${box.tag.toUpperCase()} ${round( box.w )}×${round( box.h )}`;
+            const labelText = showSkipped
+                ? ( box.placeholderLabel || `${box.tag.toUpperCase()} ${round( box.w )}×${round( box.h )}` )
+                : '';
 
             if( el.textContent !== labelText ){ el.textContent = labelText }
 
@@ -1197,9 +1250,16 @@ function createPlayerCore(
             boxSvgCache.delete( box.id );
         }
 
-        const textSpan = syncChildSpan( el, ATTR_TEXT, Boolean( box.text ));
+        if( !box.text?.includes( INLINE_PLACEHOLDER ))
+        {
+            const spans = findDirectChildrenByDataAttr( el, ATTR_TEXT );
 
-        if( textSpan && textSpan.textContent !== box.text ){ textSpan.textContent = box.text! }
+            while( spans.length > ( box.text ? 1 : 0 )){ spans.pop()!.remove() }
+
+            const textSpan = spans[ 0 ] ?? ( box.text ? syncChildSpan( el, ATTR_TEXT, true ) : null );
+
+            if( textSpan && textSpan.textContent !== box.text ){ textSpan.textContent = box.text! }
+        }
     };
 
     const createElementForBox = ( box: VisualBox, asPlaceholder: boolean, resolvedImgSrc: string ): HTMLElement =>
@@ -1249,10 +1309,11 @@ function createPlayerCore(
         const localMs  = clamp( targetTimeMs - anim.timestamp, 0, anim.duration );
         let handles    = waapiHandles.get( anim.targetId );
         let handle     = handles?.get( animKey );
+        const isNew    = !handle;
 
         try
         {
-            if( !handle )
+            if( isNew )
             {
                 const waapiFrames: Keyframe[] = anim.keyframes.map(( kf ) =>
                 {
@@ -1302,8 +1363,14 @@ function createPlayerCore(
                 handles.set( animKey, handle );
             }
 
-            handle.playbackRate = speed;
-            handle.currentTime  = localMs;
+            if( handle!.playbackRate !== speed ){ handle!.playbackRate = speed }
+
+            const cur = handle!.currentTime;
+
+            if( isNew || typeof cur !== 'number' || abs( cur - localMs ) > 50 )
+            {
+                handle!.currentTime = localMs;
+            }
         }
         catch
         {
@@ -1339,6 +1406,20 @@ function createPlayerCore(
         const warpedIds      = new Set<number>();
         const underWarpIds   = new Set<number>();
         const animsByTarget  = new Map<number, ReplayAnimationEvent[]>();
+        const animKfMemo     = new Map<ReplayAnimationEvent, ReturnType<typeof interpolateAnimationKeyframeAt>>();
+
+        const getAnimKf = ( anim: ReplayAnimationEvent ): ReturnType<typeof interpolateAnimationKeyframeAt> =>
+        {
+            let kf = animKfMemo.get( anim );
+
+            if( !kf )
+            {
+                kf = interpolateAnimationKeyframeAt( anim, targetTimeMs );
+                animKfMemo.set( anim, kf );
+            }
+
+            return kf;
+        };
 
         for( const anim of state.activeAnimations )
         {
@@ -1388,7 +1469,7 @@ function createPlayerCore(
 
             for( const anim of animsByTarget.get( targetBox.id ) ?? [])
             {
-                const kf = interpolateAnimationKeyframeAt( anim, targetTimeMs );
+                const kf = getAnimKf( anim );
                 bx       = kf.x ?? bx;
                 by       = kf.y ?? by;
                 bw       = kf.w ?? bw;
@@ -1473,7 +1554,7 @@ function createPlayerCore(
                     }
                 }
 
-                latestOp = interpolateAnimationKeyframeAt( anim, targetTimeMs ).opacity ?? latestOp;
+                latestOp = getAnimKf( anim ).opacity ?? latestOp;
             }
 
             if( hasOpAnim )
@@ -1564,10 +1645,7 @@ function createPlayerCore(
                 detachVisibleKids( existingEl );
                 existingEl.remove();
                 boxElements.delete( existingId );
-                boxSvgCache.delete( existingId );
-                boxCoordOffsets.delete( existingId );
-                renderedBoxCache.delete( existingId );
-                boxScrollCache.delete( existingId );
+                dropBoxCaches( existingId );
                 animatedBoxIds.delete( existingId );
             }
         }
@@ -1595,10 +1673,7 @@ function createPlayerCore(
                 }
 
                 cancelWaapiForBox( id );
-                boxSvgCache.delete( id );
-                boxCoordOffsets.delete( id );
-                renderedBoxCache.delete( id );
-                boxScrollCache.delete( id );
+                dropBoxCaches( id );
                 el = replacement;
                 boxElements.set( id, el );
             }
@@ -1626,6 +1701,8 @@ function createPlayerCore(
 
         const pendingScrollWrites: PendingScrollTuple[] = [];
         const movedEls                                  = new Set<Element>();
+        const inlineParents                             = new Map<number, Array<readonly [ number, HTMLElement ]>>();
+        const isLeaf                                    = ( e: HTMLElement ): boolean => isPh( e ) || VOID_STAGE_TAGS.has( low( e.tagName ));
 
         for( const id of visibleIds )
         {
@@ -1633,6 +1710,11 @@ function createPlayerCore(
             const el  = boxElements.get( id );
 
             if( !box || !el ){ continue }
+
+            if( !isLeaf( el ) && box.text?.includes( INLINE_PLACEHOLDER ) && !inlineParents.has( id ))
+            {
+                inlineParents.set( id, []);
+            }
 
             let localX                            = box.x;
             let localY                            = box.y;
@@ -1646,8 +1728,7 @@ function createPlayerCore(
                 if(
                     cand &&
                     cand !== el &&
-                    !isPh( cand ) &&
-                    !VOID_STAGE_TAGS.has( low( cand.tagName )) &&
+                    !isLeaf( cand ) &&
                     ( el.parentNode === cand || !el.contains( cand ))
                 )
                 {
@@ -1663,62 +1744,77 @@ function createPlayerCore(
                 return false;
             });
 
-            const parentEl      = desiredParent ?? ( effectiveFixed ? fixedCanvasEl : docCanvasEl );
-            const dx            = localX - box.x;
-            const dy            = localY - box.y;
-            const prevOffset    = boxCoordOffsets.get( id );
-            const offsetChanged = !prevOffset || prevOffset[ 0 ] !== dx || prevOffset[ 1 ] !== dy;
-            const didApplyBox   = appliedIds.has( id );
+            const parentEl         = desiredParent ?? ( effectiveFixed ? fixedCanvasEl : docCanvasEl );
+            const isInlineInParent = Boolean( box.inline && !isPh( el ) && box.parentId !== undefined && desiredParent && desiredParent === boxElements.get( box.parentId ));
+            const wasInline        = getAttr( el, ATTR_INLINE ) === '1';
+            const dx               = localX - box.x;
+            const dy               = localY - box.y;
+            const prevOffset       = boxCoordOffsets.get( id );
+            const offsetChanged    = !prevOffset || prevOffset[ 0 ] !== dx || prevOffset[ 1 ] !== dy;
+            const didApplyBox      = appliedIds.has( id );
+
+            if( wasInline !== isInlineInParent ){ toggleAttr( el, ATTR_INLINE, isInlineInParent ) }
 
             if( offsetChanged ){ boxCoordOffsets.set( id, [ dx, dy ]) }
 
-            if( dx !== 0 || dy !== 0 )
+            if( isInlineInParent )
             {
-                if( didApplyBox || offsetChanged ){ setBoxPos( el, localX, localY ) }
-            }
-            else if( !didApplyBox && offsetChanged )
-            {
-                setBoxPos( el, localX, localY );
-            }
-
-            if(
-                el.parentNode !== parentEl ||
-                findNeighborOrder( el.previousElementSibling, true, -Infinity ) > box.order ||
-                box.order > findNeighborOrder( el.nextElementSibling, false, Infinity )
-            )
-            {
-                let insertBeforeNode: Element | null = null;
-                let cursor: Element | null           = parentEl.lastElementChild;
-
-                while( cursor )
+                if( didApplyBox || wasInline !== isInlineInParent )
                 {
-                    if( cursor !== el && cursor instanceof HTMLElement )
-                    {
-                        const rawOrder = cursor.dataset.boxOrder;
+                    el.style.left = el.style.top = el.style.width = el.style.height = '';
+                }
 
-                        if( rawOrder === undefined )
+                let list = inlineParents.get( box.parentId! );
+
+                if( !list ){ inlineParents.set( box.parentId!, list = []) }
+
+                list.push([ box.order, el ]);
+
+                if( el.parentNode !== parentEl )
+                {
+                    parentEl.insertBefore( el, findDirectChildByDataAttr( parentEl, ATTR_SENTINEL ));
+                    boxScrollCache.delete( id );
+                    movedEls.add( el );
+                }
+            }
+            else
+            {
+                if(( dx || dy ) ? ( didApplyBox || offsetChanged || wasInline ) : ( !didApplyBox && ( offsetChanged || wasInline )))
+                {
+                    setBoxPos( el, localX, localY, box.w, box.h );
+                }
+
+                if(
+                    el.parentNode !== parentEl ||
+                    findNeighborOrder( el.previousElementSibling, true, -Infinity ) > box.order ||
+                    box.order > findNeighborOrder( el.nextElementSibling, false, Infinity )
+                )
+                {
+                    let insertBeforeNode: Element | null = null;
+                    let cursor: Element | null           = parentEl.lastElementChild;
+
+                    while( cursor )
+                    {
+                        if( cursor !== el && cursor instanceof HTMLElement )
                         {
-                            if( getAttr( cursor, ATTR_SENTINEL ) === '1' )
+                            if( getAttr( cursor, ATTR_INLINE ) === '1' ){ break }
+
+                            const rawOrder = cursor.dataset.boxOrder;
+
+                            if( rawOrder === undefined ? getAttr( cursor, ATTR_SENTINEL ) === '1' : Number( rawOrder ) > box.order )
                             {
                                 insertBeforeNode = cursor;
                             }
+                            else if( rawOrder !== undefined ){ break }
                         }
-                        else if( Number( rawOrder ) > box.order )
-                        {
-                            insertBeforeNode = cursor;
-                        }
-                        else
-                        {
-                            break;
-                        }
+
+                        cursor = cursor.previousElementSibling;
                     }
 
-                    cursor = cursor.previousElementSibling;
+                    parentEl.insertBefore( el, insertBeforeNode );
+                    boxScrollCache.delete( id );
+                    movedEls.add( el );
                 }
-
-                parentEl.insertBefore( el, insertBeforeNode );
-                boxScrollCache.delete( id );
-                movedEls.add( el );
             }
 
             if( !isPh( el ))
@@ -1727,7 +1823,7 @@ function createPlayerCore(
                 const sTop      = box.scrollTop ?? 0;
                 const hasScroll = hasBoxScroll( box );
 
-                if( didApplyBox )
+                if( didApplyBox && !isLeaf( el ))
                 {
                     const sentinel = syncChildSpan( el, ATTR_SENTINEL, hasScroll, false );
 
@@ -1746,6 +1842,55 @@ function createPlayerCore(
                 else if( prevScroll && ( prevScroll[ 1 ] !== 0 || prevScroll[ 2 ] !== 0 ))
                 {
                     pendingScrollWrites.push([ id, el, 0, 0 ]);
+                }
+            }
+        }
+
+        for( const [ parentId, inlineEntries ] of inlineParents )
+        {
+            const parentBox = state.boxes.get( parentId );
+            const parentEl  = boxElements.get( parentId );
+
+            if( !parentBox || !parentEl || isLeaf( parentEl )){ continue }
+
+            inlineEntries.sort(( a, b ) => a[ 0 ] - b[ 0 ]);
+            const parts              = ( parentBox.text ?? '' ).split( INLINE_PLACEHOLDER );
+            const oldSpans           = findDirectChildrenByDataAttr( parentEl, ATTR_TEXT );
+            const seq: HTMLElement[] = [];
+            let ti                   = 0;
+
+            for( let i = 0; i < max( parts.length, inlineEntries.length + 1 ); i++ )
+            {
+                const chunk = parts[ i ];
+
+                if( chunk )
+                {
+                    const span = oldSpans[ ti++ ] ?? mkEl( 'span', { [ ATTR_TEXT ] : '1' });
+
+                    if( span.textContent !== chunk ){ span.textContent = chunk }
+
+                    seq.push( span );
+                }
+
+                if( i < inlineEntries.length ){ seq.push( inlineEntries[ i ]![ 1 ]) }
+            }
+
+            while( ti < oldSpans.length ){ oldSpans[ ti++ ]!.remove() }
+
+            const svgChild               = findDirectChildByDataAttr( parentEl, ATTR_SVG );
+            let cursor: ChildNode | null = svgChild ? svgChild.nextSibling : parentEl.firstChild;
+
+            for( const node of seq )
+            {
+                if( cursor === node )
+                {
+                    cursor = cursor.nextSibling;
+                }
+                else
+                {
+                    parentEl.insertBefore( node, cursor );
+
+                    if( node.dataset.boxId !== undefined ){ movedEls.add( node ) }
                 }
             }
         }
@@ -1791,7 +1936,7 @@ function createPlayerCore(
 
             for( const anim of anims )
             {
-                const kf = interpolateAnimationKeyframeAt( anim, targetTimeMs );
+                const kf = getAnimKf( anim );
                 kx       = kf.x ?? kx;
                 ky       = kf.y ?? ky;
                 kw       = kf.w ?? kw;
@@ -1926,9 +2071,10 @@ function createPlayerCore(
 
         if(( toMs - fromMs ) * dir <= 0 ){ return }
 
-        const len = mergedEvents.length;
-        let lo    = 0;
-        let hi    = len;
+        const startGen = playbackGen;
+        const len      = mergedEvents.length;
+        let lo         = 0;
+        let hi         = len;
 
         while( lo < hi )
         {
@@ -1941,7 +2087,7 @@ function createPlayerCore(
 
         for(
             let idx = forward ? lo : lo - 1;
-            ( forward ? idx < len : idx >= 0 ) && !destroyed;
+            ( forward ? idx < len : idx >= 0 ) && !destroyed && playbackGen === startGen;
             idx += dir
         )
         {
@@ -1986,10 +2132,13 @@ function createPlayerCore(
 
     const commitPlaybackTime = ( timeMs: number, fireFromMs?: number, forward = true ): void =>
     {
-        currentTimeMs = timeMs;
+        const startGen = playbackGen;
+        currentTimeMs  = timeMs;
         reconcileAtTime( timeMs );
 
         if( fireFromMs !== undefined ){ fireCrossedEvents( fireFromMs, timeMs, forward ) }
+
+        if( destroyed || playbackGen !== startGen ){ return }
 
         updateControlsUI();
         emitTick();
@@ -1999,6 +2148,7 @@ function createPlayerCore(
     {
         if( destroyed ){ return }
 
+        ++playbackGen;
         currentTimeMs = clamp( targetTimeMs, 0, durationMs );
         cancelAllWaapiHandles();
         clearClickRipples();
@@ -2013,6 +2163,7 @@ function createPlayerCore(
     {
         if( destroyed || !playing ){ return }
 
+        ++playbackGen;
         playing = false;
         stopRaf();
         cancelAllWaapiHandles();
@@ -2026,12 +2177,16 @@ function createPlayerCore(
 
     const scheduleFrame = (): void =>
     {
-        if( destroyed || !playing ){ return }
+        if( destroyed || !playing || rafId !== null ){ return }
 
         rafId = requestAnimationFrame(( now ) =>
         {
+            rafId = null;
+
             if( destroyed || !playing ){ return }
 
+            const frameGen = playbackGen;
+            const stale    = ( g = frameGen ): boolean => destroyed || !playing || playbackGen !== g;
             const prevTime = currentTimeMs;
             const delta    = ( now - lastFrameWall ) * speed;
             lastFrameWall  = now;
@@ -2049,6 +2204,10 @@ function createPlayerCore(
                 if( !currWin )
                 {
                     commitPlaybackTime( resolveInitialFlawReelTime( prevTime ));
+
+                    if( stale()){ return scheduleFrame() }
+
+                    includeStartEdge = true;
                 }
                 else
                 {
@@ -2057,20 +2216,31 @@ function createPlayerCore(
                     if( fwd ? rawNext <= boundMs : rawNext >= boundMs )
                     {
                         commitPlaybackTime( rawNext, fireFrom, fwd );
+
+                        if( stale()){ return scheduleFrame() }
                     }
                     else
                     {
                         fireCrossedEvents( fireFrom, boundMs, fwd );
+
+                        if( stale()){ return scheduleFrame() }
+
                         const adjPred = ( cand: FlawReelWindow ): boolean => fwd ? cand.startMs > boundMs : cand.endMs < boundMs;
                         const adjWin  = fwd ? flawWindows.find( adjPred ) : flawWindows.findLast( adjPred );
 
                         if( adjWin )
                         {
                             commitPlaybackTime( fwd ? adjWin.startMs : adjWin.endMs );
+
+                            if( stale()){ return scheduleFrame() }
+
+                            includeStartEdge = true;
                         }
                         else
                         {
                             commitPlaybackTime( boundMs );
+
+                            if( stale()){ return scheduleFrame() }
 
                             if( !loop || edgeFlawMs( false ) <= edgeFlawMs( true ))
                             {
@@ -2079,10 +2249,13 @@ function createPlayerCore(
                                 return;
                             }
 
-                            currentTimeMs    = edgeFlawMs( fwd );
-                            includeStartEdge = fwd && currentTimeMs === 0;
-                            reconcileAtTime( currentTimeMs );
-                            lastFrameWall = nowMs();
+                            const preWrapGen = playbackGen;
+                            seek( edgeFlawMs( fwd ));
+
+                            if( stale( preWrapGen + 1 )){ return scheduleFrame() }
+
+                            includeStartEdge = true;
+                            lastFrameWall    = nowMs();
                         }
                     }
                 }
@@ -2091,6 +2264,8 @@ function createPlayerCore(
             {
                 const clampedNext = clamp( prevTime + delta, 0, durationMs );
                 commitPlaybackTime( clampedNext, fireFrom, fwd );
+
+                if( stale()){ return scheduleFrame() }
 
                 if( fwd ? clampedNext >= durationMs : clampedNext <= 0 )
                 {
@@ -2101,7 +2276,16 @@ function createPlayerCore(
                         return;
                     }
 
+                    const preWrapGen = playbackGen;
                     seek( fwd ? 0 : durationMs );
+
+                    if( destroyed || !playing || playbackGen !== preWrapGen + 1 )
+                    {
+                        scheduleFrame();
+
+                        return;
+                    }
+
                     includeStartEdge = fwd ? currentTimeMs === 0 : currentTimeMs === durationMs;
                     lastFrameWall    = nowMs();
                 }
@@ -2115,15 +2299,19 @@ function createPlayerCore(
     {
         if( destroyed || playing ){ return }
 
+        let jumpedToFlawEdge = false;
+
         if( flawReel && flawWindows.length > 0 )
         {
             if( !findContainingFlawWindow( currentTimeMs ))
             {
                 seek( resolveInitialFlawReelTime( currentTimeMs ));
+                jumpedToFlawEdge = true;
             }
             else if( speed > 0 ? currentTimeMs >= edgeFlawMs( false ) : currentTimeMs <= edgeFlawMs( true ))
             {
                 seek( edgeFlawMs( speed > 0 ));
+                jumpedToFlawEdge = true;
             }
         }
         else if( speed > 0 ? currentTimeMs >= durationMs : currentTimeMs <= 0 )
@@ -2133,8 +2321,10 @@ function createPlayerCore(
 
         if( destroyed ){ return }
 
+        ++playbackGen;
         playing          = true;
-        includeStartEdge = speed >= 0 ? currentTimeMs === 0 : ( durationMs > 0 && currentTimeMs === durationMs );
+        includeStartEdge = jumpedToFlawEdge
+            || ( speed >= 0 ? currentTimeMs === 0 : ( durationMs > 0 && currentTimeMs === durationMs ));
         lastFrameWall    = nowMs();
         syncPauseAttr();
 
@@ -2156,6 +2346,7 @@ function createPlayerCore(
             return;
         }
 
+        ++playbackGen;
         speed = clampPlaybackSpeed( rate );
         cancelAllWaapiHandles();
 
@@ -2172,6 +2363,7 @@ function createPlayerCore(
     {
         if( destroyed ){ return }
 
+        ++playbackGen;
         flawReelTouched = true;
         flawReel        = Boolean( enabled );
 
@@ -2216,6 +2408,19 @@ function createPlayerCore(
         updateScale();
         updateControlsUI();
         callCb( onFullscreenChange, enabled );
+    };
+
+    const seekFromUserControl = ( ts: number ): void =>
+    {
+        pause();
+
+        if( flawReel && !findContainingFlawWindow( ts ))
+        {
+            flawReel        = false;
+            flawReelTouched = true;
+        }
+
+        seek( ts );
     };
 
     const rebuildStateFolderAndPins = (): void =>
@@ -2330,17 +2535,10 @@ function createPlayerCore(
                 const marker = mkBtn( '', ( e ) =>
                 {
                     e.stopPropagation();
-                    pause();
-
-                    if( flawReel && !findContainingFlawWindow( timestamp ))
-                    {
-                        flawReel        = false;
-                        flawReelTouched = true;
-                    }
-
-                    seek( timestamp );
+                    seekFromUserControl( timestamp );
                 }, `p0 p${tier}` );
                 marker.title        = title;
+                setAttr( marker, 'aria-label', title );
                 marker.style.left   = `${clamp(( timestamp / denom ) * 100, 0, 100 )}%`;
                 marker.style.zIndex = String( tier );
                 setAttr( marker, 'data-pin-kind', kind );
@@ -2362,7 +2560,7 @@ function createPlayerCore(
             else { hi = mid }
         }
 
-        return rootStyleTimeline[ lo - 1 ]?.[ 1 ] ?? '';
+        return rootStyleTimeline[ lo - 1 ]?.[ 2 ] ?? '';
     };
 
     const syncRootStyleRule = ( timeMs: number ): void =>
@@ -2394,7 +2592,7 @@ function createPlayerCore(
             `:where(${stageSel} ${sel}:not([data-hover-style-id][data-replay-hover="true"]))`;
         const pushRule        = ( sel: string, rec: VisualStyleRecord | undefined ): void =>
         {
-            const decls = rec ? styleRecordToDeclarations( rec, assetBaseUrl, cssUrlOpts ) : '';
+            const decls = rec ? styleRecordToDeclarations( rec, assetBaseUrl, cssUrlOpts, scopedFontFamilies ) : '';
 
             if( decls ){ lines.push( `${sel}{${decls}}` ) }
         };
@@ -2446,6 +2644,11 @@ function createPlayerCore(
             pushRule( `${stageSel} [data-hover-style-id="${numId}"][data-replay-hover="true"]`, getEffectiveStyle( numId ));
         }
 
+        for( const entry of rootStyleTimeline )
+        {
+            entry[ 2 ] = styleRecordToDeclarations( entry[ 1 ], assetBaseUrl, cssUrlOpts, scopedFontFamilies );
+        }
+
         scopedSheetHead   = [ chromeCss, ...mergedFontRules ].join( '\n' );
         scopedSheetTail   = lines.join( '\n' );
         renderedRootDecls = null;
@@ -2467,13 +2670,20 @@ function createPlayerCore(
             if( typeof val === 'string' && val.length > 0 ){ rootStyle[ key ] = val }
         }
 
-        const rootDecls = styleRecordToDeclarations( rootStyle, assetBaseUrl, cssUrlOpts );
+        const rootDecls = styleRecordToDeclarations( rootStyle, assetBaseUrl, cssUrlOpts, scopedFontFamilies );
         let at          = rootStyleTimeline.length;
 
         while( at > 0 && rootStyleTimeline[ at - 1 ]![ 0 ] > timeMs ){ at-- }
 
-        if( rootStyleTimeline[ at - 1 ]?.[ 0 ] === timeMs ){ rootStyleTimeline[ at - 1 ]![ 1 ] = rootDecls }
-        else { rootStyleTimeline.splice( at, 0, [ timeMs, rootDecls ]) }
+        if( rootStyleTimeline[ at - 1 ]?.[ 0 ] === timeMs )
+        {
+            rootStyleTimeline[ at - 1 ]![ 1 ] = rootStyle;
+            rootStyleTimeline[ at - 1 ]![ 2 ] = rootDecls;
+        }
+        else
+        {
+            rootStyleTimeline.splice( at, 0, [ timeMs, rootStyle, rootDecls ]);
+        }
     };
 
     const mergeDecodedFrame = ( chunk: DecodedReplayFrame ): void =>
@@ -2489,7 +2699,7 @@ function createPlayerCore(
             const rebaseShift = baseSessionOffsetMs - rawOffset;
             mergedEvents      = mergedEvents.map(( ev ) => shiftReplayEvent( ev, rebaseShift ));
 
-            if( durationMs > 0 ){ durationMs += rebaseShift }
+            if( durationMs > 0 || mergedEvents.length > 0 ){ durationMs += rebaseShift }
 
             if( currentTimeMs > 0 ){ currentTimeMs += rebaseShift }
 
@@ -2529,7 +2739,12 @@ function createPlayerCore(
                 const beforeFonts = mergedFontRules.size;
                 const cleanFonts  = sanitizeFontFaceCss( ev.fonts, { baseHref : assetBaseUrl, allowRelative : allowRelUrl });
 
-                for( const rule of cleanFonts.split( /(?=@font-face\{)/ )){ rule && mergedFontRules.add( rule ) }
+                for( const rule of cleanFonts.split( /(?=@font-face\{)/ ))
+                {
+                    const scoped = rule ? scopeFontFaceRule( rule ) : '';
+
+                    if( scoped ){ mergedFontRules.add( scoped ) }
+                }
 
                 if( mergedFontRules.size !== beforeFonts ){ stylesDirty = true }
             }
@@ -2572,20 +2787,17 @@ function createPlayerCore(
         if( destroyed ){ return }
 
         const wasFullscreen = !initLoad && isFullscreen;
+        ++playbackGen;
         pause();
         resetReplayDecodeContext( decodeContext );
         resetStageAndTimeline( true );
 
-        const sorted = sortReplayFrameBatch( frames );
+        const sorted     = sortReplayFrameBatch( frames );
+        const firstFrame = sorted[ 0 ];
 
-        if( sorted.length === 1 )
+        if( firstFrame && firstFrame.fn !== undefined && firstFrame.fn > 1 && firstFrame.sb === undefined )
         {
-            const onlyFrame = sorted[ 0 ]!;
-
-            if( onlyFrame.fn !== undefined && onlyFrame.fn > 1 && onlyFrame.sb === undefined )
-            {
-                decodeContext.nextExpectedFrameNumber = onlyFrame.fn;
-            }
+            decodeContext.nextExpectedFrameNumber = firstFrame.fn;
         }
 
         for( const frame of sorted ){ ingestFrameEnvelope( frame ) }
@@ -2628,6 +2840,42 @@ function createPlayerCore(
         if( !destroyed && e.key === 'Escape' && isFullscreen ){ setFullscreen( false ) }
     };
 
+    const onPlayerKeyDown = ( e: KeyboardEvent ): void =>
+    {
+        if( destroyed || e.ctrlKey || e.metaKey || e.altKey ){ return }
+
+        const target  = e.target as HTMLElement | null;
+        const tag     = target ? low( target.tagName ) : '';
+        const isSpace = e.key === ' ' || e.code === 'Space';
+        const isRange = tag === 'input' && ( target as HTMLInputElement ).type === 'range';
+
+        if(( tag === 'input' || tag === 'select' || tag === 'textarea' ) && !( isRange && isSpace )){ return }
+
+        if( isSpace && tag !== 'button' )
+        {
+            e.preventDefault();
+
+            if( playing ){ pause() }
+            else { play() }
+        }
+        else if( e.key === 'ArrowLeft' || e.key === 'ArrowRight' )
+        {
+            e.preventDefault();
+            const step = e.shiftKey ? 5000 : 1000;
+            seek( currentTimeMs + ( e.key === 'ArrowRight' ? step : -step ));
+        }
+        else if( low( e.key ) === 'f' )
+        {
+            e.preventDefault();
+            setFullscreen( !isFullscreen );
+        }
+        else if( e.key === 'Escape' && isFullscreen )
+        {
+            e.preventDefault();
+            setFullscreen( false );
+        }
+    };
+
     const destroy = (): void =>
     {
         if( destroyed ){ return }
@@ -2639,10 +2887,13 @@ function createPlayerCore(
         isFullscreen     = false;
         pendingAsyncOps  = 0;
         ++ingestEpoch;
+        ++playbackGen;
 
         stopRaf();
         cancelAllWaapiHandles();
         clearClickRipples();
+        mergedFontRules.clear();
+        scopedFontFamilies.clear();
         syncHeadFonts();
 
         if( wasPlaying ){ callCb( onStateChange, false ) }
@@ -2650,12 +2901,19 @@ function createPlayerCore(
         if( wasFs ){ callCb( onFullscreenChange, false ) }
 
         window.removeEventListener( 'keydown', onKeyDown );
+        playerRootEl.removeEventListener( 'keydown', onPlayerKeyDown );
         resizeObserver?.disconnect();
         resizeObserver = null;
 
         clearStageBoxes();
         shadowRoot.replaceChildren();
-        container.replaceChildren();
+        hostEl.remove();
+
+        if( didSetIgnore )
+        {
+            if( prevIgnoreAttr === null ){ container.removeAttribute( 'data-replay-ignore' ) }
+            else { setAttr( container, 'data-replay-ignore', prevIgnoreAttr ) }
+        }
     };
 
     const enqueueBinaryOperation = (
@@ -2714,8 +2972,9 @@ function createPlayerCore(
             }
         });
 
-        ingestChain  = opPromise.catch(() => undefined );
-        readyPromise = opPromise;
+        ingestChain = opPromise.catch(() => undefined );
+
+        if( isReset ){ readyPromise = opPromise }
 
         return opPromise;
     };
@@ -2785,7 +3044,13 @@ function createPlayerCore(
             const parsedFrames = parseSyncFrames( items );
 
             if( pendingAsyncOps === 0 ){ applyAppendedFrames( parsedFrames ) }
-            else { void enqueueBinaryOperation( parsedFrames, ingestEpoch, false, false, false ).catch(() => undefined ) }
+            else
+            {
+                void enqueueBinaryOperation( parsedFrames, ingestEpoch, false, false, false ).catch(( err ) =>
+                {
+                    if( err !== constructorError ){ throw err }
+                });
+            }
 
             return;
         }
@@ -2793,8 +3058,7 @@ function createPlayerCore(
         return enqueueBinaryOperation( items, ingestEpoch, false, false, false );
     };
 
-    container.setAttribute( 'data-replay-ignore', 'true' );
-    container.replaceChildren();
+    if( didSetIgnore ){ setAttr( container, 'data-replay-ignore', 'true' ) }
 
     const cursorSvg  = document.createElementNS( SVG_NS, 'svg' );
     const cursorPath = document.createElementNS( SVG_NS, 'path' );
@@ -2815,11 +3079,13 @@ function createPlayerCore(
     {
         const bar          = mkEl( 'footer' );
         const timelineWrap = mkEl( 'div', { class : 'c5' });
-        scrubberEl         = mkEl( 'input', { type : 'range', min : '0', max : '1', value : '0' });
-        scrubberEl.addEventListener( 'input', () =>
+        scrubberEl         = mkEl( 'input', { type : 'range', min : '0', max : '1', value : '0', 'aria-label' : 'Seek timeline' });
+        scrubberEl.addEventListener( 'input', () => seekFromUserControl( Number( scrubberEl!.value )));
+        scrubberEl.addEventListener( 'change', () =>
         {
-            pause();
-            seek( Number( scrubberEl!.value ));
+            const ts = Number( scrubberEl!.value );
+
+            if( ts !== round( currentTimeMs ) || ( flawReel && !findContainingFlawWindow( ts ))){ seekFromUserControl( ts ) }
         });
 
         timelinePinsHostEl = mkEl( 'div', { class : 'c1' });
@@ -2844,7 +3110,7 @@ function createPlayerCore(
 
         const rightGroup = mkEl( 'div', { class : 'c6' });
         scaleBtnEl       = mkBtn( '', () => setScaleMode( scaleMode === 'fit' ? 'actual' : 'fit' ));
-        speedSelectEl    = mkEl( 'select' );
+        speedSelectEl    = mkEl( 'select', { 'aria-label' : 'Playback speed' });
 
         for( const rate of SPEED_OPTIONS )
         {
@@ -2892,6 +3158,7 @@ function createPlayerCore(
         resizeObserver.observe( stageFrameEl );
     }
 
+    playerRootEl.addEventListener( 'keydown', onPlayerKeyDown );
     window.addEventListener( 'keydown', onKeyDown );
     void runResetLoad( recording, Boolean( options.autoPlay ), true );
 

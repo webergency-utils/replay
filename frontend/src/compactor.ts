@@ -1511,8 +1511,18 @@ export function createCompactorKernel( seed?: CompactorKernelSnapshot | null ): 
     {
         const existingTrans = activeTransitions.get( item.targetId );
 
-        if( existingTrans != null && item.timestamp >= existingTrans[ 4 ])
+        if( existingTrans != null )
         {
+            if( item.timestamp < existingTrans[ 4 ])
+            {
+                if( item.timestamp >= existingTrans[ 2 ])
+                {
+                    updateMinSeq( existingTrans, batchSeq );
+                }
+
+                return;
+            }
+
             activeTransitions.delete( item.targetId );
             finalizeActiveTransition( existingTrans, out, undefined, false );
         }

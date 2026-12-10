@@ -69,6 +69,7 @@ export type VisualBox
             scrollLeft      ? : number
             scrollTop       ? : number
             fixed           ? : boolean
+            inline          ? : boolean
             text            ? : string
             value           ? : string
             placeholder     ? : string

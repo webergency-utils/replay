@@ -75,6 +75,7 @@ import
     maskText,
     maskValue,
     projectUntransformedBoxGeometry,
+    readCombinedTransform,
     readComputed,
     readViewportSize,
     readWindowScroll,
@@ -172,6 +173,8 @@ const HOVER_DIRTY_CAP   = 48;
 const CSS_UI_DIRTY_LIMIT = 64;
 const CSS_UI_DIRTY_DEPTH = 4;
 const MICRO_ADD_CAP     = 8;
+const OBSERVED_WEAKREF_COMPACT_THRESHOLD = 4096;
+const PSEUDO_KINDS      = [ 'before', 'marker', 'after' ] as const;
 const tagOfEl            = ( el: Element ): string => el.tagName.toLowerCase();
 const ACTION_KEYS       = /* @__PURE__ */ new Set([ 'Escape', 'Enter', ' ', 'Spacebar' ]);
 const ERROR_NAME_RE     = /^([A-Za-z_$][\w$]*(?:Error|Exception)|Error):\s+/;
@@ -211,6 +214,9 @@ const WAAPI_META_KEYS = new Set([ 'offset', 'computedOffset', 'easing', 'composi
 const WAAPI_PROP_MAP: Record<string, keyof CompactorKeyframeProps> =
 {
     transform       : 'transform',
+    translate       : 'transform',
+    rotate          : 'transform',
+    scale           : 'transform',
     opacity         : 'opacity',
     backgroundColor : 'bg',
     bg              : 'bg',
@@ -274,6 +280,18 @@ function deleteFromCols<K>( cols: ReadonlyArray<{ delete : ( key: K ) => unknown
     for( const c of cols ){ c.delete( key ) }
 }
 
+function findLast<T, S extends T>( list: readonly T[], pred: ( item: T ) => item is S ): S | undefined
+{
+    for( let i = list.length - 1; i >= 0; i-- )
+    {
+        const item = list[ i ]!;
+
+        if( pred( item )){ return item }
+    }
+
+    return undefined;
+}
+
 function makePatch(
     timestamp: number,
     upserts: VisualBox[] = [],
@@ -299,7 +317,7 @@ function hasVisualChange( prev: VisualBox, next: VisualBox ): boolean
 {
     for( const k of [
         ...BOX_STR_KEYS,
-        ...( 'styleId hoverStyleId checked disabled fixed clip scrollable interactive'.split( ' ' ))
+        ...( 'styleId hoverStyleId checked disabled fixed inline clip scrollable interactive'.split( ' ' ))
     ] as ReadonlyArray<keyof VisualBox> )
     {
         if( prev[ k ] !== next[ k ]){ return true }
@@ -449,6 +467,8 @@ function tryExtractWaapiLoopSpec( el: Element, targetId: number, timestamp: numb
                         ? max( 0, min( 1, rawOff ))
                         : i / ( rawKfs.length - 1 );
                     const kf: ReplayAnimationKeyframe = { offset : rev ? 1 - baseOff : baseOff };
+                    const tfParts: Record<string, string> = {};
+                    let hasTfPart = false;
                     let propCount = 0;
 
                     for( const k of objKeys( raw ))
@@ -485,6 +505,11 @@ function tryExtractWaapiLoopSpec( el: Element, targetId: number, timestamp: numb
 
                             ( kf as unknown as Record<string, unknown> )[ mapped ] = +px[ 1 ]!;
                         }
+                        else if( mapped === 'transform' )
+                        {
+                            tfParts[ k ] = strVal;
+                            hasTfPart    = true;
+                        }
                         else
                         {
                             ( kf as unknown as Record<string, unknown> )[ mapped ] = strVal;
@@ -494,6 +519,11 @@ function tryExtractWaapiLoopSpec( el: Element, targetId: number, timestamp: numb
                     }
 
                     if( unsupported ){ break }
+
+                    if( hasTfPart )
+                    {
+                        kf.transform = readCombinedTransform( tfParts as unknown as CSSStyleDeclaration );
+                    }
 
                     if( !kfEasing && typeof raw.easing === 'string' )
                     {
@@ -604,7 +634,12 @@ function initRecorder(
     const viewportMarginXPx        = resolveHorizontalViewportMarginPx( explicitViewportMarginPx );
 
     const rawRing           = ringBufferMs ?? ( rawMaxDur !== undefined && rawMaxDur >= 0 ? rawMaxDur : DEFAULT_RING_BUFFER_MS );
-    const root              = options.root || document.body;
+    let root: HTMLElement | null = options.root || document.body || document.documentElement || null;
+    const refreshRoot       = (): void =>
+    {
+        if( !options.root && document.body && root !== document.body ){ root = document.body }
+        else if( !root ){ root = options.root || document.body || document.documentElement || null }
+    };
     const ignoreSelector    = options.ignoreSelector || '[data-replay-ignore]';
     const mode              = options.mode ?? ( ringBufferMs && ringBufferMs > 0 ? MODE_RING : MODE_CONT );
     const maxDurationMs     = rawMaxDur && rawMaxDur > 0 ? rawMaxDur : 0;
@@ -639,6 +674,7 @@ function initRecorder(
     const hiddenMotionEls        = new Set<Element>();
     const sameTurnTimers         = new Set<ReturnType<typeof setTimeout>>();
     let observedWeakRefs: Array<WeakRef<Element>> = [];
+    let nextWeakRefCompactAt = OBSERVED_WEAKREF_COMPACT_THRESHOLD;
     const dirtyEls               = new Set<Element>();
     const dirtyStyleEls          = new Set<Element>();
     const mutationStyleEls       = new Set<Element>();
@@ -699,6 +735,7 @@ function initRecorder(
     let settledSx!: number;
     let settledSy!: number;
     let settledBg!: string;
+    let lastPageBg!: string;
     let settledFonts!: string;
     let lastFontCss!: string;
     let settledDom!: number;
@@ -872,7 +909,16 @@ function initRecorder(
         {
             observedEls.add( el );
 
-            if( typeof WeakRef === 'function' ){ observedWeakRefs.push( new WeakRef( el )) }
+            if( typeof WeakRef === 'function' )
+            {
+                observedWeakRefs.push( new WeakRef( el ));
+
+                if( observedWeakRefs.length > nextWeakRefCompactAt )
+                {
+                    observedWeakRefs     = observedWeakRefs.filter(( ref ) => Boolean( ref.deref()));
+                    nextWeakRefCompactAt = max( OBSERVED_WEAKREF_COMPACT_THRESHOLD, observedWeakRefs.length * 2 );
+                }
+            }
 
             intersectionObserver.observe( el );
         }
@@ -970,8 +1016,10 @@ function initRecorder(
         el.tagName.toLowerCase() === 'input'
         && ( isPasswordType( el.getAttribute( 'type' )) || isPasswordType(( el as HTMLInputElement ).type ));
 
-    const markPasswordInputsInSubtree = ( el: Element ): void =>
+    const markPasswordInputsInSubtree = ( el: Element | null ): void =>
     {
+        if( !el ){ return }
+
         for( const inp of [ el, ...( el.firstElementChild ? fromIter( el.getElementsByTagName( 'input' )) : []) ])
         {
             if( isPasswordInput( inp )){ scanOpts.everPasswordNodeIds?.add( getNodeId( inp )) }
@@ -1038,7 +1086,7 @@ function initRecorder(
 
                 for( const list of lists )
                 {
-                    const hit = list.findLast( isTargetFlaw );
+                    const hit = findLast( list, isTargetFlaw );
 
                     if( hit ){ hit.clickCount = event.clickCount }
                 }
@@ -1068,7 +1116,7 @@ function initRecorder(
                     {
                         for( const list of lists )
                         {
-                            const hit = list.findLast( isCarry );
+                            const hit = findLast( list, isCarry );
 
                             if( hit ){ hit.clickCount = event.clickCount }
                         }
@@ -1115,10 +1163,11 @@ function initRecorder(
         settledAnims     = [];
         events           = [];
         pendingChunk     = [];
-        lastHoveredIds   = [];
-        observedWeakRefs = [];
+        lastHoveredIds       = [];
+        observedWeakRefs     = [];
+        nextWeakRefCompactAt = OBSERVED_WEAKREF_COMPACT_THRESHOLD;
         settledSnapCache = cachedStyles = null;
-        settledBg        = settledFonts = lastFontCss = '';
+        settledBg        = lastPageBg = settledFonts = lastFontCss = '';
         rootStyle        = rootProbe = undefined;
         rootStyleHistory = [];
         rageBurst        = null;
@@ -1172,7 +1221,7 @@ function initRecorder(
 
         scanOpts.nowMs             = startedAt;
         scanOpts.baselineRootStyle = undefined;
-        scanCtx                    = createIncrementalScanContext( root, scanOpts );
+        scanCtx                    = createIncrementalScanContext( root as HTMLElement, scanOpts );
     };
 
     resetSessionVars();
@@ -1423,10 +1472,10 @@ function initRecorder(
     };
 
     const inRoot = ( el: Element | null | undefined ): el is Element =>
-        Boolean( el && root.contains( el ) && !isIgnored( el ));
+        Boolean( el && root && root.contains( el ) && !isIgnored( el ));
 
     const isConnectedInRoot = ( el: Element | null | undefined ): el is Element =>
-        Boolean( el && el.isConnected && root.contains( el ));
+        Boolean( el && el.isConnected && root && root.contains( el ));
 
     // A style is droppable only once a later change already covers the oldest timestamp a future frame can ask for
     const oldestRootStyleQuery = (): number =>
@@ -1592,8 +1641,40 @@ function initRecorder(
         deleteFromCols([ hiddenIds, ancHiddenIds, dormantIds ], boxId );
     };
 
-    const evictKnownBox = ( boxId: number ): void =>
+    const evictKnownBox = ( boxId: number, removedOut?: number[]): void =>
     {
+        const pseudoHost = scanCtx.pseudoHostById.get( boxId );
+
+        if( pseudoHost !== undefined )
+        {
+            scanCtx.pseudoHostById.delete( boxId );
+
+            for( const which of PSEUDO_KINDS )
+            {
+                const key = `${pseudoHost}:${which}`;
+
+                if( scanCtx.pseudoIdByKey.get( key ) === boxId ){ scanCtx.pseudoIdByKey.delete( key ) }
+            }
+        }
+        else
+        {
+            for( const which of PSEUDO_KINDS )
+            {
+                const key = `${boxId}:${which}`;
+                const pid = scanCtx.pseudoIdByKey.get( key );
+
+                if( pid !== undefined )
+                {
+                    scanCtx.pseudoIdByKey.delete( key );
+                    scanCtx.pseudoHostById.delete( pid );
+
+                    if( removedOut && knownBoxes.has( pid )){ removedOut.push( pid ) }
+
+                    evictKnownBox( pid );
+                }
+            }
+        }
+
         const el = knownElements.get( boxId );
 
         if( el )
@@ -1648,8 +1729,9 @@ function initRecorder(
         ], boxId );
     };
 
-    const transitionBoxToDormant = ( boxId: number, removals: number[]): void =>
+    const transitionBoxToDormant = ( boxId: number, removals: number[]): boolean =>
     {
+        let needsReparent = false;
         deleteFromCols([ visibleIds, hiddenIds, ancHiddenIds ], boxId );
 
         if( !dormantIds.has( boxId ))
@@ -1667,29 +1749,48 @@ function initRecorder(
 
                 if( el ){ deleteFromCols([ hydratedEls, scanCtx.visitedElements ], el ) }
 
-                evictKnownBox( id );
+                evictKnownBox( id, removals );
                 removals.push( id );
 
-                for( const [ cid, cbox ] of fromIter( knownBoxes ))
+                const evictQueue = [ id ];
+
+                for( let qi = 0; qi < evictQueue.length; qi++ )
                 {
-                    if( cbox.parentId !== id ){ continue }
+                    const parentId = evictQueue[ qi ]!;
 
-                    const cel = knownElements.get( cid );
-
-                    if( cel ){ deleteFromCols([ hydratedEls, scanCtx.visitedElements ], cel ) }
-
-                    if( dormantIds.has( cid ))
+                    for( const [ cid, cbox ] of fromIter( knownBoxes ))
                     {
-                        evictKnownBox( cid );
-                        removals.push( cid );
-                    }
-                    else if( cel && isConnectedInRoot( cel ))
-                    {
-                        dirtyEls.add( cel );
+                        if( cbox.parentId !== parentId ){ continue }
+
+                        if( scanCtx.pseudoHostById.has( cid ))
+                        {
+                            evictKnownBox( cid );
+                            removals.push( cid );
+
+                            continue;
+                        }
+
+                        const cel = knownElements.get( cid );
+
+                        if( cel ){ deleteFromCols([ hydratedEls, scanCtx.visitedElements ], cel ) }
+
+                        if( dormantIds.has( cid ))
+                        {
+                            evictKnownBox( cid, removals );
+                            removals.push( cid );
+                            evictQueue.push( cid );
+                        }
+                        else if( cel && isConnectedInRoot( cel ))
+                        {
+                            dirtyEls.add( cel );
+                            needsReparent = true;
+                        }
                     }
                 }
             }
         }
+
+        return needsReparent;
     };
 
     const reconcileUnscannedBox = (
@@ -1716,7 +1817,7 @@ function initRecorder(
         if( !isConnectedInRoot( el ) || ( isInc && isIgnored( el )))
         {
             finalizeMotionBeforeRemoval( prevId, nowTs, el );
-            evictKnownBox( prevId );
+            evictKnownBox( prevId, removals );
             removals.push( prevId );
 
             return;
@@ -1798,7 +1899,7 @@ function initRecorder(
             if( zeroSz || inLead )
             {
                 deleteFromCols([ hydratedEls, scanCtx.visitedElements ], el );
-                evictKnownBox( prevId );
+                evictKnownBox( prevId, removals );
                 removals.push( prevId );
 
                 return;
@@ -1903,13 +2004,22 @@ function initRecorder(
         const shownIds: number[]                = [];
         const scrollResets: ReplayScrollEvent[] = [];
 
-        const hidCache = new Map<Element, boolean>();
+        const hidCache       = new Map<Element, boolean>();
+        const shiftedParents = new Set<number | null>();
 
         for( const prevId of removedSet )
         {
-            if( knownBoxes.has( prevId ))
+            const prev = knownBoxes.get( prevId );
+
+            if( prev )
             {
+                const beforeCount = removals.length + hidOut.length;
                 reconcileUnscannedBox( prevId, nowTs, hidCache, removals, hidOut, rectsById.get( prevId ));
+
+                if( removals.length + hidOut.length > beforeCount && !prev.fixed && !prev.inline && ( prev.w > 0 || prev.h > 0 ))
+                {
+                    shiftedParents.add( prev.parentId ?? null );
+                }
             }
         }
 
@@ -1978,9 +2088,17 @@ function initRecorder(
                 !isFocusDiff( prev.styleId, box.styleId )
             )
             {
-                delete box.hoverStyleId;
-                hoverCleanEls.delete( el );
-                pendingHover.add( el );
+                if( realMut || ( !safeMatches( el, ':hover' ) && !hasRunTrans( el )))
+                {
+                    delete box.hoverStyleId;
+                    hoverCleanEls.delete( el );
+                    pendingHover.add( el );
+                }
+                else
+                {
+                    box.styleId      = prev.styleId;
+                    box.hoverStyleId = prev.hoverStyleId;
+                }
             }
             else
             {
@@ -2010,6 +2128,11 @@ function initRecorder(
                 mountedNew = true;
 
                 if( suppressHover && el && safeMatches( el, ':hover' )){ scrollHoverFirstIds.add( box.id ) }
+
+                if( !box.fixed && !box.inline && ( box.w > 0 || box.h > 0 ) && ( realMut || hadChild || Boolean( el && mutatedNodes.has( el ))))
+                {
+                    shiftedParents.add( box.parentId ?? null );
+                }
 
                 upserts.push( box );
 
@@ -2046,6 +2169,11 @@ function initRecorder(
             const visChg  = hasVisualChange( prev, box ) || leftOldParent( prev, box, el );
             const geomChg = hasGeomChange( prev, box, hadChild );
 
+            if( !box.fixed && !box.inline && ( wasHid || prev.w !== box.w || prev.h !== box.h ))
+            {
+                shiftedParents.add( box.parentId ?? null );
+            }
+
             // Also with an upsert: the lookahead trim only treats explicit show/hide ids as visibility barriers
             if( wasHid ){ shownIds.push( box.id ) }
 
@@ -2061,6 +2189,56 @@ function initRecorder(
                 if( geomChg ){ moves.push( buildMove( box )) }
 
                 if( wasHid || wasAnc || geomChg ){ saveKnownBox( box, nowTs, false ) }
+            }
+        }
+
+        if( shiftedParents.size > 0 && !suppressReads )
+        {
+            const seen = new Set<number>();
+            const remeasure = ( cid: number ): boolean =>
+            {
+                if( seen.has( cid ) || upsertsById.has( cid ) || removedSet.has( cid ) || !visibleIds.has( cid ) || inFlightMotion.has( cid )){ return false }
+
+                seen.add( cid );
+                const cel   = knownElements.get( cid );
+                const cprev = knownBoxes.get( cid );
+                const ccomp = cel && cprev && isConnectedInRoot( cel ) && !cprev.fixed && !cprev.inline ? getComp( cel ) : null;
+
+                if( !cprev || !cel || !ccomp || !isVisibleComputed( ccomp )){ return false }
+
+                let g: BoxRect;
+
+                try
+                {
+                    g = measureUntransformedBoxGeometry( cel, ccomp, cprev, cprev );
+                }
+                catch
+                {
+                    return false;
+                }
+
+                if( g.x === cprev.x && g.y === cprev.y && g.w === cprev.w && g.h === cprev.h ){ return false }
+
+                const moved = { ...cprev, ...g };
+                saveKnownBox( moved, nowTs );
+                moves.push( buildMove( moved ));
+
+                return g.w !== cprev.w || g.h !== cprev.h;
+            };
+
+            for( const pk of fromIter( shiftedParents ))
+            {
+                for( let cur = pk; cur !== null && remeasure( cur ); )
+                {
+                    const nextKey = knownBoxes.get( cur )?.parentId ?? null;
+                    shiftedParents.add( nextKey );
+                    cur = nextKey;
+                }
+            }
+
+            for( const pk of shiftedParents )
+            {
+                for( const cid of scanCtx.retainedChildIdsByParentId.get( pk ) ?? []){ remeasure( cid ) }
             }
         }
 
@@ -2177,6 +2355,11 @@ function initRecorder(
                     addHoveredId( id );
 
                     if( knownBox.hoverStyleId === undefined ){ pendingHover.add( target ) }
+                }
+                else if( !suppressHover && safeMatches( target, ':hover' ) && knownBox.hoverStyleId === undefined )
+                {
+                    hoverCleanEls.delete( target );
+                    pendingHover.add( target );
                 }
 
                 const [ baseFull, targFull, dirty ] = diffKnownMotion( target, knownBox );
@@ -2416,7 +2599,10 @@ function initRecorder(
 
                 if( sampled === prev.styleId )
                 {
-                    if( !isRec && !pHover ){ hoverCleanEls.add( el ) }
+                    if( !isRec && !pHover && !inFlightMotion.has( id ) && !activeTransitions.has( id ) && !hasRunTrans( el ))
+                    {
+                        hoverCleanEls.add( el );
+                    }
 
                     continue;
                 }
@@ -2549,7 +2735,7 @@ function initRecorder(
                 }
 
                 const rest   = resolveStyle( knownBox.styleId );
-                const curTf  = normTf( comp.transform );
+                const curTf  = normTf( readCombinedTransform( comp ));
                 const curOp  = comp.opacity || '1';
                 const refTf  = entry[ 4 ] ?? normTf( rest?.transform );
                 const refOp  = entry[ 5 ] ?? ( rest?.opacity ?? '1' );
@@ -2651,7 +2837,7 @@ function initRecorder(
         drainPendingObservers( true );
         drainLeadQueues( nowTs );
 
-        if( rootStyleDirty || dirtyEls.has( root ) || dirtyEls.has( document.documentElement ) || dirtyEls.has( document.body ))
+        if( rootStyleDirty || ( root && dirtyEls.has( root )) || dirtyEls.has( document.documentElement ) || ( document.body && dirtyEls.has( document.body )))
         {
             rootStyleDirty = false;
 
@@ -2670,8 +2856,12 @@ function initRecorder(
         if( forceSweep || needsSweep )
         {
             needsSweep = false;
-            dirtyEls.add( root );
-            scanCtx.pendingExpandElements.add( root );
+
+            if( root )
+            {
+                dirtyEls.add( root );
+                scanCtx.pendingExpandElements.add( root );
+            }
 
             for( const el of knownElements.values())
             {
@@ -2766,7 +2956,7 @@ function initRecorder(
 
             drainPendingObservers( false );
 
-            const seeds = new Set( microTargets.size > 0 ? microTargets : [ root ]);
+            const seeds = new Set<Element>( microTargets.size > 0 ? microTargets : ( root ? [ root ] : []));
             const fOnly = microFocusOnly;
             clearMicro();
 
@@ -2889,16 +3079,25 @@ function initRecorder(
         }
     };
 
+    let lastRootSize: [ number, number ] | null = null;
+
     const setupResizeObserver = (): void =>
     {
         resizeObserver = null;
         resizeObserved = new WeakSet();
+        lastRootSize   = null;
 
         if( typeof ResizeObserver === 'function' )
         {
             try
             {
                 resizeObserver = new ResizeObserver( handleResizeEntries );
+
+                if( root )
+                {
+                    resizeObserved.add( root );
+                    resizeObserver.observe( root );
+                }
             }
             catch
             {
@@ -2932,6 +3131,26 @@ function initRecorder(
             const size = entry.borderBoxSize?.[ 0 ];
             const w    = size ? size.inlineSize : entry.contentRect?.width;
             const h    = size ? size.blockSize : entry.contentRect?.height;
+
+            if( !kb && el === root )
+            {
+                const prev = lastRootSize;
+                w !== undefined && h !== undefined && ( lastRootSize = [ w, h ]);
+
+                if( prev && w !== undefined && h !== undefined && ( abs( prev[ 0 ] - w ) > 1 || abs( prev[ 1 ] - h ) > 1 ))
+                {
+                    for( const sid of scanCtx.retainedChildIdsByParentId.get( null ) ?? [])
+                    {
+                        const sEl = visibleIds.has( sid ) ? knownElements.get( sid ) : undefined;
+
+                        if( sEl ){ dirtyEls.add( sEl ) }
+                    }
+
+                    schedule = true;
+                }
+
+                continue;
+            }
 
             if( kb && w !== undefined && h !== undefined && abs( kb.w - w ) <= 1 && abs( kb.h - h ) <= 1 ){ continue }
 
@@ -3120,7 +3339,8 @@ function initRecorder(
 
                     visibleIds.delete( id );
                     const evicted: number[] = [];
-                    transitionBoxToDormant( id, evicted );
+
+                    if( transitionBoxToDormant( id, evicted )){ schedule = true }
 
                     if( evicted.length > 0 ){ pushEvent( makePatch( now(), [], [], evicted )) }
                 }
@@ -3302,7 +3522,7 @@ function initRecorder(
                     rec.type === 'attributes'
                     && isTargetEl
                     && targetEl
-                    && root.contains( targetEl )
+                    && root?.contains( targetEl )
                     && (
                         scanCtx.visitedElements.has( targetEl )
                         || ( nodeToId.get( targetEl ) !== undefined && knownBoxes.has( nodeToId.get( targetEl )! ))
@@ -3329,7 +3549,7 @@ function initRecorder(
                 dirty = true;
             }
 
-            const targetInRoot = Boolean( targetEl && root.contains( targetEl ));
+            const targetInRoot = Boolean( targetEl && root?.contains( targetEl ));
             const dirtyTarget  = (): void =>
             {
                 if( targetInRoot && targetEl )
@@ -3598,13 +3818,14 @@ function initRecorder(
 
     const extractElementFullMotionProps = ( el: Element, refBox: VisualBox ): CompactorKeyframeProps =>
     {
-        const comp = getComp( el );
-        const st   = ( el as HTMLElement ).style;
-        const fb   = { x : refBox.x, y : refBox.y, w : refBox.w, h : refBox.h };
+        const comp   = getComp( el );
+        const st     = ( el as HTMLElement ).style;
+        const fb     = { x : refBox.x, y : refBox.y, w : refBox.w, h : refBox.h };
+        const compTf = readCombinedTransform( comp );
 
         return makeFullMotionProps(
             comp?.opacity || st?.opacity || '1',
-            normTf( comp?.transform || st?.transform ),
+            normTf( compTf !== 'none' ? compTf : readCombinedTransform( st )),
             comp && el.isConnected ? measureUntransformedBoxGeometry( el, comp, refBox, fb ) : fb,
             comp?.backgroundColor || st?.backgroundColor,
             comp?.color || st?.color
@@ -3616,6 +3837,14 @@ function initRecorder(
 
     const isElHovered = ( el: Element, box?: VisualBox ): boolean =>
         safeMatches( el, ':hover' ) || isParentHovered( box );
+
+    const hasRunTrans = ( el: Element ): boolean =>
+    {
+        let hit = false;
+        eachRunningTransitionKeyframes( el, () => { hit = true });
+
+        return hit;
+    };
 
     const addHoveredId = ( id: number ): void =>
     {
@@ -3665,7 +3894,9 @@ function initRecorder(
 
                     if( rawK in WAAPI_PROP_MAP )
                     {
-                        ( dst as Record<string, unknown> )[ mapped ] = mapped === 'transform' ? normTf( raw ) : raw;
+                        ( dst as Record<string, unknown> )[ mapped ] = mapped === 'transform'
+                            ? normTf( rawK === 'transform' ? raw : readCombinedTransform({ [ rawK ] : raw } as unknown as CSSStyleDeclaration ))
+                            : raw;
                     }
                     else
                     {
@@ -4182,8 +4413,9 @@ function initRecorder(
             const prevObserved = observedEls;
             const prevRefs     = observedWeakRefs;
             intersectionObserver.disconnect();
-            observedEls      = new WeakSet();
-            observedWeakRefs = [];
+            observedEls          = new WeakSet();
+            observedWeakRefs     = [];
+            nextWeakRefCompactAt = OBSERVED_WEAKREF_COMPACT_THRESHOLD;
             setupIntersectionObserver();
 
             // Re-watch everything the old IO watched without walking the live DOM via querySelectorAll
@@ -4202,15 +4434,46 @@ function initRecorder(
 
         if( isUrlChange ){ flawDetector.notifyUrlChange() }
 
-        pushEvent({ type : T_RESIZE, timestamp : now(), ...readViewportSize() });
-        refreshViewportLeadMargin();
+        const vp = readViewportSize();
 
-        if( isUrlChange ){ scheduleMicroCheckpoint( root, false ) }
+        if( !isUrlChange || vp.viewportW !== scanOpts.viewportW || vp.viewportH !== scanOpts.viewportH )
+        {
+            scanOpts.viewportW = vp.viewportW;
+            scanOpts.viewportH = vp.viewportH;
+            pushEvent({ type : T_RESIZE, timestamp : now(), ...vp });
+            refreshViewportLeadMargin();
+        }
+
+        if( isUrlChange && root ){ scheduleMicroCheckpoint( root, false ) }
         else
         {
             markStylesheetInvalidated();
             scheduleIdleWork();
         }
+    };
+
+    const handleFontsLoadingDone = (): void =>
+    {
+        if( !isRecording ){ return }
+
+        const fonts = collectFontFaceCss({ baseHref : scanOpts.baseHref });
+
+        if( !fonts || fonts === lastFontCss ){ return }
+
+        lastFontCss = fonts;
+        pushEvent(
+        {
+            type            : T_SNAP,
+            timestamp       : now(),
+            ...readViewportSize(),
+            ...readWindowScroll(),
+            background      : lastPageBg || settledBg || '#ffffff',
+            boxes           : [],
+            totalDomNodes   : totalDomNodes,
+            skippedNodes    : skippedNodes,
+            preserveDormant : true,
+            fonts           : fonts
+        });
     };
 
     const scheduleHighPrioRingClip = (): void =>
@@ -4368,10 +4631,11 @@ function initRecorder(
 
                     if( unloadDict )
                     {
-                        pendingChunk = [];
-                        setConfirmed( unloadDict, fn );
-                        dict         = cloneSessionDictionaryState( unloadDict );
-                        nextFrame    = fn + 1;
+                        pendingChunk   = [];
+                        confirmedDict  = unloadDict;
+                        confirmedFrame = fn;
+                        dict           = cloneSessionDictionaryState( unloadDict );
+                        nextFrame      = fn + 1;
 
                         return;
                     }
@@ -4657,6 +4921,11 @@ function initRecorder(
                     ...batch
                 ];
             }
+        }
+
+        if( unconfirmed.length === 0 && confirmedDict.nextStringId > dict.nextStringId )
+        {
+            dict = cloneSessionDictionaryState( confirmedDict );
         }
 
         const fn     = nextFrame++;
@@ -5071,6 +5340,120 @@ function initRecorder(
             }
         }
 
+        const isStickyId = ( id: number ): boolean => stickyEls.has( knownElements.get( id )! );
+
+        if( ev?.type === T_PATCH && ev.moves.length > 0 && stickyEls.size > 0 && lookahead.length > 0 )
+        {
+            const aligned  = new Set<number>();
+            const inserts  = new Map<number, VisualGeometryUpdate[]>();
+            const gapMs    = scrollThrottleMs + DEFAULT_IDLE_CALLBACK_TIMEOUT_MS * 2;
+            const clampPos = ( p: number, n: number, ps: number, ns: number, cs: number ): number =>
+                abs(( p - ps ) - ( n - ns )) <= 1
+                    ? cs + n - ns
+                    : ( n > p ? max( p, min( n, cs + n - ns )) : ( n < p ? min( p, max( n, cs + p - ps )) : n ));
+
+            for( const m of ev.moves )
+            {
+                if( !isStickyId( m.id )){ continue }
+
+                let scrollTid: number | undefined;
+
+                for( let pid = m.parentId ?? knownBoxes.get( m.id )?.parentId, d = 0; pid !== undefined && d < 32; d++ )
+                {
+                    const pb = knownBoxes.get( pid );
+
+                    if( pb?.scrollable ){ scrollTid = pid; break }
+
+                    pid = pb?.parentId;
+                }
+
+                const sb = settledBoxesById.get( m.id );
+                let px   = sb?.x;
+                let py   = sb?.y;
+                let csx  = scrollTid === undefined ? settledSx : ( settledBoxesById.get( scrollTid )?.scrollLeft ?? 0 );
+                let csy  = scrollTid === undefined ? settledSy : ( settledBoxesById.get( scrollTid )?.scrollTop ?? 0 );
+                let psx  = csx;
+                let psy  = csy;
+                let scs: Array<[ number, ReplayScrollEvent ]> = [];
+
+                for( let i = 0; i < lookahead.length; i++ )
+                {
+                    const cur = lookahead[ i ]![ 0 ];
+
+                    if( cur.timestamp > ev.timestamp ){ break }
+
+                    if( cur.type === T_SCROLL && cur.targetId === scrollTid )
+                    {
+                        csx = cur.scrollX;
+                        csy = cur.scrollY;
+                        scs.push([ i, cur ]);
+                    }
+                    else if( cur.type === T_SNAP || cur.type === T_PATCH )
+                    {
+                        const up = ( cur.type === T_SNAP ? cur.boxes : cur.upserts ).find(( b ) => b.id === m.id );
+                        const mv = !up && cur.type === T_PATCH ? cur.moves.find(( b ) => b.id === m.id ) : undefined;
+
+                        if( up || mv )
+                        {
+                            px  = up ? up.x : ( mv!.x ?? px );
+                            py  = up ? up.y : ( mv!.y ?? py );
+                            psx = cur.type === T_SNAP && scrollTid === undefined ? cur.scrollX : csx;
+                            psy = cur.type === T_SNAP && scrollTid === undefined ? cur.scrollY : csy;
+                            scs = [];
+                        }
+                    }
+                    else if( BARRIER_TYPES.has( cur.type ))
+                    {
+                        scs = [];
+                    }
+                }
+
+                if( !scs.length ){ continue }
+
+                const [ lastIdx, lastSc ] = scs[ scs.length - 1 ]!;
+
+                if( ev.timestamp <= lastSc.timestamp || ev.timestamp - lastSc.timestamp > gapMs ){ continue }
+
+                aligned.add( m.id );
+                const add = ( sIdx: number, mv: VisualGeometryUpdate ): void =>
+                {
+                    const arr = inserts.get( sIdx );
+
+                    if( arr ){ arr.push( mv ) }
+                    else { inserts.set( sIdx, [ mv ]) }
+                };
+
+                if( scs.length > 1 && px !== undefined && py !== undefined )
+                {
+                    for( let k = 0; k < scs.length - 1; k++ )
+                    {
+                        const [ sIdx, sc ] = scs[ k ]!;
+                        add( sIdx, {
+                            ...m,
+                            ...( m.x !== undefined ? { x : clampPos( px, m.x, psx, lastSc.scrollX, sc.scrollX ) } : {}),
+                            ...( m.y !== undefined ? { y : clampPos( py, m.y, psy, lastSc.scrollY, sc.scrollY ) } : {})
+                        });
+                    }
+                }
+
+                add( lastIdx, { ...m });
+            }
+
+            if( aligned.size > 0 )
+            {
+                for( const [ sIdx, mvList ] of [ ...inserts ].sort(( a, b ) => b[ 0 ] - a[ 0 ]))
+                {
+                    lookahead.splice( sIdx + 1, 0, [ makePatch( lookahead[ sIdx ]![ 0 ].timestamp, [], mvList ) ]);
+                }
+
+                const keepMove = ( m: VisualGeometryUpdate ): boolean => !aligned.has( m.id );
+                const trimmed  = { ...ev, moves : ev.moves.filter( keepMove ) };
+                ev             = isEmptyPatch( trimmed ) ? null : trimmed;
+
+                if( ev && kf?.type === T_PATCH ){ kf = { ...kf, moves : kf.moves.filter( keepMove ) } }
+            }
+        }
+
         if( ev )
         {
             let idx = lookahead.length;
@@ -5129,7 +5512,22 @@ function initRecorder(
 
                     if( BARRIER_TYPES.has( prev.type )){ break }
 
-                    if(( prev.type === T_ANIM || prev.type === T_SCROLL ) && prev.targetId !== undefined )
+                    if( prev.type === T_SCROLL )
+                    {
+                        if( prev.targetId !== undefined ){ deleteFromCols([ upIds, mvById ], prev.targetId ) }
+
+                        if( stickyEls.size > 0 )
+                        {
+                            for( const sid of fromIter( mvById.keys()))
+                            {
+                                if( isStickyId( sid )){ mvById.delete( sid ) }
+                            }
+                        }
+
+                        continue;
+                    }
+
+                    if( prev.type === T_ANIM && prev.targetId !== undefined )
                     {
                         deleteFromCols([ upIds, mvById ], prev.targetId );
 
@@ -5675,6 +6073,10 @@ function initRecorder(
         const rootChanged     = Boolean( rootStyle ) && refreshRootStyle( nowTs );
 
         const geom            = refreshScanOptions();
+        refreshRoot();
+
+        if( root && scanCtx.root !== root ){ scanCtx.root = root }
+
         const scanned         = scanViewport( root, scanOpts, scanCtx );
 
         clearCols([ dirtyEls, dirtyStyleEls ]);
@@ -5715,7 +6117,7 @@ function initRecorder(
 
             for( const prevId of fromIter( knownBoxes.keys()))
             {
-                if( scanned.elementById.has( prevId ) || scanned.pseudoIds.has( prevId )){ continue }
+                if( !knownBoxes.has( prevId ) || scanned.elementById.has( prevId ) || scanned.pseudoIds.has( prevId )){ continue }
 
                 const wasHidden = hiddenIds.has( prevId );
                 reconcileUnscannedBox( prevId, nowTs, hidCache, removals );
@@ -5796,8 +6198,9 @@ function initRecorder(
         totalDomNodes = scanned.totalDomNodes;
         skippedNodes  = scanned.skippedNodes;
         const pageBg  = [ document.body, document.documentElement ]
-            .map(( el ) => getComp( el )?.backgroundColor ?? '' )
+            .map(( el ) => ( el ? getComp( el )?.backgroundColor ?? '' : '' ))
             .find(( c ) => !isTransparentColor( c )) ?? '#ffffff';
+        lastPageBg    = pageBg;
         const fonts   = collectFontFaceCss({ baseHref : scanOpts.baseHref });
 
         const snapshot: ReplaySnapshotEvent =
@@ -5862,6 +6265,7 @@ function initRecorder(
             }
 
             isRecording = true;
+            refreshRoot();
             resetCaptureState();
             setCompactor( true );
 
@@ -5880,10 +6284,14 @@ function initRecorder(
                     attributeOldValue : true,
                     characterData     : true
                 };
-                mutationObserver                 = new MutationObserver( handleRootMutations );
-                mutationObserver.observe( root, opts );
 
-                if( document.head && !root.contains( document.head ))
+                if( root )
+                {
+                    mutationObserver = new MutationObserver( handleRootMutations );
+                    mutationObserver.observe( root, opts );
+                }
+
+                if( document.head && ( !root || !root.contains( document.head )))
                 {
                     headMutationObserver = new MutationObserver(() =>
                     {
@@ -5893,7 +6301,7 @@ function initRecorder(
                     headMutationObserver.observe( document.head, opts );
                 }
 
-                const pageEls = [ document.documentElement, document.body ].filter(( el ) => el && !root.contains( el ));
+                const pageEls = [ document.documentElement, document.body ].filter(( el ) => el && ( !root || !root.contains( el )));
 
                 if( pageEls.length > 0 )
                 {
@@ -5909,6 +6317,57 @@ function initRecorder(
 
             detachListeners();
 
+            const readFormControl = ( ctrl: Element ): [ string, boolean | undefined ] =>
+            {
+                const ctag = tagOfEl( ctrl );
+
+                if( ctag === 'select' )
+                {
+                    const sel = ctrl as HTMLSelectElement;
+
+                    return [ ( sel.selectedIndex >= 0 ? sel.options[ sel.selectedIndex ] : sel.selectedOptions?.[ 0 ])?.text?.trim() ?? sel.value ?? '', undefined ];
+                }
+
+                if( ctag === 'input' && /^(?:checkbox|radio)$/i.test(( ctrl as HTMLInputElement ).type ))
+                {
+                    const chk = Boolean(( ctrl as HTMLInputElement ).checked );
+
+                    return [ chk ? 'checked' : 'unchecked', chk ];
+                }
+
+                return [ ( ctrl as HTMLInputElement ).value ?? '', undefined ];
+            };
+            const emitInputEvent = ( ctrl: Element, cid: number, val: string, chk: boolean | undefined, force = false ): void =>
+            {
+                const key = `${chk}:${val}`;
+
+                if( force || lastInputByTarget.get( cid ) !== key )
+                {
+                    const sel = resolveEventSelector( ctrl, cid );
+                    lastInputByTarget.set( cid, key );
+                    pushEvent({
+                        type      : T_INPUT,
+                        timestamp : now(),
+                        targetId  : cid,
+                        value     : val,
+                        ...( sel !== undefined ? { selector : sel } : {}),
+                        ...( chk !== undefined ? { checked : chk } : {})
+                    });
+                }
+            };
+            const dirtyCheckableRelatives = ( ctrl: Element ): void =>
+            {
+                for( const rel of [
+                    ctrl.nextElementSibling,
+                    ctrl.previousElementSibling,
+                    ctrl.parentElement,
+                    safeClosest( ctrl, 'label' )
+                ])
+                {
+                    if( inRoot( rel )){ markElementStyleDirty( rel, false ) }
+                }
+            };
+
             const pas: AddEventListenerOptions = { passive : true };
             const cap: AddEventListenerOptions = { capture : true, passive : true };
 
@@ -5923,6 +6382,7 @@ function initRecorder(
                         {
                             suppressHover  = false;
                             lastScrollWall = -Infinity;
+                            scrollTaintedUntil.clear();
                             ptrX           = e.clientX;
                             ptrY           = e.clientY;
                         }
@@ -5948,6 +6408,7 @@ function initRecorder(
                         if( !isNaN( ptrX ) && ( e.clientX !== ptrX || e.clientY !== ptrY ))
                         {
                             suppressHover = false;
+                            scrollTaintedUntil.clear();
                             ptrX          = e.clientX;
                             ptrY          = e.clientY;
                         }
@@ -5980,7 +6441,7 @@ function initRecorder(
 
                         expireHoverSuppress();
 
-                        if( !suppressHover && Date.now() - lastScrollWall >= HOVER_SUPPRESS_MS ){ updateHoverTarget( rel ) }
+                        if( !suppressHover && Date.now() - lastScrollWall >= HOVER_SUPPRESS_MS ){ updateHoverTarget( rel, Boolean( rel )) }
                         else if( !rel ){ updateHoverTarget( null ) }
                     },
                     pas
@@ -6181,21 +6642,7 @@ function initRecorder(
                         if( formControl )
                         {
                             targetEl = rawTarget;
-
-                            if( tag === 'select' )
-                            {
-                                const sel = rawTarget as HTMLSelectElement;
-                                rawVal    = ( sel.selectedIndex >= 0 ? sel.options[ sel.selectedIndex ] : sel.selectedOptions?.[ 0 ])?.text?.trim() ?? sel.value ?? '';
-                            }
-                            else if( tag === 'input' && /^(?:checkbox|radio)$/i.test(( rawTarget as HTMLInputElement ).type ))
-                            {
-                                checked = Boolean(( rawTarget as HTMLInputElement ).checked );
-                                rawVal  = checked ? 'checked' : 'unchecked';
-                            }
-                            else
-                            {
-                                rawVal = ( rawTarget as HTMLInputElement ).value ?? '';
-                            }
+                            [ rawVal, checked ] = readFormControl( rawTarget );
                         }
                         else
                         {
@@ -6216,9 +6663,8 @@ function initRecorder(
 
                         if( masked && checkable ){ checked = undefined }
 
-                        const val      = masked ? ( checkable ? MASKED_CHECKABLE_VALUE : maskValue( rawVal )) : rawVal;
-                        const selector = resolveEventSelector( targetEl, id );
-                        const known    = knownBoxes.get( id );
+                        const val   = masked ? ( checkable ? MASKED_CHECKABLE_VALUE : maskValue( rawVal )) : rawVal;
+                        const known = knownBoxes.get( id );
 
                         // Only form controls carry `value`; editing hosts get their text from child box upserts
                         if( known && formControl && !( masked && checkable ))
@@ -6230,35 +6676,41 @@ function initRecorder(
                             syncScanBox( known );
                         }
 
-                        const inputKey = `${ checked }:${ val }`;
-
                         // `change` mostly repeats the preceding `input`; masked typing repeats identical values but each keystroke still counts
-                        if( e.type === 'input' || lastInputByTarget.get( id ) !== inputKey )
-                        {
-                            lastInputByTarget.set( id, inputKey );
-                            pushEvent({
-                                type      : T_INPUT,
-                                timestamp : now(),
-                                targetId  : id,
-                                value     : val,
-                                ...( selector !== undefined ? { selector : selector } : {}),
-                                ...( checked !== undefined ? { checked : checked } : {})
-                            });
-                        }
-
+                        emitInputEvent( targetEl, id, val, checked, e.type === 'input' );
                         markElementStyleDirty( targetEl, false );
 
                         // :checked + sibling / adjacent label paints often have no DOM mutation — force a style rescan
                         if( checkable )
                         {
-                            for( const rel of [
-                                targetEl.nextElementSibling,
-                                targetEl.previousElementSibling,
-                                targetEl.parentElement,
-                                safeClosest( targetEl, 'label' )
-                            ])
+                            dirtyCheckableRelatives( targetEl );
+
+                            if( tag === 'input' && ( targetEl as HTMLInputElement ).type.toLowerCase() === 'radio' )
                             {
-                                if( inRoot( rel )){ markElementStyleDirty( rel, false ) }
+                                const radio = targetEl as HTMLInputElement;
+                                const scope = radio.form ?? root;
+
+                                if( radio.name && scope )
+                                {
+                                    for( const peer of fromIter( scope.querySelectorAll( `input[type="radio"][name="${escapeCssString( radio.name )}"]` )))
+                                    {
+                                        if( peer === radio || !inRoot( peer ) || ( !radio.form && ( peer as HTMLInputElement ).form )){ continue }
+
+                                        const peerId     = getNodeId( peer );
+                                        const peerKnown  = knownBoxes.get( peerId );
+                                        const peerChk    = Boolean(( peer as HTMLInputElement ).checked );
+
+                                        if( !shouldMask( peer, peerId ) && peerKnown && peerKnown.checked !== peerChk )
+                                        {
+                                            peerKnown.checked = peerChk;
+                                            syncScanBox( peerKnown );
+                                            emitInputEvent( peer, peerId, peerChk ? 'checked' : 'unchecked', peerChk );
+                                        }
+
+                                        markElementStyleDirty( peer, false );
+                                        dirtyCheckableRelatives( peer );
+                                    }
+                                }
                             }
                         }
 
@@ -6267,7 +6719,7 @@ function initRecorder(
                     cap
                 ],
                 [
-                    'focusin focusout submit',
+                    'focusin focusout submit reset',
                     ( e: Event ) =>
                     {
                         const el = liveEventEl( e );
@@ -6277,7 +6729,63 @@ function initRecorder(
                         if( e.type === 'submit' )
                         {
                             flawDetector.notifyInput();
-                            scheduleMicroCheckpoint( el ?? root, false );
+                            const target = el ?? root;
+
+                            if( target ){ scheduleMicroCheckpoint( target, false ) }
+
+                            return;
+                        }
+
+                        if( e.type === 'reset' )
+                        {
+                            flawDetector.notifyInput();
+                            const formEl = el && tagOfEl( el ) === 'form' ? ( el as HTMLFormElement ) : null;
+
+                            if( formEl )
+                            {
+                                queueMicrotask(() =>
+                                {
+                                    if( !isRecording || e.defaultPrevented || !inRoot( formEl )){ return }
+
+                                    for( const ctrl of fromIter( formEl.elements ))
+                                    {
+                                        if( !( ctrl instanceof Element ) || !inRoot( ctrl ) || !/^(?:input|textarea|select)$/.test( tagOfEl( ctrl ))){ continue }
+
+                                        const cid                 = getNodeId( ctrl );
+                                        const masked              = shouldMask( ctrl, cid );
+                                        const [ rawVal, rawChk ]  = readFormControl( ctrl );
+                                        const isChk               = rawChk !== undefined;
+                                        const chk                 = masked && isChk ? undefined : rawChk;
+                                        const val                 = masked ? ( isChk ? MASKED_CHECKABLE_VALUE : maskValue( rawVal )) : rawVal;
+                                        const known               = knownBoxes.get( cid );
+                                        let changed               = false;
+
+                                        if( known && !( masked && isChk ))
+                                        {
+                                            if( chk !== undefined )
+                                            {
+                                                changed       = known.checked !== chk;
+                                                known.checked = chk;
+                                            }
+                                            else
+                                            {
+                                                changed = ( known.value ?? '' ) !== val;
+
+                                                if( val ){ known.value = val }
+                                                else { delete known.value }
+                                            }
+
+                                            if( changed ){ syncScanBox( known ) }
+                                        }
+
+                                        if( changed || lastInputByTarget.has( cid )){ emitInputEvent( ctrl, cid, val, chk ) }
+
+                                        markElementStyleDirty( ctrl, false );
+                                    }
+
+                                    scheduleMicroCheckpoint( formEl, false );
+                                });
+                            }
 
                             return;
                         }
@@ -6446,6 +6954,25 @@ function initRecorder(
                 }
             }
 
+            const fontSet = typeof document !== 'undefined' ? ( document.fonts as EventTarget | undefined ) : undefined;
+
+            if( typeof fontSet?.addEventListener === 'function' )
+            {
+                try
+                {
+                    fontSet.addEventListener( 'loadingdone', handleFontsLoadingDone );
+
+                    if( typeof fontSet.removeEventListener === 'function' )
+                    {
+                        listeners.push([ fontSet, 'loadingdone', handleFontsLoadingDone, undefined ]);
+                    }
+                }
+                catch
+                {
+                    // FontFaceSet is optional and may throw in locked-down hosts
+                }
+            }
+
             if( options.captureConsoleError !== false && !installedConErr )
             {
                 let conActive    = true;
@@ -6537,8 +7064,9 @@ function initRecorder(
                 mutationObserver = headMutationObserver = pageMutationObserver = intersectionObserver = resizeObserver = null;
                 resizeObserved   = new WeakSet();
                 observedEls      = new WeakSet();
-                hydratedEls      = new WeakSet();
-                observedWeakRefs = [];
+                hydratedEls          = new WeakSet();
+                observedWeakRefs     = [];
+                nextWeakRefCompactAt = OBSERVED_WEAKREF_COMPACT_THRESHOLD;
 
                 setCompactor( false );
                 flawDetector.dispose();

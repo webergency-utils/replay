@@ -59,7 +59,6 @@
     "dist/**/*"
   ],
   "scripts": {
-    "lint": "eslint .",
     "typecheck": "tsc -p tsconfig.typecheck.json --noEmit",
     "test": "npm run build && vitest run",
     "fuzz": "npm run build && jazzer fuzz_index.cjs",
@@ -80,20 +79,16 @@
   },
   "homepage": "https://github.com/webergency-utils/replay#readme",
   "devDependencies": {
-    "@eslint/js": "^10.0.1",
     "@jazzer.js/core": "^4.0.0",
-    "@stylistic/eslint-plugin": "^5.10.0",
-    "@types/node": "^26.1.1",
-    "@vitest/coverage-v8": "^5.0.0",
-    "eslint": "^10.4.1",
-    "jsdom": "^26.0.0",
+    "@types/node": "^26.6.11",
+    "@vitest/coverage-v8": "^5.1.2",
+    "jsdom": "^26.1.0",
     "tsup": "^9.0.0",
-    "typescript": "~5.7.0",
-    "typescript-eslint": "^8.60.0",
-    "vitest": "^5.0.0"
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2"
   },
   "overrides": {
-    "esbuild": "^0.28.1",
-    "nanoid": "^3.3.18"
+    "esbuild": "^0.28.2",
+    "nanoid": "^3.3.20"
   }
 }

@@ -1708,7 +1708,7 @@ describe( 'transport (U3)', () =>
             expect( beacon.byteLength ).toBeGreaterThan( 16000 );
             expect( beacon.byteLength ).toBeLessThan( 23000 );
             expect( beacon.byteLength ).toBeLessThanOrEqual( DEFAULT_UNLOAD_BEACON_CAP_BYTES );
-            expect( beacon.blob?.type.startsWith( 'application/json' )).toBe( true );
+            expect( beacon.blob?.type.toLowerCase().startsWith( 'text/plain;charset=utf-8' )).toBe( true );
 
             expect( flushedFrame ).toEqual( dispatched );
             expect( flushedMeta?.encoding ).toBe( 'identity' );
@@ -1766,7 +1766,7 @@ describe( 'transport (U3)', () =>
             expect( spies.beaconCalls ).toHaveLength( 1 );
             expect( spies.fetchCalls ).toHaveLength( 0 );
             expect( spies.beaconCalls[ 0 ]?.url ).toBe( 'https://ingest.example.com/v2/clips' );
-            expect( spies.beaconCalls[ 0 ]?.blob?.type.startsWith( 'application/json' )).toBe( true );
+            expect( spies.beaconCalls[ 0 ]?.blob?.type.toLowerCase().startsWith( 'text/plain;charset=utf-8' )).toBe( true );
         });
 
         it( 'routes unload directly via fetch with keepalive: true when custom auth headers are configured', () =>
@@ -2854,7 +2854,7 @@ describe( 'transport (U3)', () =>
             expect( protectedTarget?.parentId ).toBe( 20 );
         });
 
-        it( 'commits SessionDictionaryState when flushOnUnload delivers an irreducible frame exceeding unloadBeaconCapBytes so subsequent delta chunks advance sb without overwriting string ID 0', () =>
+        it( 'commits SessionDictionaryState when flushOnUnload delivers an irreducible frame exceeding unloadBeaconCapBytes so subsequent delta chunks advance sb without overwriting string ID 0', async () =>
         {
             // Arrange
             const spies = createTransportSpies({ beaconResult : false });
@@ -2922,6 +2922,11 @@ describe( 'transport (U3)', () =>
 
             // Act
             const fn1UnloadFrame = transport.flushOnUnload(() => unloadCandidate, sessionDict );
+            expect( sessionDict.nextStringId ).toBe( 0 );
+            await vi.waitFor(() =>
+            {
+                expect( sessionDict.nextStringId ).toBe( fn1UnloadFrame!.s!.length );
+            });
             const fn2DeltaFrame  = encodeReplayFrame( postReturnDeltaCandidate, sessionDict );
 
             // Assert
@@ -2994,6 +2999,169 @@ describe( 'transport (U3)', () =>
             expect( unloadResult ).toBeNull();
             expect( sessionDict.nextStringId ).toBe( 0 );
             expect( seenPriority ).toBe( 'low' );
+        });
+
+        it( 'reports an error via onTransportError when sendBeacon fails and unload payload exceeds 65536 bytes instead of silently dropping', () =>
+        {
+            // Arrange
+            const spies  = createTransportSpies({ beaconResult : false });
+            restoreSpies = spies.restore;
+            const errors: unknown[] = [];
+            const transport = new ReplayTransport({
+                endpoint             : 'https://ingest.example.com/v2/unload',
+                unloadBeaconCapBytes : DEFAULT_UNLOAD_BEACON_CAP_BYTES,
+                onTransportError     : ( err ) => errors.push( err )
+            });
+            activeTransport = transport;
+
+            const hugeMsg   = `Over64KB:${ 'X'.repeat( 66000 ) }`;
+            const candidate = createDecodedFrame(
+                [
+                    createSnapshot( 0, [ createBox({ id : 1 }) ]),
+                    {
+                        type      : REPLAY_EVENT_TYPE.ERROR,
+                        timestamp : 200,
+                        source    : 'onerror',
+                        message   : hugeMsg
+                    }
+                ],
+                {
+                    mode        : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                    sessionId   : 'sess-over-64k-drop',
+                    frameNumber : 1
+                }
+            );
+
+            // Act
+            const res = transport.flushOnUnload(() => candidate );
+
+            // Assert
+            expect( res ).toBeNull();
+            expect( spies.beaconCalls ).toHaveLength( 1 );
+            expect( spies.beaconCalls[ 0 ]?.blob?.type.toLowerCase().startsWith( 'text/plain;charset=utf-8' )).toBe( true );
+            expect( spies.fetchCalls ).toHaveLength( 0 );
+            expect( errors ).toHaveLength( 1 );
+            expect( String( errors[ 0 ])).toMatch( /65536/ );
+        });
+
+        it( 'does not commit sessionDict on flushOnUnload when keepalive fetch or async onFlush fails, and commits only after async confirmation succeeds', async () =>
+        {
+            // Arrange: keepalive fetch HTTP 500 failure
+            const spies500 = createTransportSpies({ beaconResult : false, fetchStatus : 500 });
+            restoreSpies   = spies500.restore;
+            const errors: unknown[] = [];
+            const transport500 = new ReplayTransport({
+                endpoint         : 'https://ingest.example.com/v2/unload',
+                onTransportError : ( err ) => errors.push( err )
+            });
+            activeTransport = transport500;
+            const candidate = createDecodedFrame(
+                [ createSnapshot( 0, [ createBox({ id : 1, text : 'BFCacheResilient' }) ]) ],
+                {
+                    mode        : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                    sessionId   : 'sess-bfcache-1',
+                    frameNumber : 1
+                }
+            );
+            const dict500 = createSessionDictionaryState();
+
+            // Act
+            const dispatched500 = transport500.flushOnUnload(() => candidate, dict500 );
+            expect( dispatched500 ).not.toBeNull();
+            expect( dict500.nextStringId ).toBe( 0 );
+            await vi.waitFor(() => expect( errors ).toHaveLength( 1 ));
+
+            // Assert: sessionDict was never committed after HTTP 500
+            expect( dict500.nextStringId ).toBe( 0 );
+            spies500.restore();
+
+            // Arrange: async onFlush rejection
+            const asyncErrors: unknown[] = [];
+            const transportAsyncReject = new ReplayTransport({
+                onFlush          : async () => { throw new Error( 'async flush rejected' ) },
+                onTransportError : ( err ) => asyncErrors.push( err )
+            });
+            activeTransport = transportAsyncReject;
+            const dictAsyncReject = createSessionDictionaryState();
+
+            // Act
+            const dispatchedReject = transportAsyncReject.flushOnUnload(() => candidate, dictAsyncReject );
+            expect( dispatchedReject ).not.toBeNull();
+            expect( dictAsyncReject.nextStringId ).toBe( 0 );
+            await vi.waitFor(() => expect( asyncErrors ).toHaveLength( 1 ));
+
+            // Assert: sessionDict was never committed after async onFlush rejection
+            expect( dictAsyncReject.nextStringId ).toBe( 0 );
+
+            // Arrange: keepalive fetch 200 OK
+            const spies200 = createTransportSpies({ beaconResult : false, fetchStatus : 200 });
+            restoreSpies   = spies200.restore;
+            const transport200 = new ReplayTransport({
+                endpoint : 'https://ingest.example.com/v2/unload'
+            });
+            activeTransport = transport200;
+            const dict200 = createSessionDictionaryState();
+
+            // Act
+            const dispatched200 = transport200.flushOnUnload(() => candidate, dict200 );
+            expect( dispatched200 ).not.toBeNull();
+            expect( dict200.nextStringId ).toBe( 0 );
+            await vi.waitFor(() => expect( dict200.nextStringId ).toBe( dispatched200!.s!.length ));
+        });
+
+        it( 'preserves T_RESIZE.rootStyle and viewport dimensions from evicted pre-flaw events during trimPreFlawHistory', () =>
+        {
+            // Arrange
+            const lightRoot = { bg : 'rgb(255, 255, 255)', color : 'rgb(15, 23, 42)' };
+            const darkRoot  = { bg : 'rgb(2, 6, 23)', color : 'rgb(248, 250, 252)' };
+            const preFlawEvents: ReplayEvent[] =
+            [
+                createSnapshot( 0, [ createBox({ id : 1, text : 'RootThemeTest' }) ]),
+                {
+                    type      : REPLAY_EVENT_TYPE.RESIZE,
+                    timestamp : 2000,
+                    viewportW : 1024,
+                    viewportH : 640,
+                    rootStyle : darkRoot
+                }
+            ];
+
+            for( let i = 1; i <= 160; i++ )
+            {
+                preFlawEvents.push({
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 2500 + i * 50,
+                    upserts   : [ createBox({ id : 100 + i, text : `PreFlawPayload_${ i }_${ 'A'.repeat( 40 ) }` }) ],
+                    moves     : [],
+                    removals  : []
+                });
+            }
+
+            preFlawEvents.push({
+                type      : REPLAY_EVENT_TYPE.ERROR,
+                timestamp : 25000,
+                source    : 'onerror',
+                message   : 'Late failure after theme switch'
+            });
+
+            const candidate = createDecodedFrame( preFlawEvents, {
+                mode            : REPLAY_CAPTURE_MODE.RING_BUFFER,
+                sessionId       : 'sess-trim-rootstyle',
+                frameNumber     : 1,
+                rootStyle       : lightRoot,
+                sessionOffsetMs : 0
+            });
+
+            // Act: cap small enough to force trimPreFlawHistory (cutoff = 25000 - 5000 = 20000)
+            const shed    = shedDecodedFrameForUnload( candidate, 6000, 5000 );
+            const decoded = decodeReplayFrame( shed.frame );
+            const anchor  = decoded.events[ 0 ] as ReplaySnapshotEvent;
+
+            // Assert
+            expect( decoded.sessionOffsetMs ).toBe( 20000 );
+            expect( decoded.rootStyle ).toEqual( darkRoot );
+            expect( anchor.viewportW ).toBe( 1024 );
+            expect( anchor.viewportH ).toBe( 640 );
         });
     });
 });

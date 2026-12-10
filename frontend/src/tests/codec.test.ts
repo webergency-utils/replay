@@ -496,7 +496,7 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
             const wire            = encodeReplayFrame( original );
             const wireJson        = JSON.stringify( wire );
             const wireUtf8        = new TextEncoder().encode( wireJson );
-            const gzBytes         = await compressReplayFrame( wire );
+            const gzBytes         = await compressReplayFrame( wire ) as Uint8Array<ArrayBuffer>;
             const decompressed    = await decompressReplayFrame( gzBytes );
             const decodedFromObj  = decodeReplayFrame( wire );
             const decodedFromJson = decodeReplayFrame( wireJson );
@@ -1355,7 +1355,7 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
             const rawUtf8  = new TextEncoder().encode( wireJson );
 
             // Act
-            const gzBytes         = await compressReplayFrame( wire );
+            const gzBytes         = await compressReplayFrame( wire ) as Uint8Array<ArrayBuffer>;
             const gzCopyBuffer    = gzBytes.slice().buffer;
             const nativeJsdomBlob = new Blob([ gzBytes ], { type : 'application/gzip' });
             const fromNativeBlob  = await decompressReplayFrame( nativeJsdomBlob );
@@ -1879,8 +1879,9 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
             expect(() => ingestContiguousReplayFrame( f1, ingestCtx )).toThrow( /periodMs/i );
 
             expect( ingestCtx.sessionId ).toBe( 'sess-atomic-1' );
+            expect( ingestCtx.strings ).toHaveLength( 0 );
             expect( ingestCtx.styles[ 88 ]).toBeUndefined();
-            expect( ingestCtx.nextExpectedFrameNumber ).toBe( 2 );
+            expect( ingestCtx.nextExpectedFrameNumber ).toBe( 1 );
             expect( ingestCtx.pendingFrames.has( 2 )).toBe( true );
             expect( ingestCtx.pendingFrames.has( 3 )).toBe( true );
 
@@ -1900,11 +1901,13 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
             expect(() => ingestContiguousReplayFrame( badFnSessionFrame, ingestCtx )).toThrow( /frameNumber/i );
             expect(() => ingestContiguousReplayFrame( badNewSessionFrame, ingestCtx )).toThrow( /cycl/i );
             expect( ingestCtx.sessionId ).toBe( 'sess-atomic-1' );
-            expect( ingestCtx.nextExpectedFrameNumber ).toBe( 2 );
+            expect( ingestCtx.nextExpectedFrameNumber ).toBe( 1 );
             expect( ingestCtx.pendingFrames.has( 3 )).toBe( true );
 
-            const drainedAfterFix = ingestContiguousReplayFrame( f2Valid, ingestCtx );
-            expect( drainedAfterFix.map(( d ) => d.frameNumber )).toEqual([ 2, 3 ]);
+            ingestCtx.pendingFrames.delete( 2 );
+            ingestContiguousReplayFrame( f2Valid, ingestCtx );
+            const drainedAfterFix = ingestContiguousReplayFrame( f1, ingestCtx );
+            expect( drainedAfterFix.map(( d ) => d.frameNumber )).toEqual([ 1, 2, 3 ]);
             expect( ingestCtx.pendingFrames.size ).toBe( 0 );
             expect( ingestCtx.nextExpectedFrameNumber ).toBe( 4 );
         });
@@ -2363,7 +2366,7 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
                 }
             } as unknown as Blob;
 
-            const sliceOnlyBombBlob = new Blob([ bombGz ], { type : 'application/gzip' });
+            const sliceOnlyBombBlob = new Blob([ bombGz as Uint8Array<ArrayBuffer> ], { type : 'application/gzip' });
             Object.defineProperty( sliceOnlyBombBlob, 'arrayBuffer', {
                 value        : arrayBufferSpy,
                 configurable : true
@@ -2480,17 +2483,84 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
             expect( onlyFonts.fonts ).toBe( fonts );
             expect( fontsTuple ).toHaveLength( 12 );
             expect( fontsTuple[ 10 ]).toBe( 4 );
+            expect( typeof fontsTuple[ 11 ]).toBe( 'number' );
             expect( withRemovals.fonts ).toBe( fonts );
             expect( withRemovals.removals ).toEqual([ 5, 6 ]);
             expect( withRemovals.preserveDormant ).toBe( true );
             expect( remTuple[ 10 ]).toBe( 7 );
+            expect( typeof remTuple[ 12 ]).toBe( 'number' );
             expect( estimateCompactEventBytes( snap({ fonts : fonts }))).toBe( estimateCompactEventBytes( snap({})) + fonts.length );
         });
 
-        it( 'rejects a non-string fonts slot', () =>
+        it( 'interns T_SNAP.fonts in s[] across snapshots and session chunks, and remains backward-compatible with legacy raw-string fonts slots', () =>
         {
             // Arrange
-            const wire = encodeReplayFrame( createSampleDecodedFrame({
+            const fonts = '@font-face{font-family:Inter;src:url("data:font/woff2;base64,AAAA")}';
+            const makeSnap = ( timestamp: number, extra: Partial<ReplaySnapshotEvent> = {}): ReplaySnapshotEvent => ({
+                type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                timestamp     : timestamp,
+                viewportW     : 800,
+                viewportH     : 600,
+                scrollX       : 0,
+                scrollY       : 0,
+                background    : '#fff',
+                boxes         : [ createBaseBox() ],
+                totalDomNodes : 4,
+                skippedNodes  : 1,
+                fonts         : fonts,
+                ...extra
+            });
+            const sessionDict = createSessionDictionaryState();
+            const decodeCtx   = createReplayDecodeContext();
+
+            // Act
+            const wire1 = encodeReplayFrame(
+                createSampleDecodedFrame({
+                    sessionId   : 'sess-fonts',
+                    frameNumber : 1,
+                    mode        : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                    events      : [ makeSnap( 0 ), makeSnap( 100 ) ]
+                }),
+                sessionDict
+            );
+            const wire2 = encodeReplayFrame(
+                createSampleDecodedFrame({
+                    sessionId   : 'sess-fonts',
+                    frameNumber : 2,
+                    mode        : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                    events      : [ makeSnap( 200, { removals : [ 9 ] }) ]
+                }),
+                sessionDict
+            );
+            const decoded1 = decodeReplayFrame( wire1, decodeCtx );
+            const decoded2 = decodeReplayFrame( wire2, decodeCtx );
+
+            // Legacy raw-string wire format (pre-interning)
+            const legacyWire = encodeReplayFrame( createSampleDecodedFrame({ events : [ makeSnap( 0 ) ] }));
+            legacyWire.e[ 0 ]![ 11 ] = fonts;
+            const decodedLegacy = decodeReplayFrame( legacyWire );
+
+            const legacyWithRemovals = encodeReplayFrame( createSampleDecodedFrame({ events : [ makeSnap( 0, { removals : [ 3 ] }) ] }));
+            legacyWithRemovals.e[ 0 ]![ 12 ] = fonts;
+            const decodedLegacyRem = decodeReplayFrame( legacyWithRemovals );
+
+            // Assert
+            expect( wire1.s ).toContain( fonts );
+            expect( wire1.e[ 0 ]![ 11 ]).toBe( wire1.e[ 1 ]![ 11 ]);
+            expect( typeof wire1.e[ 0 ]![ 11 ]).toBe( 'number' );
+            expect( wire2.s ?? [] ).not.toContain( fonts );
+            expect( wire2.e[ 0 ]![ 12 ]).toBe( wire1.e[ 0 ]![ 11 ]);
+            expect(( decoded1.events[ 0 ] as ReplaySnapshotEvent ).fonts ).toBe( fonts );
+            expect(( decoded1.events[ 1 ] as ReplaySnapshotEvent ).fonts ).toBe( fonts );
+            expect(( decoded2.events[ 0 ] as ReplaySnapshotEvent ).fonts ).toBe( fonts );
+            expect(( decodedLegacy.events[ 0 ] as ReplaySnapshotEvent ).fonts ).toBe( fonts );
+            expect(( decodedLegacyRem.events[ 0 ] as ReplaySnapshotEvent ).fonts ).toBe( fonts );
+        });
+
+        it( 'rejects an invalid fonts slot (out-of-bounds string ID or non-string/non-integer value)', () =>
+        {
+            // Arrange
+            const makeWire = (): ReplayRecording => encodeReplayFrame( createSampleDecodedFrame({
                 events : [{
                     type          : REPLAY_EVENT_TYPE.SNAPSHOT,
                     timestamp     : 0,
@@ -2505,10 +2575,14 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
                     fonts         : '@font-face{font-family:A;src:local(A)}'
                 }]
             }));
-            wire.e[ 0 ]![ 11 ] = 42;
+            const wireOob = makeWire();
+            wireOob.e[ 0 ]![ 11 ] = 42;
+            const wireObj = makeWire();
+            wireObj.e[ 0 ]![ 11 ] = { bad : true };
 
             // Act / Assert
-            expect(() => decodeReplayFrame( wire )).toThrow();
+            expect(() => decodeReplayFrame( wireOob )).toThrow();
+            expect(() => decodeReplayFrame( wireObj )).toThrow();
         });
     });
 
@@ -2627,6 +2701,221 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
             expect( staleAlpha ).toEqual([]);
             expect( decodeCtx.sessionId ).toBe( 'sess-beta' );
             expect(() => decodeReplayFrame( zeroStyle )).toThrow( /styleId/i );
+        });
+
+        it( 'enforces strict stringBase === baseStrings.length when frame.s is present against a populated decodeContext', () =>
+        {
+            // Arrange
+            const dict = createSessionDictionaryState();
+            const ctx  = createReplayDecodeContext();
+            const f1   = encodeReplayFrame( createSampleDecodedFrame({
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-sb-strict',
+                frameNumber     : 1,
+                sessionOffsetMs : 0
+            }), dict );
+            const f2NoStrings = encodeReplayFrame( createSampleDecodedFrame({
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-sb-strict',
+                frameNumber     : 2,
+                sessionOffsetMs : 500,
+                events          : [ { type : REPLAY_EVENT_TYPE.POINTER, timestamp : 10, x : 5, y : 6 } ]
+            }), dict );
+
+            // Act
+            decodeReplayFrame( f1, ctx );
+            const originalStrings = [ ...ctx.strings ];
+
+            const missingSbOverwrite: ReplayRecording =
+            {
+                ...f2NoStrings,
+                fn : 2,
+                s  : [ 'corrupted-slot-0' ]
+            };
+            delete missingSbOverwrite.sb;
+
+            const lowerSbOverwrite: ReplayRecording =
+            {
+                ...f2NoStrings,
+                fn : 2,
+                sb : Math.max( 0, originalStrings.length - 1 ),
+                s  : [ 'corrupted-earlier-slot' ]
+            };
+
+            // Assert
+            expect( originalStrings.length ).toBeGreaterThan( 1 );
+            expect(() => decodeReplayFrame( missingSbOverwrite, ctx )).toThrow( /stringBase/i );
+            expect(() => decodeReplayFrame( lowerSbOverwrite, ctx )).toThrow( /stringBase/i );
+            expect( ctx.strings ).toEqual( originalStrings );
+
+            const decodedNoStrings = decodeReplayFrame( f2NoStrings, ctx );
+            expect( decodedNoStrings.events ).toHaveLength( 1 );
+            expect( ctx.strings ).toEqual( originalStrings );
+        });
+
+        it( 'keeps ingestContiguousReplayFrame atomic when a later buffered frame throws during drain (including across session switch)', () =>
+        {
+            // Arrange
+            const dict = createSessionDictionaryState();
+            const f1   = encodeReplayFrame( createSampleDecodedFrame({
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-drain-atomic',
+                frameNumber     : 1,
+                sessionOffsetMs : 0
+            }), dict );
+            const f2 = encodeReplayFrame( createSampleDecodedFrame({
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-drain-atomic',
+                frameNumber     : 2,
+                sessionOffsetMs : 500,
+                styles          : { 1 : { bg : 'rgb(15, 23, 42)', color : 'rgb(255, 255, 255)' }, 2 : { bg : 'rgb(34, 197, 94)' } },
+                events          : [
+                    {
+                        type      : REPLAY_EVENT_TYPE.PATCH,
+                        timestamp : 20,
+                        upserts   : [ createBaseBox({ id : 2, styleId : 2, text : 'ValidFrame2' }) ],
+                        moves     : [],
+                        removals  : []
+                    }
+                ]
+            }), dict );
+            const f3Valid = encodeReplayFrame( createSampleDecodedFrame({
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-drain-atomic',
+                frameNumber     : 3,
+                sessionOffsetMs : 1000,
+                events          : [ { type : REPLAY_EVENT_TYPE.POINTER, timestamp : 30, x : 44, y : 55 } ]
+            }), dict );
+            const f3Corrupt: ReplayRecording =
+            {
+                ...f3Valid,
+                sy : [ [ 99, 99 ] ]
+            };
+
+            const ctx = createReplayDecodeContext();
+            ingestContiguousReplayFrame( f2, ctx );
+            ingestContiguousReplayFrame( f3Corrupt, ctx );
+
+            // Act & Assert: draining fn=1 fails on buffered fn=3 without mutating ctx or losing fn=1/fn=2
+            expect(() => ingestContiguousReplayFrame( f1, ctx )).toThrow( /cycl/i );
+            expect( ctx.nextExpectedFrameNumber ).toBe( 1 );
+            expect( ctx.strings ).toEqual([]);
+            expect( ctx.styles ).toEqual({});
+            expect( ctx.pendingFrames.has( 2 )).toBe( true );
+            expect( ctx.pendingFrames.has( 3 )).toBe( true );
+
+            // Replacing bad fn=3 and retrying fn=1 drains all of [1, 2, 3]
+            ctx.pendingFrames.delete( 3 );
+            ingestContiguousReplayFrame( f3Valid, ctx );
+            const drained = ingestContiguousReplayFrame( f1, ctx );
+            expect( drained.map(( d ) => d.frameNumber )).toEqual([ 1, 2, 3 ]);
+            expect( ctx.nextExpectedFrameNumber ).toBe( 4 );
+            expect( ctx.pendingFrames.size ).toBe( 0 );
+
+            // Session switch with a corrupt staged fn=2 does not retire the current session
+            const nextDict = createSessionDictionaryState();
+            const nextF1   = encodeReplayFrame( createSampleDecodedFrame({
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-drain-atomic-2',
+                frameNumber     : 1,
+                sessionOffsetMs : 0
+            }), nextDict );
+            const nextF2Corrupt: ReplayRecording =
+            {
+                ...f3Corrupt,
+                sid : 'sess-drain-atomic-2',
+                fn  : 2
+            };
+
+            ingestContiguousReplayFrame( nextF2Corrupt, ctx );
+            expect(() => ingestContiguousReplayFrame( nextF1, ctx )).toThrow( /cycl/i );
+            expect( ctx.sessionId ).toBe( 'sess-drain-atomic' );
+            expect( ctx.nextExpectedFrameNumber ).toBe( 4 );
+        });
+
+        it( 'updates sessionId and resets deduplication on ring-buffer (m === 1) session switches', () =>
+        {
+            // Arrange
+            const ctx      = createReplayDecodeContext();
+            const makeRing = ( sid: string, fn: number ): ReplayRecording =>
+                encodeReplayFrame( createSampleDecodedFrame({
+                    mode            : REPLAY_CAPTURE_MODE.RING_BUFFER,
+                    sessionId       : sid,
+                    frameNumber     : fn,
+                    sessionOffsetMs : fn * 100
+                }));
+
+            // Act
+            const a1    = ingestContiguousReplayFrame( makeRing( 'ring-sess-A', 1 ), ctx );
+            const a1Dup = ingestContiguousReplayFrame( makeRing( 'ring-sess-A', 1 ), ctx );
+            const b1    = ingestContiguousReplayFrame( makeRing( 'ring-sess-B', 1 ), ctx );
+            const b1Dup = ingestContiguousReplayFrame( makeRing( 'ring-sess-B', 1 ), ctx );
+            const b2    = ingestContiguousReplayFrame( makeRing( 'ring-sess-B', 2 ), ctx );
+            const b2Dup = ingestContiguousReplayFrame( makeRing( 'ring-sess-B', 2 ), ctx );
+
+            // Assert
+            expect( a1 ).toHaveLength( 1 );
+            expect( a1Dup ).toEqual([]);
+            expect( b1 ).toHaveLength( 1 );
+            expect( b1[ 0 ]?.sessionId ).toBe( 'ring-sess-B' );
+            expect( ctx.sessionId ).toBe( 'ring-sess-B' );
+            expect( b1Dup ).toEqual([]);
+            expect( b2 ).toHaveLength( 1 );
+            expect( b2[ 0 ]?.frameNumber ).toBe( 2 );
+            expect( b2Dup ).toEqual([]);
+        });
+
+        it( 'round-trips VisualBox.inline via bit 20 while keeping legacy v3 boxes without bit 20 backward-compatible', () =>
+        {
+            // Arrange
+            const inlineBox = createBaseBox({
+                id          : 12,
+                tag         : 'code',
+                parentId    : 10,
+                interactive : true,
+                inline      : true,
+                text        : 'div#wrap'
+            });
+            const plainBox = createBaseBox({
+                id   : 10,
+                tag  : 'p',
+                text : '\uFFFC is pruned'
+            });
+            const frame = createSampleDecodedFrame({
+                events : [
+                    {
+                        type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                        timestamp     : 0,
+                        viewportW     : 800,
+                        viewportH     : 600,
+                        scrollX       : 0,
+                        scrollY       : 0,
+                        background    : '#ffffff',
+                        totalDomNodes : 2,
+                        skippedNodes  : 0,
+                        boxes         : [ plainBox, inlineBox ]
+                    }
+                ]
+            });
+
+            // Act
+            const wire    = encodeReplayFrame( frame );
+            const decoded = decodeReplayFrame( wire );
+            const snap    = decoded.events[ 0 ] as ReplaySnapshotEvent;
+            const rawSnap = wire.e[ 0 ] as unknown[];
+            const rawList = rawSnap[ 7 ] as unknown[][];
+            const plainFlags  = rawList[ 0 ]![ 8 ] as number;
+            const inlineFlags = rawList[ 1 ]![ 8 ] as number;
+
+            // Assert
+            expect( plainFlags & ( 1 << 20 )).toBe( 0 );
+            expect( inlineFlags & ( 1 << 20 )).toBe( 1 << 20 );
+            expect( snap.boxes[ 0 ]?.inline ).toBeUndefined();
+            expect( snap.boxes[ 0 ]?.text ).toBe( '\uFFFC is pruned' );
+            expect( snap.boxes[ 1 ]?.inline ).toBe( true );
+            expect( snap.boxes[ 1 ]?.interactive ).toBe( true );
+            expect( snap.boxes[ 1 ]?.parentId ).toBe( 10 );
+            expect( snap.boxes[ 1 ]?.text ).toBe( 'div#wrap' );
         });
     });
 });

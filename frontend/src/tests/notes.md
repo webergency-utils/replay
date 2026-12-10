@@ -4,7 +4,7 @@
 
 - All unit and integration test suites live in `src/tests/*.test.ts` with reusable typed mocks in `src/tests/mocks/`.
 - Every `it(...)` block follows Visual AAA (`// Arrange`, `// Act`, `// Assert` separated by blank lines) and maintains zero shared mutable state across tests.
-- All test files and mock files inside `src/tests/` are linted by `eslint.config.js` (`radixxko-format` 4-space Allman braces, padded parens, aligned colons, zero keyword spacing on `if`/`for`/`while`/`catch`, blank lines before `if`/`for`/`while`/`return`, no trailing commas) and typechecked by `tsconfig.typecheck.json` (`strict`, `noUnusedLocals`, `noUnusedParameters`).
+- All test files and mock files inside `src/tests/` follow `radixxko-format` formatting (4-space Allman braces, padded parens, aligned colons, zero keyword spacing on `if`/`for`/`while`/`catch`, blank lines before `if`/`for`/`while`/`return`, no trailing commas) and are typechecked by `tsconfig.typecheck.json` (`strict`, `noUnusedLocals`, `noUnusedParameters`).
 - Tear down every `ReplayRecorder` (`recorder.stop()`), `ReplayPlayer` (`player.destroy()`), fake timer (`vi.useRealTimers()`), and global mock (`restore()`, `vi.restoreAllMocks()`) inside `afterEach`.
 - Assert `Blob` MIME types using `blob.type.startsWith('application/json')` rather than exact equality because runtimes may append `;charset=utf-8`.
 

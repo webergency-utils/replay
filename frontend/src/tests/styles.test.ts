@@ -183,6 +183,21 @@ describe( 'styles module (URL sanitization, selector helpers & StyleSheetSlicer 
             expect( rewrittenEscaped ).toContain( "content: 'a/*b*/c'" );
             expect( rewrittenEscaped ).toContain( 'https://design.example.com/static/img/ok.png' );
         });
+
+        it( 'scopes image-set() rewriting to balanced parentheses without corrupting subsequent comma-separated background layers or nested type() calls', () =>
+        {
+            // Arrange
+            const baseHref = 'https://cdn.example.com/assets/css/theme.css';
+            const layered  = 'background-image: image-set("./hero.webp" 1x type("image/webp"), "./hero(2).png" 2x), custom-layer("keep-a", "keep-b"), -webkit-image-set(\'../alt.webp\' 1x);';
+
+            // Act
+            const rewritten = rewriteCssUrls( layered, baseHref );
+
+            // Assert
+            expect( rewritten ).toContain( 'image-set(url("https://cdn.example.com/assets/css/hero.webp") 1x type("image/webp"), url("https://cdn.example.com/assets/css/hero(2).png") 2x)' );
+            expect( rewritten ).toContain( 'custom-layer("keep-a", "keep-b")' );
+            expect( rewritten ).toContain( '-webkit-image-set(url("https://cdn.example.com/assets/alt.webp") 1x)' );
+        });
     });
 
     describe( 'safeMatches & safeClosest', () =>
@@ -293,6 +308,46 @@ describe( 'styles module (URL sanitization, selector helpers & StyleSheetSlicer 
             expect( unfiltered ).toContain( 'CCCC' );
             expect( filtered ).toContain( 'font-family:Used' );
             expect( filtered ).not.toContain( 'Unused' );
+        });
+
+        it( 'collects @font-face rules from document.adoptedStyleSheets alongside document.styleSheets, deduplicating repeats and skipping disabled/unreadable sheets', () =>
+        {
+            // Arrange
+            document.head.innerHTML = '<style>@font-face { font-family: DocFont; src: url(data:font/woff2;base64,AAAA); }</style>';
+            const adoptedSheet = {
+                disabled : false,
+                href     : null,
+                cssRules : [
+                    { type : 5, cssText : '@font-face { font-family: AdoptedFont; src: url(data:font/woff2;base64,BBBB); }' },
+                    { type : 5, cssText : '@font-face { font-family: DocFont; src: url(data:font/woff2;base64,AAAA); }' }
+                ]
+            };
+            const disabledAdopted = {
+                disabled : true,
+                href     : null,
+                cssRules : [
+                    { type : 5, cssText : '@font-face { font-family: DisabledFont; src: url(data:font/woff2;base64,CCCC); }' }
+                ]
+            };
+            const throwingAdopted = {
+                disabled : false,
+                href     : null,
+                get cssRules(): never { throw new DOMException( 'blocked', 'SecurityError' ) }
+            };
+            Object.defineProperty( document, 'adoptedStyleSheets', {
+                value        : [ adoptedSheet, disabledAdopted, throwingAdopted ],
+                configurable : true
+            });
+
+            // Act
+            const collected = collectFontFaceCss();
+            Reflect.deleteProperty( document, 'adoptedStyleSheets' );
+
+            // Assert
+            expect( collected ).toContain( 'font-family:DocFont' );
+            expect( collected ).toContain( 'font-family:AdoptedFont' );
+            expect( collected ).not.toContain( 'DisabledFont' );
+            expect( collected.match( /font-family:DocFont/g )).toHaveLength( 1 );
         });
 
         it( 'walks across ShadowRoot host boundaries in safeClosest, rewrites bare-string image-set() URLs, and enforces strict untrusted URL/font options', () =>

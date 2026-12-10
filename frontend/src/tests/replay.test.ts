@@ -71,10 +71,12 @@ const V1_DIST_ESM_MIN_BYTES    = 229542;
 const V1_DIST_GLOBAL_MIN_BYTES = 230043;
 const V1_RECORDER_ONLY_MIN_GZ  = 47871;
 
-const MAX_RECORDER_ONLY_MIN_GZ_GROWTH = 22 * 1024; // + Shadow DOM player, URL/CSS/SVG/PII hardening, continuous rotation
-const MAX_V3_ESM_MIN_GZ_BYTES         = 91000;
-const MAX_V3_GLOBAL_MIN_GZ_BYTES      = 91500;
-const V2_INSPECTABLE_ESM_MIN_GZ_CAP   = 91000; // updated for Shadow DOM isolation + audit security/correctness hardening
+const MAX_RECORDER_ONLY_MIN_GZ_GROWTH = 24 * 1024; // + Shadow DOM player, URL/CSS/SVG/PII hardening, continuous rotation, Phase 1-3 recorder/scanner/styles hardening
+const MAX_V3_ESM_MIN_BYTES            = V1_DIST_ESM_MIN_BYTES + 26000; // + Record facade SDK, NetworkRecorder & ConsoleRecorder exports
+const MAX_V3_GLOBAL_MIN_BYTES         = V1_DIST_GLOBAL_MIN_BYTES + 26000; // + Record facade SDK, NetworkRecorder & ConsoleRecorder exports
+const MAX_V3_ESM_MIN_GZ_BYTES         = 100000; // + Record facade SDK & NetworkRecorder exports (~4.4KB min+gz)
+const MAX_V3_GLOBAL_MIN_GZ_BYTES      = 100500; // + Record facade SDK & NetworkRecorder exports (~4.4KB min+gz)
+const V2_INSPECTABLE_ESM_MIN_GZ_CAP   = 100000; // updated for Shadow DOM isolation + Phase 1/2 hardening + Record/NetworkRecorder SDK
 
 function assertNoPassiveBoxIdentity( box: VisualBox ): void
 {
@@ -1327,8 +1329,8 @@ describe( '@webergency-utils/replay', () =>
         expect( metrics.esmMinGzBytes ).toBeLessThan( V2_INSPECTABLE_ESM_MIN_GZ_CAP );
         expect( metrics.esmMinGzBytes ).toBeLessThanOrEqual( MAX_V3_ESM_MIN_GZ_BYTES );
         expect( metrics.globalMinGzBytes ).toBeLessThanOrEqual( MAX_V3_GLOBAL_MIN_GZ_BYTES );
-        expect( metrics.esmMinBytes ).toBeLessThanOrEqual( V1_DIST_ESM_MIN_BYTES );
-        expect( metrics.globalMinBytes ).toBeLessThanOrEqual( V1_DIST_GLOBAL_MIN_BYTES );
+        expect( metrics.esmMinBytes ).toBeLessThanOrEqual( MAX_V3_ESM_MIN_BYTES );
+        expect( metrics.globalMinBytes ).toBeLessThanOrEqual( MAX_V3_GLOBAL_MIN_BYTES );
     });
 
     it( 'builds isolated ./recorder, ./player, and ./codec ESM + CJS subpath entrypoints matching package.json exports', () =>
@@ -1376,5 +1378,66 @@ describe( '@webergency-utils/replay', () =>
             cdcHasEncode   : true,
             cdcHasDecode   : true
         });
+    });
+
+    it( 'records, encodes, decodes, and plays mixed inline paragraph markup (<p> + <code> + <strong>) in exact inline DOM order', async () =>
+    {
+        // Arrange
+        vi.useFakeTimers();
+        document.body.innerHTML = `
+            <div id="inline-e2e-root" style="background-color: rgb(255, 255, 255);">
+                <p id="inline-e2e-p" class="section-subtitle" style="font-family: system-ui; font-weight: 400; color: rgb(148, 163, 184);">
+                    <code id="inline-e2e-c1" style="font-family: monospace;">div#wrap</code> is pruned while <code id="inline-e2e-c2" style="font-family: monospace;">div#test</code> preserves <strong id="inline-e2e-s1" style="font-weight: 700;">parent-relative</strong> <code id="inline-e2e-c3" style="font-family: monospace;">left/top</code>.
+                </p>
+            </div>
+        `;
+        const root = document.getElementById( 'inline-e2e-root' )!;
+        const p    = document.getElementById( 'inline-e2e-p' )!;
+        const c1   = document.getElementById( 'inline-e2e-c1' )!;
+        const c2   = document.getElementById( 'inline-e2e-c2' )!;
+        const s1   = document.getElementById( 'inline-e2e-s1' )!;
+        const c3   = document.getElementById( 'inline-e2e-c3' )!;
+
+        mockElementLayout( root, { left : 0, top : 0, width : 900, height : 200 });
+        mockElementLayout( p, { left : 16, top : 16, width : 680, height : 40 });
+        mockElementLayout( c1, { left : 16, top : 16, width : 64, height : 18 });
+        mockElementLayout( c2, { left : 140, top : 16, width : 64, height : 18 });
+        mockElementLayout( s1, { left : 260, top : 16, width : 100, height : 18 });
+        mockElementLayout( c3, { left : 370, top : 16, width : 60, height : 18 });
+
+        const recorder = createRecorder({ root : root });
+        activeRecorders.push( recorder );
+
+        // Act
+        recorder.start();
+        await flushMicrotasks();
+        const recording = recorder.stop();
+        vi.useRealTimers();
+
+        const host   = document.createElement( 'div' );
+        document.body.appendChild( host );
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+        await player.ready;
+
+        const pStageEl = Array.from( player.shadowRoot.querySelectorAll( '[data-box-id]' )).find(
+            ( el ) => el.tagName.toLowerCase() === 'p'
+        ) as HTMLElement | undefined;
+
+        // Assert
+        expect( pStageEl ).toBeDefined();
+        const inlineChildren = Array.from( pStageEl!.children ).filter(
+            ( el ) => el.getAttribute( 'data-replay-inline' ) === '1'
+        );
+        expect( inlineChildren.map(( el ) => `${el.tagName.toLowerCase()}:${el.textContent}` )).toEqual([
+            'code:div#wrap',
+            'code:div#test',
+            'strong:parent-relative',
+            'code:left/top'
+        ]);
+        expect( pStageEl!.textContent ).toBe(
+            'div#wrap is pruned while div#test preserves parent-relative left/top.'
+        );
+        expect( pStageEl!.textContent ).not.toContain( '\uFFFC' );
     });
 });

@@ -1063,6 +1063,39 @@ describe( 'flaws (U5)', () =>
             { type : REPLAY_EVENT_TYPE.PATCH, timestamp : 1400, upserts : [], moves : [], removals : [], ...partial }
         );
 
+        it( 'keeps the dead-control timer when unrelated existing boxes restyle, move, or animate within the 300ms response window', () =>
+        {
+            // Arrange
+            const { detector, onFlaw } = setup({ isRelatedBox : ( id ) => id === 5 });
+            const previousBoxes        = new Map<number, VisualBox>([
+                [ 10, createBox({ id : 10, tag : 'button', styleId : 1, text : 'Dead CTA' }) ],
+                [ 77, createBox({ id : 77, tag : 'span', styleId : 1, text : '12:00:01' }) ],
+                [ 88, createBox({ id : 88, tag : 'div', styleId : 1 }) ]
+            ]);
+
+            // Act: unrelated ticker text/restyle, unrelated move, and unrelated spinner animation all inside 300ms
+            vi.advanceTimersByTime( 50 );
+            detector.notifyPatch(
+                patchOf({ timestamp : 1050, upserts : [ createBox({ id : 77, tag : 'span', styleId : 2, text : '12:00:02' }) ] }),
+                { previousBoxes : previousBoxes }
+            );
+            vi.advanceTimersByTime( 50 );
+            detector.notifyPatch(
+                patchOf({ timestamp : 1100, moves : [ { id : 88, x : 10, y : 20, w : 30, h : 30 } as never ] }),
+                { previousBoxes : previousBoxes }
+            );
+            vi.advanceTimersByTime( 50 );
+            detector.notifyAnimation( 99 );
+            const stillPendingAt150ms = detector.hasPendingChecks;
+
+            vi.advanceTimersByTime( 500 );
+
+            // Assert
+            expect( stillPendingAt150ms ).toBe( true );
+            expect( onFlaw ).toHaveBeenCalledTimes( 1 );
+            expect( onFlaw.mock.calls[ 0 ]?.[ 0 ]?.kind ).toBe( REPLAY_FLAW_KIND.DEAD_CONTROL );
+        });
+
         it( 'keeps the dead-control timer when unrelated existing boxes restyle or move after the immediate response window', () =>
         {
             // Arrange

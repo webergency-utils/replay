@@ -152,7 +152,7 @@ const ACTIONABLE_INPUT_TYPES    = /* @__PURE__ */ new Set( 'button,submit,reset,
 const TEXT_ENTRY_ROLES          = /* @__PURE__ */ new Set( 'textbox,searchbox,spinbutton'.split( ',' ));
 const EXCLUDED_LINK_PROTOCOLS   = /* @__PURE__ */ new Set( 'mailto:,tel:,sms:,blob:,data:'.split( ',' ));
 const NON_STYLE_BOX_KEYS        = /* @__PURE__ */ (
-    'tag,x,y,w,h,order,parentId,interactive,clip,scrollable,hidden,placeholderLabel,scrollLeft,scrollTop,fixed,text,value,placeholder,inputType,checked,disabled,src,svg'
+    'tag,x,y,w,h,order,parentId,interactive,clip,scrollable,hidden,placeholderLabel,scrollLeft,scrollTop,fixed,inline,text,value,placeholder,inputType,checked,disabled,src,svg'
 ).split( ',' ) as ReadonlyArray<keyof VisualBox>;
 
 function formatErrorInstance( err: Error ): string
@@ -517,7 +517,7 @@ export class FlawDetector
 
         for( const [ checkId, pending ] of this.#pendingR12Checks )
         {
-            const affected = mounted || this.#isInResponseWindow( pending ) || this.#isTouched( touched, pending.targetId, pending.clickedEl );
+            const affected = mounted || this.#isTouched( touched, pending.targetId, pending.clickedEl );
 
             if( affected && ( patch.moves.length || !this.#isSelfFocusRingOnlyPatch( pending, effectiveUpserts, context )))
             {
@@ -563,7 +563,7 @@ export class FlawDetector
 
     notifyInput(): void { this.clearTimers() }
 
-    // With a target id only checks related to that element (or still inside the response window) are cancelled; background animations are ignored
+    // With a target id only checks related to that element are cancelled; background animations are ignored
     notifyAnimation( targetId?: number ): void
     {
         if( targetId === undefined )
@@ -577,7 +577,7 @@ export class FlawDetector
 
         for( const [ checkId, pending ] of this.#pendingR12Checks )
         {
-            if( this.#isInResponseWindow( pending ) || this.#isTouched([ targetId ], pending.targetId, pending.clickedEl ))
+            if( this.#isTouched([ targetId ], pending.targetId, pending.clickedEl ))
             {
                 this.#dropPending( checkId, pending );
             }

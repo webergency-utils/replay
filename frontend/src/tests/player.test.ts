@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import * as ReplayIndex from '../index';
+import * as StateFolderModule from '../state-folder';
 import
 {
     compressReplayFrame,
@@ -1304,7 +1305,7 @@ describe( 'ReplayPlayer (U6 Protocol v3 Video Stage & Scrubber Pins)', () =>
 
         // Act
         document.head.replaceChildren();
-        const player = createPlayer( host, recording );
+        const player = createPlayer( host, recording, { showSkipped : true });
         activePlayers.push( player );
 
         const scopedStyleEl = player.shadowRoot.querySelector( 'style[data-replay-scoped-styles="1"]' );
@@ -5030,7 +5031,8 @@ describe( 'ReplayPlayer (U6 Protocol v3 Video Stage & Scrubber Pins)', () =>
         const styleText = player.shadowRoot.querySelector( 'style[data-replay-scoped-styles="1"]' )?.textContent ?? '';
 
         // Assert
-        expect( styleText ).toContain( '@font-face{font-family:Inter;src:url("data:font/woff2;base64,AAAA") format("woff2")}' );
+        expect( styleText ).toMatch( /@font-face\{font-family:"__rp_rs-\d+_Inter";src:url\("data:font\/woff2;base64,AAAA"\) format\("woff2"\)\}/ );
+        expect( styleText ).not.toContain( 'font-family:Inter;' );
         expect( styleText ).not.toContain( 'Evil' );
         expect( styleText ).not.toContain( '@import' );
     });
@@ -5253,5 +5255,1161 @@ describe( 'ReplayPlayer (U6 Protocol v3 Video Stage & Scrubber Pins)', () =>
         expect( shadowCss ).not.toContain( 'url("")' );
         expect( errorCalls ).toContain( 'Zero-ms boot error' );
         expect( fsStates ).toEqual([ true, false ]);
+    });
+
+    it( 'preserves rebased durationMs when an earlier chunk arrives after a zero-duration single-snapshot chunk', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const laterChunk = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 2,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Later Snapshot' }) ]
+                }
+            ],
+            {
+                duration        : 0,
+                mode            : REPLAY_CAPTURE_MODE.RING_BUFFER,
+                sessionId       : 'sess-zero-rebase',
+                sessionOffsetMs : 5000
+            }
+        );
+        const earlierChunk = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 2,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Earlier Snapshot' }) ]
+                }
+            ],
+            {
+                duration        : 1000,
+                mode            : REPLAY_CAPTURE_MODE.RING_BUFFER,
+                sessionId       : 'sess-zero-rebase',
+                sessionOffsetMs : 0
+            }
+        );
+
+        // Act
+        const player = createPlayer( host, laterChunk );
+        activePlayers.push( player );
+        const initialDuration = player.duration;
+        player.appendChunk( earlierChunk );
+        player.seek( 5000 );
+        const textAtRebasedEnd = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        // Assert
+        expect( initialDuration ).toBe( 0 );
+        expect( player.duration ).toBe( 5000 );
+        expect( textAtRebasedEnd ).toBe( 'Later Snapshot' );
+    });
+
+    it( 'seeds nextExpectedFrameNumber for multi-frame mid-session slices [fn5, fn6] starting at fn > 1 with sb undefined', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+        const dict = createSessionDictionaryState();
+
+        const frame5 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 2,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Mid-Session Frame 5' }) ]
+                }
+            ],
+            {
+                duration        : 1000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-mid',
+                frameNumber     : 5,
+                sessionOffsetMs : 4000
+            },
+            dict
+        );
+        const frame6 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 500,
+                    upserts   : [ createBox({ id : 1, text : 'Mid-Session Frame 6' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            {
+                duration        : 1000,
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-mid',
+                frameNumber     : 6,
+                sessionOffsetMs : 5000
+            },
+            dict
+        );
+
+        // Act (also pass unsorted [frame6, frame5] to verify sortReplayFrameBatch + seeding)
+        const player = createPlayer( host, [ frame6, frame5 ]);
+        activePlayers.push( player );
+        const textAtStart = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+        player.seek( 1500 );
+        const textAtFrame6 = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+
+        // Assert
+        expect( frame5.sb ).toBeUndefined();
+        expect( frame6.sb ).toBeGreaterThan( 0 );
+        expect( player.duration ).toBe( 2000 );
+        expect( textAtStart ).toBe( 'Mid-Session Frame 5' );
+        expect( textAtFrame6 ).toBe( 'Mid-Session Frame 6' );
+    });
+
+    it( 'cleans up WAAPI/ripples/UI/tick on Flaw-Reel loop wrap, fires reverse edge events, and guards re-entrant callbacks', () =>
+    {
+        // Arrange
+        let nowMs     = 1000;
+        let nextRafId = 0;
+        const rafMap  = new Map<number, FrameRequestCallback>();
+        vi.spyOn( performance, 'now' ).mockImplementation(() => nowMs );
+        vi.spyOn( window, 'requestAnimationFrame' ).mockImplementation(( cb: FrameRequestCallback ) =>
+        {
+            const id = ++nextRafId;
+            rafMap.set( id, cb );
+
+            return id;
+        });
+        vi.spyOn( window, 'cancelAnimationFrame' ).mockImplementation(( id: number ) =>
+        {
+            rafMap.delete( id );
+        });
+
+        const flushNextRaf = ( advanceMs: number ): void =>
+        {
+            nowMs += advanceMs;
+            const entries = Array.from( rafMap.entries());
+            rafMap.clear();
+
+            for( const [ , cb ] of entries ){ cb( nowMs ) }
+        };
+
+        const cancelCalls: number[] = [];
+        const proto = HTMLElement.prototype as unknown as { animate? : ( ...args: unknown[]) => unknown };
+        const origAnimate = proto.animate;
+        proto.animate = () => ({
+            playbackRate : 1,
+            currentTime  : 0,
+            cancel       : () => { cancelCalls.push( 1 ) }
+        });
+        cleanupCallbacks.push(() =>
+        {
+            proto.animate = origAnimate;
+        });
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 2,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Anim Box' }) ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ANIMATION,
+                    timestamp : 0,
+                    duration  : 12000,
+                    targetId  : 1,
+                    easing    : 'linear',
+                    keyframes :
+                    [
+                        { offset : 0, opacity : '0.4' },
+                        { offset : 1, opacity : '1' }
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.CLICK,
+                    timestamp : 1100,
+                    x         : 40,
+                    y         : 40,
+                    targetId  : 1
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 1000,
+                    source    : 'onerror',
+                    message   : 'Win1 Err'
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 2500,
+                    source    : 'onerror',
+                    message   : 'Win1 End Edge Err'
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 12000,
+                    source    : 'onerror',
+                    message   : 'Win2 End Edge Err'
+                }
+            ],
+            { duration : 12000 }
+        );
+
+        const ticks: number[]  = [];
+        const errors: string[] = [];
+        const player = createPlayer( host, recording, {
+            loop     : true,
+            flawReel : true,
+            onTick   : ( t ) => ticks.push( t ),
+            onError  : ( ev ) => errors.push( ev.message )
+        });
+        activePlayers.push( player );
+
+        // 1) Forward Flaw-Reel loop wrap cleans up WAAPI handles, ripples, UI, and emits tick
+        const windows = player.getFlawWindows();
+        expect( windows.length ).toBe( 2 );
+        player.play();
+        player.seek( windows[ 1 ]!.endMs - 10 );
+        cancelCalls.length = 0;
+        ticks.length       = 0;
+        flushNextRaf( 50 ); // crosses end of last window -> wraps to windows[0].startMs
+
+        expect( player.currentTime ).toBe( windows[ 0 ]!.startMs );
+        expect( cancelCalls.length ).toBeGreaterThan( 0 );
+        expect( player.shadowRoot.querySelectorAll( '[data-replay-click-ripple]' ).length ).toBe( 0 );
+        expect( ticks[ ticks.length - 1 ]).toBe( windows[ 0 ]!.startMs );
+        const scrubber = player.shadowRoot.querySelector( 'input[type="range"]' ) as HTMLInputElement;
+        expect( Number( scrubber.value )).toBe( windows[ 0 ]!.startMs );
+
+        // 2) Reverse Flaw-Reel fires edge events at durationMs (wrap) and adjWin.endMs (jump)
+        player.pause();
+        errors.length = 0;
+        player.setSpeed( -1 );
+        player.seek( windows[ 1 ]!.endMs );
+        player.play();
+        flushNextRaf( 50 ); // starts at durationMs (12000) going reverse -> must fire Win2 End Edge Err
+        expect( errors ).toContain( 'Win2 End Edge Err' );
+
+        // Jump from windows[1].startMs to windows[0].endMs in reverse
+        errors.length = 0;
+        player.seek( windows[ 1 ]!.startMs + 10 );
+        flushNextRaf( 50 ); // exits windows[1].startMs -> jumps to windows[0].endMs (4000? wait win1 has error at 2500 -> endMs 4000)
+        // Also test an error sitting exactly on windows[0].endMs by creating a focused reverse-edge recording:
+        player.pause();
+
+        const edgeHost = document.createElement( 'div' );
+        document.body.appendChild( edgeHost );
+        const edgeErrors: string[] = [];
+        const edgeRec = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 400,
+                    viewportH     : 300,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 1,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Edge' }) ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 1000,
+                    source    : 'onerror',
+                    message   : 'W1 Base'
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 10000,
+                    source    : 'onerror',
+                    message   : 'W2 Base'
+                }
+            ],
+            { duration : 10000 }
+        );
+        // Place a click/error right at W1's exact endMs (1000 + postRoll = 2500 -> wait: adding an error at 2500 extends W1;
+        // so test W2's exact endMs = durationMs = 10000 on reverse loop wrap!)
+        const edgePlayer = createPlayer( edgeHost, edgeRec, {
+            loop     : true,
+            flawReel : true,
+            speed    : -1,
+            onError  : ( ev ) => edgeErrors.push( ev.message )
+        });
+        activePlayers.push( edgePlayer );
+        const edgeWins = edgePlayer.getFlawWindows();
+        edgePlayer.seek( edgeWins[ 0 ]!.startMs + 10 );
+        edgePlayer.play();
+        flushNextRaf( 50 ); // wraps reverse from W1 start to W2 end (10000)
+        expect( edgePlayer.currentTime ).toBe( 10000 );
+        flushNextRaf( 50 ); // steps backward from 10000 -> must fire W2 Base at 10000!
+        expect( edgeErrors ).toContain( 'W2 Base' );
+
+        // 3) Re-entrant callbacks: onError calling pause() or seek() must not be overwritten
+        const reHost = document.createElement( 'div' );
+        document.body.appendChild( reHost );
+        let mode: 'pause' | 'seek' = 'pause';
+        let rePlayer!: ReplayPlayer;
+        rePlayer = createPlayer( reHost, edgeRec, {
+            loop    : true,
+            onError : ( ev ) =>
+            {
+                if( ev.message === 'W2 Base' )
+                {
+                    if( mode === 'pause' ){ rePlayer.pause() }
+                    else { rePlayer.seek( 4200 ) }
+                }
+            }
+        });
+        activePlayers.push( rePlayer );
+
+        rePlayer.seek( 9950 );
+        rePlayer.play();
+        flushNextRaf( 100 ); // reaches 10000, fires W2 Base -> callback calls pause()
+        expect( rePlayer.isPlaying ).toBe( false );
+        expect( rePlayer.currentTime ).toBe( 10000 ); // must NOT have looped to 0!
+
+        mode = 'seek';
+        rePlayer.seek( 9950 );
+        rePlayer.play();
+        flushNextRaf( 100 ); // reaches 10000, fires W2 Base -> callback calls seek(4200)
+        expect( rePlayer.isPlaying ).toBe( true );
+        expect( rePlayer.currentTime ).toBe( 4200 ); // must NOT have looped to 0!
+        flushNextRaf( 50 ); // playback must continue smoothly from 4200
+        expect( rePlayer.currentTime ).toBe( 4250 );
+    });
+
+    it( 'scopes @font-face family names per player instance in document.head and scopedStyleEl without host hijack or cross-player collision', () =>
+    {
+        // Arrange
+        const hostA = document.createElement( 'div' );
+        const hostB = document.createElement( 'div' );
+        document.body.append( hostA, hostB );
+
+        const makeFontRecording = ( url: string ) => createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 400,
+                    viewportH     : 300,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 2,
+                    skippedNodes  : 0,
+                    fonts         : `@font-face{font-family:"Inter";src:url("${url}") format("woff2")}`,
+                    boxes         : [ createBox({ id : 1, styleId : 1, text : 'Scoped Font' }) ]
+                }
+            ],
+            {
+                rootStyle : { fontFamily : '"Inter", sans-serif' },
+                styles :
+                {
+                    1 : { fontFamily : 'Inter, system-ui, sans-serif', font : '600 14px/20px "Inter", sans-serif' }
+                }
+            }
+        );
+
+        // Act
+        const playerA = createPlayer( hostA, makeFontRecording( 'https://cdn-a.example/inter.woff2' ));
+        const playerB = createPlayer( hostB, makeFontRecording( 'https://cdn-b.example/inter.woff2' ));
+        activePlayers.push( playerA, playerB );
+
+        const headStyles = Array.from( document.head.querySelectorAll( 'style[data-replay-fonts]' ));
+        const headCssA   = headStyles[ 0 ]?.textContent ?? '';
+        const headCssB   = headStyles[ 1 ]?.textContent ?? '';
+        const stageIdA   = headStyles[ 0 ]?.getAttribute( 'data-replay-fonts' ) ?? '';
+        const stageIdB   = headStyles[ 1 ]?.getAttribute( 'data-replay-fonts' ) ?? '';
+        const scopedCssA = playerA.shadowRoot.querySelector( 'style[data-replay-scoped-styles="1"]' )?.textContent ?? '';
+        const scopedCssB = playerB.shadowRoot.querySelector( 'style[data-replay-scoped-styles="1"]' )?.textContent ?? '';
+
+        playerA.destroy();
+        const remainingAfterA = document.head.querySelectorAll( 'style[data-replay-fonts]' ).length;
+        playerB.destroy();
+        const remainingAfterB = document.head.querySelectorAll( 'style[data-replay-fonts]' ).length;
+
+        // Assert
+        expect( headStyles.length ).toBe( 2 );
+        expect( stageIdA ).not.toBe( stageIdB );
+        expect( headCssA ).toContain( `font-family:"__rp_${stageIdA}_Inter"` );
+        expect( headCssB ).toContain( `font-family:"__rp_${stageIdB}_Inter"` );
+        expect( headCssA ).not.toContain( 'font-family:"Inter"' );
+        expect( headCssB ).not.toContain( 'font-family:"Inter"' );
+        expect( scopedCssA ).toContain( `font-family:"__rp_${stageIdA}_Inter", system-ui, sans-serif` );
+        expect( scopedCssA ).toContain( `font:600 14px/20px "__rp_${stageIdA}_Inter", sans-serif` );
+        expect( scopedCssA ).toContain( `font-family:"__rp_${stageIdA}_Inter", sans-serif` );
+        expect( scopedCssB ).toContain( `font-family:"__rp_${stageIdB}_Inter", system-ui, sans-serif` );
+        expect( remainingAfterA ).toBe( 1 );
+        expect( remainingAfterB ).toBe( 0 );
+    });
+
+    it( 'strips dangling filter and marker-* URL-ref attributes from sanitized SVGs while preserving valid gradient fill refs', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const rawSvg = '<svg viewBox="0 0 24 24">'
+            + '<defs>'
+            + '<linearGradient id="grad"><stop offset="0%" stop-color="#fff"/><stop offset="100%" stop-color="#000"/></linearGradient>'
+            + '<filter id="glow"><feGaussianBlur stdDeviation="2"/></filter>'
+            + '<marker id="arrow"><path d="M0 0L4 2L0 4Z"/></marker>'
+            + '</defs>'
+            + '<path d="M2 2L20 20" fill="url(#grad)" filter="url(#glow)" marker-start="url(#arrow)" marker-mid="url(#arrow)" marker-end="url(#arrow)"/>'
+            + '</svg>';
+
+        const recording = createRecording([
+            {
+                type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                timestamp     : 0,
+                viewportW     : 400,
+                viewportH     : 300,
+                scrollX       : 0,
+                scrollY       : 0,
+                background    : '#ffffff',
+                totalDomNodes : 2,
+                skippedNodes  : 0,
+                boxes         : [ createBox({ id : 1, tag : 'svg', svg : rawSvg }) ]
+            }
+        ]);
+
+        // Act
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+        const svgEl  = player.shadowRoot.querySelector( '[data-box-id="1"] svg' );
+        const pathEl = svgEl?.querySelector( 'path' );
+
+        // Assert
+        expect( svgEl?.querySelector( 'filter' )).toBeNull();
+        expect( svgEl?.querySelector( 'marker' )).toBeNull();
+        expect( pathEl ).not.toBeNull();
+        expect( pathEl?.getAttribute( 'filter' )).toBeNull();
+        expect( pathEl?.getAttribute( 'marker-start' )).toBeNull();
+        expect( pathEl?.getAttribute( 'marker-mid' )).toBeNull();
+        expect( pathEl?.getAttribute( 'marker-end' )).toBeNull();
+        expect( pathEl?.getAttribute( 'fill' )).toMatch( /^url\(#replay-svg-rs-\d+-1-grad\)$/ );
+    });
+
+    it( 'does not insert scroll sentinel spans inside void or form stage elements (input, textarea, img)', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording([
+            {
+                type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                timestamp     : 0,
+                viewportW     : 800,
+                viewportH     : 600,
+                scrollX       : 0,
+                scrollY       : 0,
+                background    : '#ffffff',
+                totalDomNodes : 5,
+                skippedNodes  : 0,
+                boxes :
+                [
+                    createBox({ id : 1, tag : 'div', scrollable : true, scrollTop : 40, scrollLeft : 10, text : 'Scrollable Div' }),
+                    createBox({ id : 2, tag : 'input', scrollable : true, scrollTop : 10, value : 'hello' }),
+                    createBox({ id : 3, tag : 'textarea', scrollable : true, scrollTop : 40, value : 'multi\nline\ntext' }),
+                    createBox({ id : 4, tag : 'img', scrollable : true, scrollTop : 10, src : 'https://cdn.example.com/pic.png' })
+                ]
+            }
+        ]);
+
+        // Act
+        const player     = createPlayer( host, recording );
+        activePlayers.push( player );
+        const divEl      = player.shadowRoot.querySelector( '[data-box-id="1"]' );
+        const inputEl    = player.shadowRoot.querySelector( '[data-box-id="2"]' );
+        const textareaEl = player.shadowRoot.querySelector( '[data-box-id="3"]' );
+        const imgEl      = player.shadowRoot.querySelector( '[data-box-id="4"]' );
+
+        // Assert
+        expect( divEl?.querySelector( '[data-ss="1"]' )).not.toBeNull();
+        expect( inputEl?.querySelector( '[data-ss="1"]' )).toBeNull();
+        expect( textareaEl?.querySelector( '[data-ss="1"]' )).toBeNull();
+        expect( imgEl?.querySelector( '[data-ss="1"]' )).toBeNull();
+    });
+
+    it( 'keeps player.ready scoped to initial load / loadRecording and does not swallow errors in queued sync appendChunk', async () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const initRec = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 2,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Initial Ready' }) ]
+                }
+            ],
+            { duration : 1000, sessionId : 'sess-ready-scope', frameNumber : 1 }
+        );
+        const gzInit      = await compressReplayFrame( initRec );
+        const corruptGzip = new Uint8Array([ 0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff, 0xff ]);
+
+        // 1) Rejected binary appendChunk must NOT turn player.ready into a rejected promise
+        const player = createPlayer( host, initRec );
+        activePlayers.push( player );
+        const initialReady = player.ready;
+        await expect( player.appendChunk( corruptGzip )).rejects.toThrow();
+        expect( player.ready ).toBe( initialReady );
+        await expect( player.ready ).resolves.toBeUndefined();
+
+        // 2) Queued sync appendChunk behind in-flight binary loadRecording must not overwrite ready or swallow errors
+        vi.useFakeTimers();
+        const restoreDelayed = stubCompressionStreams({ delayMs : 40 });
+        cleanupCallbacks.push( restoreDelayed );
+
+        const unhandled: unknown[] = [];
+        const onUnhandled = ( reason: unknown ): void => { unhandled.push( reason ) };
+        process.on( 'unhandledRejection', onUnhandled );
+        cleanupCallbacks.push(() => { process.off( 'unhandledRejection', onUnhandled ) });
+
+        const badDeltaChunk = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 200,
+                    upserts   : [ createBox({ id : 1, text : 'Bad Delta' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            { duration : 1000, sessionId : 'sess-ready-scope', frameNumber : 2 }
+        );
+        badDeltaChunk.sb = 9999; // invalid stringBase > baseStrings.length -> throws during applyAppendedFrames
+
+        const loadProm = player.loadRecording( gzInit );
+        player.appendChunk( badDeltaChunk );
+
+        await vi.advanceTimersByTimeAsync( 60 );
+        await expect( loadProm ).resolves.toBeUndefined();
+        await expect( player.ready ).resolves.toBeUndefined();
+        await Promise.resolve();
+        await Promise.resolve();
+
+        expect( unhandled.length ).toBe( 1 );
+        expect( String( unhandled[ 0 ])).toMatch( /stringBase|dictionary|sb/i );
+    });
+
+    it( 'interleaves text runs and inline:true children in DOM order with data-replay-inline styling and reconciles patches/seeks cleanly', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 8,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({
+                            id         : 1,
+                            tag        : 'p',
+                            x          : 20,
+                            y          : 20,
+                            w          : 600,
+                            h          : 48,
+                            order      : 1,
+                            scrollable : true,
+                            text       : '\uFFFC is pruned while \uFFFC preserves \uFFFC.'
+                        }),
+                        createBox({ id : 2, tag : 'code', parentId : 1, x : 0, y : 0, w : 60, h : 18, order : 2, inline : true, styleId : 2, text : 'div#wrap' }),
+                        createBox({ id : 3, tag : 'code', parentId : 1, x : 120, y : 0, w : 60, h : 18, order : 3, inline : true, styleId : 2, text : 'div#test' }),
+                        createBox({ id : 4, tag : 'strong', parentId : 1, x : 240, y : 0, w : 80, h : 18, order : 4, inline : true, styleId : 3, text : 'left/top' }),
+                        createBox({ id : 5, tag : 'span', parentId : 1, x : 540, y : 4, w : 40, h : 18, order : 5, text : 'ABS' })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 500,
+                    upserts :
+                    [
+                        createBox({
+                            id         : 1,
+                            tag        : 'p',
+                            x          : 20,
+                            y          : 20,
+                            w          : 600,
+                            h          : 48,
+                            order      : 1,
+                            scrollable : true,
+                            text       : 'Updated \uFFFC only.'
+                        }),
+                        createBox({ id : 2, tag : 'code', parentId : 1, x : 0, y : 0, w : 60, h : 18, order : 2, inline : true, styleId : 2, text : 'div#wrap' })
+                    ],
+                    moves    : [],
+                    removals : [ 3, 4 ]
+                }
+            ],
+            {
+                duration : 1000,
+                styles :
+                {
+                    1 : { color : 'rgb(15, 23, 42)' },
+                    2 : { fontFamily : 'monospace' },
+                    3 : { fontWeight : '700', display : 'inline-block' }
+                }
+            }
+        );
+
+        // Act
+        const player     = createPlayer( host, recording );
+        activePlayers.push( player );
+        const scopedCss  = player.shadowRoot.querySelector( '[data-replay-scoped-styles="1"]' )?.textContent ?? '';
+        const pEl        = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement;
+        const c1El       = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLElement;
+        const c2El       = player.shadowRoot.querySelector( '[data-box-id="3"]' ) as HTMLElement;
+        const s1El       = player.shadowRoot.querySelector( '[data-box-id="4"]' ) as HTMLElement;
+        const absEl      = player.shadowRoot.querySelector( '[data-box-id="5"]' ) as HTMLElement;
+        const initialSeq = Array.from( pEl.children ).map(( c ) =>
+            c.getAttribute( 'data-replay-text' ) === '1'
+                ? `T:${c.textContent}`
+                : ( c.getAttribute( 'data-ss' ) === '1' ? 'SS' : `B:${c.getAttribute( 'data-box-id' )}:${c.getAttribute( 'data-replay-inline' ) ?? '0'}` )
+        );
+
+        // Assert initial frame (t = 0)
+        expect( scopedCss ).toContain( '[data-replay-inline="1"]){position:static;left:auto;top:auto;width:auto;height:auto;display:inline}' );
+        expect( initialSeq ).toEqual([
+            'B:2:1',
+            'T: is pruned while ',
+            'B:3:1',
+            'T: preserves ',
+            'B:4:1',
+            'T:.',
+            'B:5:0',
+            'SS'
+        ]);
+        expect( pEl.textContent ).toBe( 'div#wrap is pruned while div#test preserves left/top.ABS' );
+        expect( c1El.style.left ).toBe( '' );
+        expect( c1El.style.width ).toBe( '' );
+        expect( c2El.getAttribute( 'data-replay-inline' )).toBe( '1' );
+        expect( s1El.getAttribute( 'data-replay-inline' )).toBe( '1' );
+        expect( absEl.getAttribute( 'data-replay-inline' )).toBeNull();
+        expect( absEl.style.left ).toBe( '540px' );
+
+        // Act: seek forward to patch (t = 500) and back to t = 0
+        player.seek( 500 );
+        const patchedSeq = Array.from( pEl.children ).map(( c ) =>
+            c.getAttribute( 'data-replay-text' ) === '1'
+                ? `T:${c.textContent}`
+                : ( c.getAttribute( 'data-ss' ) === '1' ? 'SS' : `B:${c.getAttribute( 'data-box-id' )}:${c.getAttribute( 'data-replay-inline' ) ?? '0'}` )
+        );
+        player.seek( 0 );
+        const rewoundSeq = Array.from( pEl.children ).map(( c ) =>
+            c.getAttribute( 'data-replay-text' ) === '1'
+                ? `T:${c.textContent}`
+                : ( c.getAttribute( 'data-ss' ) === '1' ? 'SS' : `B:${c.getAttribute( 'data-box-id' )}:${c.getAttribute( 'data-replay-inline' ) ?? '0'}` )
+        );
+
+        // Assert patch & seek reconciliation (no duplicated text runs or lost children)
+        expect( patchedSeq ).toEqual([ 'T:Updated ', 'B:2:1', 'T: only.', 'B:5:0', 'SS' ]);
+        expect( rewoundSeq ).toEqual( initialSeq );
+    });
+
+    it( 'wires options.showSkipped: hides skipped/broken media placeholder labels by default and displays them when showSkipped is true', () =>
+    {
+        // Arrange
+        const hostDefault = document.createElement( 'div' );
+        const hostShown   = document.createElement( 'div' );
+        document.body.appendChild( hostDefault );
+        document.body.appendChild( hostShown );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 4,
+                    skippedNodes  : 2,
+                    boxes :
+                    [
+                        createBox({
+                            id               : 1,
+                            tag              : 'canvas',
+                            x                : 20,
+                            y                : 20,
+                            w                : 140,
+                            h                : 100,
+                            placeholderLabel : 'CANVAS 140×100'
+                        }),
+                        createBox({
+                            id               : 2,
+                            tag              : 'iframe',
+                            x                : 180,
+                            y                : 20,
+                            w                : 320,
+                            h                : 180,
+                            placeholderLabel : 'IFRAME 320×180'
+                        }),
+                        createBox({
+                            id  : 3,
+                            tag : 'img',
+                            x   : 20,
+                            y   : 140,
+                            w   : 180,
+                            h   : 120,
+                            src : 'https://cdn.example.com/broken.png'
+                        })
+                    ]
+                }
+            ],
+            { duration : 500 }
+        );
+
+        // Act
+        const defaultPlayer = createPlayer( hostDefault, recording );
+        const shownPlayer   = createPlayer( hostShown, recording, { showSkipped : true });
+        activePlayers.push( defaultPlayer, shownPlayer );
+
+        const defaultImg = defaultPlayer.shadowRoot.querySelector( '[data-box-id="3"]' ) as HTMLImageElement | null;
+        const shownImg   = shownPlayer.shadowRoot.querySelector( '[data-box-id="3"]' ) as HTMLImageElement | null;
+        defaultImg?.dispatchEvent( new Event( 'error' ));
+        shownImg?.dispatchEvent( new Event( 'error' ));
+
+        const defaultCanvas = defaultPlayer.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement | null;
+        const defaultIframe = defaultPlayer.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLElement | null;
+        const defaultBroken = defaultPlayer.shadowRoot.querySelector( '[data-box-id="3"]' ) as HTMLElement | null;
+
+        const shownCanvas = shownPlayer.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement | null;
+        const shownIframe = shownPlayer.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLElement | null;
+        const shownBroken = shownPlayer.shadowRoot.querySelector( '[data-box-id="3"]' ) as HTMLElement | null;
+
+        // Assert: default (showSkipped: false) keeps placeholder box/geometry without label text
+        expect( defaultCanvas?.dataset.replayPlaceholder ).toBe( '1' );
+        expect( defaultCanvas?.style.width ).toBe( '140px' );
+        expect( defaultCanvas?.textContent ).toBe( '' );
+        expect( defaultIframe?.dataset.replayPlaceholder ).toBe( '1' );
+        expect( defaultIframe?.textContent ).toBe( '' );
+        expect( defaultBroken?.dataset.replayPlaceholder ).toBe( '1' );
+        expect( defaultBroken?.textContent ).toBe( '' );
+
+        // Assert: showSkipped: true renders placeholder labels
+        expect( shownCanvas?.dataset.replayPlaceholder ).toBe( '1' );
+        expect( shownCanvas?.textContent ).toBe( 'CANVAS 140×100' );
+        expect( shownIframe?.dataset.replayPlaceholder ).toBe( '1' );
+        expect( shownIframe?.textContent ).toBe( 'IFRAME 320×180' );
+        expect( shownBroken?.dataset.replayPlaceholder ).toBe( '1' );
+        expect( shownBroken?.textContent ).toBe( 'IMG 180×120' );
+    });
+
+    it( 'preserves sibling elements in container on destroy() and restores or removes data-replay-ignore only when set by the player', () =>
+    {
+        // Arrange
+        const hostNoAttr     = document.createElement( 'div' );
+        const siblingBefore  = document.createElement( 'span' );
+        siblingBefore.textContent = 'keep-before';
+        hostNoAttr.appendChild( siblingBefore );
+
+        const hostPresetTrue = document.createElement( 'div' );
+        hostPresetTrue.setAttribute( 'data-replay-ignore', 'true' );
+
+        const hostPresetCustom = document.createElement( 'div' );
+        hostPresetCustom.setAttribute( 'data-replay-ignore', 'false' );
+
+        document.body.append( hostNoAttr, hostPresetTrue, hostPresetCustom );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 2,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Stage' }) ]
+                }
+            ],
+            { duration : 1000 }
+        );
+
+        // Act
+        const playerNoAttr = createPlayer( hostNoAttr, recording );
+        const siblingAfter = document.createElement( 'div' );
+        siblingAfter.textContent = 'keep-after';
+        hostNoAttr.appendChild( siblingAfter );
+
+        const playerPresetTrue   = createPlayer( hostPresetTrue, recording );
+        const playerPresetCustom = createPlayer( hostPresetCustom, recording );
+        activePlayers.push( playerNoAttr, playerPresetTrue, playerPresetCustom );
+
+        const ignoreWhileMountedNoAttr   = hostNoAttr.getAttribute( 'data-replay-ignore' );
+        const ignoreWhileMountedCustom   = hostPresetCustom.getAttribute( 'data-replay-ignore' );
+
+        playerNoAttr.destroy();
+        playerPresetTrue.destroy();
+        playerPresetCustom.destroy();
+
+        // Assert
+        expect( ignoreWhileMountedNoAttr ).toBe( 'true' );
+        expect( ignoreWhileMountedCustom ).toBe( 'true' );
+
+        expect( hostNoAttr.contains( siblingBefore )).toBe( true );
+        expect( hostNoAttr.contains( siblingAfter )).toBe( true );
+        expect( hostNoAttr.querySelector( '[data-replay-player-host]' )).toBeNull();
+        expect( hostNoAttr.hasAttribute( 'data-replay-ignore' )).toBe( false );
+
+        expect( hostPresetTrue.getAttribute( 'data-replay-ignore' )).toBe( 'true' );
+        expect( hostPresetCustom.getAttribute( 'data-replay-ignore' )).toBe( 'false' );
+    });
+
+    it( 'exposes aria-label on scrubber, speed select, and timeline pins, and handles scoped keyboard shortcuts on playerRootEl while respecting form inputs', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, tag : 'button', text : 'Submit', interactive : true }) ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.CLICK,
+                    timestamp : 1500,
+                    x         : 40,
+                    y         : 20,
+                    targetId  : 1,
+                    selector  : 'button.submit'
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 8000,
+                    source    : 'onerror',
+                    message   : 'Submit failed'
+                }
+            ],
+            { duration : 10000 }
+        );
+
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+
+        const playerRoot  = player.shadowRoot.querySelector( '[data-rp]' ) as HTMLElement;
+        const scrubber    = player.shadowRoot.querySelector( 'input[type="range"]' ) as HTMLInputElement;
+        const speedSelect = player.shadowRoot.querySelector( 'select' ) as HTMLSelectElement;
+        const pinButtons  = Array.from( player.shadowRoot.querySelectorAll( '[data-pin-kind]' )) as HTMLButtonElement[];
+
+        // Assert aria-labels
+        expect( scrubber.getAttribute( 'aria-label' )).toBeTruthy();
+        expect( speedSelect.getAttribute( 'aria-label' )).toBeTruthy();
+        expect( pinButtons.length ).toBe( 2 );
+
+        for( const pin of pinButtons )
+        {
+            expect( pin.getAttribute( 'aria-label' )).toBe( pin.title );
+        }
+
+        // Act: scoped shortcuts on playerRoot
+        playerRoot.dispatchEvent( new KeyboardEvent( 'keydown', { key : ' ', bubbles : true }));
+        const playingAfterSpace = player.isPlaying;
+        playerRoot.dispatchEvent( new KeyboardEvent( 'keydown', { key : ' ', bubbles : true }));
+        const pausedAfterSpace = !player.isPlaying;
+
+        playerRoot.dispatchEvent( new KeyboardEvent( 'keydown', { key : 'ArrowRight', bubbles : true }));
+        const timeAfterRight = player.currentTime;
+        playerRoot.dispatchEvent( new KeyboardEvent( 'keydown', { key : 'ArrowRight', shiftKey : true, bubbles : true }));
+        const timeAfterShiftRight = player.currentTime;
+        playerRoot.dispatchEvent( new KeyboardEvent( 'keydown', { key : 'ArrowLeft', bubbles : true }));
+        const timeAfterLeft = player.currentTime;
+        playerRoot.dispatchEvent( new KeyboardEvent( 'keydown', { key : 'ArrowLeft', shiftKey : true, bubbles : true }));
+        const timeAfterShiftLeft = player.currentTime;
+
+        playerRoot.dispatchEvent( new KeyboardEvent( 'keydown', { key : 'f', bubbles : true }));
+        const fsAfterF = player.isFullscreen;
+        playerRoot.dispatchEvent( new KeyboardEvent( 'keydown', { key : 'Escape', bubbles : false }));
+        const fsAfterEsc = player.isFullscreen;
+        playerRoot.dispatchEvent( new KeyboardEvent( 'keydown', { key : 'f', ctrlKey : true, bubbles : true }));
+        const fsAfterCtrlF = player.isFullscreen;
+
+        // Scrubber range input: ArrowRight ignored (native range behavior), Space toggles play/pause
+        player.seek( 2000 );
+        scrubber.dispatchEvent( new KeyboardEvent( 'keydown', { key : 'ArrowRight', bubbles : true }));
+        const timeAfterScrubberArrow = player.currentTime;
+        scrubber.dispatchEvent( new KeyboardEvent( 'keydown', { key : ' ', bubbles : true }));
+        const playingAfterScrubberSpace = player.isPlaying;
+        player.pause();
+
+        // Select / textarea / text input: shortcuts ignored
+        speedSelect.dispatchEvent( new KeyboardEvent( 'keydown', { key : ' ', bubbles : true }));
+        speedSelect.dispatchEvent( new KeyboardEvent( 'keydown', { key : 'f', bubbles : true }));
+        const playingAfterSelectSpace = player.isPlaying;
+        const fsAfterSelectF          = player.isFullscreen;
+
+        const textInput = document.createElement( 'input' );
+        textInput.type  = 'text';
+        const textArea  = document.createElement( 'textarea' );
+        playerRoot.append( textInput, textArea );
+        textInput.dispatchEvent( new KeyboardEvent( 'keydown', { key : ' ', bubbles : true }));
+        textArea.dispatchEvent( new KeyboardEvent( 'keydown', { key : 'ArrowRight', bubbles : true }));
+        const playingAfterTextInput = player.isPlaying;
+        const timeAfterTextArea     = player.currentTime;
+
+        // Assert
+        expect( playingAfterSpace ).toBe( true );
+        expect( pausedAfterSpace ).toBe( true );
+        expect( timeAfterRight ).toBe( 1000 );
+        expect( timeAfterShiftRight ).toBe( 6000 );
+        expect( timeAfterLeft ).toBe( 5000 );
+        expect( timeAfterShiftLeft ).toBe( 0 );
+        expect( fsAfterF ).toBe( true );
+        expect( fsAfterEsc ).toBe( false );
+        expect( fsAfterCtrlF ).toBe( false );
+        expect( timeAfterScrubberArrow ).toBe( 2000 );
+        expect( playingAfterScrubberSpace ).toBe( true );
+        expect( playingAfterSelectSpace ).toBe( false );
+        expect( fsAfterSelectF ).toBe( false );
+        expect( playingAfterTextInput ).toBe( false );
+        expect( timeAfterTextArea ).toBe( 2000 );
+    });
+
+    it( 'disables flawReel when scrubbing via range input or change to a timestamp outside any flaw window while keeping it active inside a flaw window', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 2,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Checkout' }) ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ERROR,
+                    timestamp : 12000,
+                    source    : 'onerror',
+                    message   : 'Late error'
+                }
+            ],
+            { duration : 15000 }
+        );
+
+        const player = createPlayer( host, recording, { flawReel : true });
+        activePlayers.push( player );
+
+        const scrubber    = player.shadowRoot.querySelector( 'input[type="range"]' ) as HTMLInputElement;
+        const flawReelBtn = Array.from( player.shadowRoot.querySelectorAll( 'button' )).find(( b ) =>
+            ( b.textContent ?? '' ).includes( 'Flaw-Reel' )
+        ) as HTMLButtonElement;
+
+        // Act: scrub inside flaw window
+        scrubber.value = '11500';
+        scrubber.dispatchEvent( new Event( 'input' ));
+        const insideFlawReel = player.flawReel;
+
+        // Scrub outside flaw window via input
+        scrubber.value = '1000';
+        scrubber.dispatchEvent( new Event( 'input' ));
+        const outsideInputFlawReel = player.flawReel;
+        const outsideInputBtnOn    = flawReelBtn.classList.contains( 'on' );
+
+        // Re-enable flawReel and scrub outside via change
+        player.setFlawReel( true );
+        scrubber.value = '500';
+        scrubber.dispatchEvent( new Event( 'change' ));
+        const outsideChangeFlawReel = player.flawReel;
+
+        // Assert
+        expect( insideFlawReel ).toBe( true );
+        expect( outsideInputFlawReel ).toBe( false );
+        expect( outsideInputBtnOn ).toBe( false );
+        expect( outsideChangeFlawReel ).toBe( false );
+        expect( player.currentTime ).toBe( 500 );
+    });
+
+    it( 'caches interpolateAnimationKeyframeAt once per animation per frame and avoids redundant WAAPI currentTime writes within 50ms drift', () =>
+    {
+        // Arrange
+        const rafQueue: FrameRequestCallback[] = [];
+        let fakeNow = 1000;
+        vi.spyOn( performance, 'now' ).mockImplementation(() => fakeNow );
+        vi.spyOn( window, 'requestAnimationFrame' ).mockImplementation(( cb: FrameRequestCallback ) =>
+        {
+            rafQueue.push( cb );
+
+            return rafQueue.length;
+        });
+        vi.spyOn( window, 'cancelAnimationFrame' ).mockImplementation(() => {});
+
+        const interpSpy = vi.spyOn( StateFolderModule, 'interpolateAnimationKeyframeAt' );
+
+        const currentTimeWrites: number[] = [];
+        let backingCurrentTime            = 0;
+        const proto                       = HTMLElement.prototype as unknown as { animate? : unknown };
+        const origAnimate                 = proto.animate;
+        proto.animate = function mockAnimate()
+        {
+            backingCurrentTime = 0;
+
+            return {
+                playbackRate : 1,
+                cancel       : vi.fn(),
+                get currentTime(): number { return backingCurrentTime },
+                set currentTime( v: number )
+                {
+                    backingCurrentTime = v;
+                    currentTimeWrites.push( v );
+                }
+            };
+        };
+        cleanupCallbacks.push(() =>
+        {
+            proto.animate = origAnimate;
+        });
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes :
+                    [
+                        createBox({ id : 1, x : 20, y : 20, w : 100, h : 40 }),
+                        createBox({ id : 2, parentId : 1, x : 10, y : 10, w : 40, h : 20 })
+                    ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.ANIMATION,
+                    targetId  : 1,
+                    timestamp : 0,
+                    duration  : 2000,
+                    easing    : 'linear',
+                    keyframes :
+                    [
+                        { offset : 0, x : 20, opacity : '0.4', transform : 'translateX(0px)' },
+                        { offset : 1, x : 120, opacity : '1', transform : 'translateX(40px)' }
+                    ]
+                }
+            ],
+            { duration : 2000 }
+        );
+
+        const player = createPlayer( host, recording );
+        activePlayers.push( player );
+
+        // Act: single paused seek should invoke interpolateAnimationKeyframeAt once for the single animation
+        interpSpy.mockClear();
+        player.seek( 500 );
+        const interpCallsPerFrame = interpSpy.mock.calls.length;
+
+        // Play writes initial currentTime immediately
+        currentTimeWrites.length = 0;
+        player.play();
+        const writesOnPlay = [ ...currentTimeWrites ];
+
+        // Next rAF frame advances by 16ms; simulated WAAPI handle stays within 16ms <= 50ms drift -> no write
+        fakeNow += 16;
+        rafQueue.shift()!( fakeNow );
+        const writesAfterSmallDrift = [ ...currentTimeWrites ];
+
+        // Next rAF frame advances by 80ms; drift is now 96ms > 50ms -> resyncs currentTime immediately
+        fakeNow += 80;
+        rafQueue.shift()!( fakeNow );
+        const writesAfterLargeDrift = [ ...currentTimeWrites ];
+
+        // setSpeed and seek always sync immediately
+        player.setSpeed( 2 );
+        const writesAfterSetSpeed = [ ...currentTimeWrites ];
+        player.seek( 900 );
+        const writesAfterSeek = [ ...currentTimeWrites ];
+
+        // Assert
+        expect( interpCallsPerFrame ).toBe( 1 );
+        expect( writesOnPlay ).toEqual([ 500 ]);
+        expect( writesAfterSmallDrift ).toEqual([ 500 ]);
+        expect( writesAfterLargeDrift ).toEqual([ 500, 596 ]);
+        expect( writesAfterSetSpeed ).toEqual([ 500, 596, 596 ]);
+        expect( writesAfterSeek ).toEqual([ 500, 596, 596, 900 ]);
     });
 });

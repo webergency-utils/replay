@@ -2411,4 +2411,114 @@ describe( 'state-folder (U4)', () =>
         expect( rebased?.duration ).toBe( 100 );
         expect( folded.boxes.get( 1 )?.text ).toBe( 'Orig' );
     });
+
+    it( 'ignores stale out-of-order events at or before anchor.timestamp in RollingRingBuffer so newer anchor state is never clobbered', () =>
+    {
+        // Arrange
+        const ring   = new RollingRingBuffer( 10000 );
+        const styles = { 1 : { bg : 'rgb(15, 23, 42)' } };
+
+        ring.push( createSnapshot( 0, [
+            createBox({ id : 1, x : 10, y : 20, w : 100, h : 40 }),
+            createBox({ id : 2, x : 50, y : 60, w : 120, h : 50 })
+        ]));
+        ring.push({
+            type      : REPLAY_EVENT_TYPE.PATCH,
+            timestamp : 2000,
+            upserts   : [],
+            moves     : [ { id : 1, x : 200, y : 250 } ],
+            removals  : []
+        });
+        // Advance window so anchor moves to t=10000 with box 1 at (200, 250)
+        ring.push({ type : REPLAY_EVENT_TYPE.POINTER, timestamp : 20000, x : 300, y : 400 });
+
+        // Act: deliver stale out-of-order events with timestamp <= 10000
+        ring.pushMany([
+            {
+                type      : REPLAY_EVENT_TYPE.PATCH,
+                timestamp : 5000,
+                upserts   : [ createBox({ id : 1, x : 5, y : 5, text : 'stale' }) ],
+                moves     : [],
+                removals  : [ 2 ]
+            },
+            createSnapshot( 4000, [ createBox({ id : 99, x : 0, y : 0 }) ]),
+            { type : REPLAY_EVENT_TYPE.RESIZE, timestamp : 3000, viewportW : 320, viewportH : 240 },
+            { type : REPLAY_EVENT_TYPE.SCROLL, timestamp : 2000, scrollX : 88, scrollY : 999 },
+            {
+                type      : REPLAY_EVENT_TYPE.ANIMATION,
+                targetId  : 1,
+                timestamp : 1000,
+                duration  : 500,
+                easing    : 'linear',
+                keyframes : [ { offset : 0, x : 0 }, { offset : 1, x : 1 } ]
+            }
+        ]);
+
+        const clip   = decodeReplayFrame( ring.exportClip({ styles : styles }));
+        const anchor = clip.events[ 0 ] as ReplaySnapshotEvent;
+
+        // Assert: anchor snapshot retains the newer state at t=10000
+        expect( clip.sessionOffsetMs ).toBe( 10000 );
+        expect( anchor.viewportW ).toBe( 1280 );
+        expect( anchor.viewportH ).toBe( 800 );
+        expect( anchor.scrollX ).toBe( 0 );
+        expect( anchor.scrollY ).toBe( 0 );
+        expect( anchor.boxes.map(( b ) => b.id )).toEqual([ 1, 2 ]);
+        expect( anchor.boxes.find(( b ) => b.id === 1 )?.x ).toBe( 200 );
+        expect( anchor.boxes.find(( b ) => b.id === 1 )?.y ).toBe( 250 );
+    });
+
+    it( 'cancels in-flight animations on T_PATCH moves and existing-box upserts so stale animations do not overwrite patched geometry', () =>
+    {
+        // Arrange
+        const baseSnap = createSnapshot( 0, [ createBox({ id : 1, x : 0, y : 10, w : 100, h : 40 }) ]);
+        const anim: ReplayAnimationEvent =
+        {
+            type      : REPLAY_EVENT_TYPE.ANIMATION,
+            targetId  : 1,
+            timestamp : 100,
+            duration  : 1000,
+            easing    : 'linear',
+            keyframes : [ { offset : 0, x : 0 }, { offset : 1, x : 200 } ]
+        };
+        const moveEvents: ReplayEvent[] =
+        [
+            baseSnap,
+            anim,
+            {
+                type      : REPLAY_EVENT_TYPE.PATCH,
+                timestamp : 400,
+                upserts   : [],
+                moves     : [ { id : 1, x : 500 } ],
+                removals  : []
+            }
+        ];
+        const upsertEvents: ReplayEvent[] =
+        [
+            baseSnap,
+            anim,
+            {
+                type      : REPLAY_EVENT_TYPE.PATCH,
+                timestamp : 400,
+                upserts   : [ createBox({ id : 1, x : 750, y : 10, w : 100, h : 40 }) ],
+                moves     : [],
+                removals  : []
+            }
+        ];
+
+        // Act
+        const moveMid   = new StateFolder( moveEvents ).seek( 600 );
+        const moveEnd   = new StateFolder( moveEvents ).seek( 1200 );
+        const upsertMid = new StateFolder( upsertEvents ).seek( 600 );
+        const upsertEnd = new StateFolder( upsertEvents ).seek( 1200 );
+
+        // Assert
+        expect( moveMid.boxes.get( 1 )?.x ).toBe( 500 );
+        expect( moveMid.activeAnimations ).toEqual([]);
+        expect( moveEnd.boxes.get( 1 )?.x ).toBe( 500 );
+
+        expect( upsertMid.boxes.get( 1 )?.x ).toBe( 750 );
+        expect( upsertMid.activeAnimations ).toEqual([]);
+        expect( upsertEnd.boxes.get( 1 )?.x ).toBe( 750 );
+    });
 });

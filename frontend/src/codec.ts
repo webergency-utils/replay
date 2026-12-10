@@ -30,6 +30,7 @@ export const STYLE_PROP_KEYS = /* @__PURE__ */ (
 ).split( ' ' ) as ReadonlyArray<Exclude<keyof VisualStyleRecord, 'ext'>>;
 
 const BOX_BOOL_KEYS       = /* @__PURE__ */ 'interactive clip scrollable hidden disabled'.split( ' ' ) as ReadonlyArray<keyof VisualBox>;
+const BOX_FLAG_INLINE     = 1 << 20;
 const BOX_NUM_KEYS        = [ 'parentId', 'hoverStyleId', 'scrollLeft', 'scrollTop' ] as const;
 export const BOX_STR_KEYS = [ 'placeholderLabel', 'text', 'value', 'placeholder', 'inputType', 'src', 'svg' ] as const;
 const BOX_OPT_KEYS        = /* @__PURE__ */ [ ...BOX_NUM_KEYS, ...BOX_STR_KEYS ];
@@ -393,6 +394,8 @@ function encodeBox( box: VisualBox, intern: StringInterner ): CompactBoxTuple
         if( box[ BOX_BOOL_KEYS[ i ]! ]){ flags |= 1 << i }
     }
 
+    if( box.inline ){ flags |= BOX_FLAG_INLINE }
+
     const tail: unknown[] = [];
     flags |= packMask( box as unknown as Record<string, unknown>, BOX_OPT_KEYS, tail, 9, 0x7f0, intern );
 
@@ -421,6 +424,8 @@ function decodeBox( raw: unknown, resolveStr: StringResolver ): VisualBox
     {
         if( flags & ( 1 << i )){ boxRec[ BOX_BOOL_KEYS[ i ]! ] = true }
     }
+
+    if( flags & BOX_FLAG_INLINE ){ box.inline = true }
 
     setTri( boxRec, 'fixed', flags >> 5 );
     setTri( boxRec, 'checked', flags >> 7 );
@@ -614,7 +619,7 @@ export function encodeReplayFrame(
                     ev.totalDomNodes, ev.skippedNodes
                 );
 
-                if( flags ){ t.push( flags, ...( ev.removals ? [[ ...ev.removals ]] : []), ...( ev.fonts ? [ ev.fonts ] : [])) }
+                if( flags ){ t.push( flags, ...( ev.removals ? [[ ...ev.removals ]] : []), ...( ev.fonts ? [ intern( ev.fonts ) ] : [])) }
 
                 break;
             }
@@ -870,6 +875,8 @@ export function decodeReplayFrame(
 
     if( stringBase > baseStrings.length ){ failDict( 'stringBase' ) }
 
+    if( decodeContext && frame.s !== undefined && stringBase !== baseStrings.length ){ failDict( 'stringBase' ) }
+
     const stagedStrings = frame.s !== undefined
         ? asArr( frame.s ).map(( item ) => typeof item === 'string' ? item : fail( 'Malformed string' ))
         : undefined;
@@ -1047,7 +1054,7 @@ export function decodeReplayFrame(
                     {
                         const fonts = slotAt( t, ( fl & 2 ) ? 12 : 11, kind );
 
-                        ev.fonts = typeof fonts === 'string' ? fonts : fail( 'Expected string' );
+                        ev.fonts = typeof fonts === 'string' ? fonts : resolveStr( fonts );
                     }
                 }
 
@@ -1282,12 +1289,17 @@ export function ingestContiguousReplayFrame(
 
         const decoded = decodeReplayFrame( validated );
 
-        if( decodeContext.sessionId == null && validated.sid !== undefined )
+        if( isSessionChange )
+        {
+            ingested.clear();
+            decodeContext.sessionId = validated.sid;
+        }
+        else if( decodeContext.sessionId == null && validated.sid !== undefined )
         {
             decodeContext.sessionId = validated.sid;
         }
 
-        if( fn != null && !isSessionChange )
+        if( fn != null )
         {
             ingested.add( fn );
             const maxEntries = Math.max( 1, maxReorderFrames * 2 );
@@ -1357,8 +1369,33 @@ export function ingestContiguousReplayFrame(
         return [];
     }
 
-    const targetCtx    = isSessionChange ? createReplayDecodeContext() : decodeContext;
-    const firstDecoded = decodeReplayFrame( validated, targetCtx );
+    const workCtx: ReplayDecodeContext = isSessionChange
+        ? createReplayDecodeContext()
+        : {
+            ...decodeContext,
+            strings              : [ ...decodeContext.strings ],
+            styles               : { ...decodeContext.styles },
+            rootStyle            : decodeContext.rootStyle && { ...decodeContext.rootStyle },
+            ingestedFrameNumbers : new Set(),
+            pendingFrames        : new Map()
+        };
+
+    const stagedMap      = isSessionChange ? stagedSessionsByCtx.get( decodeContext ) : undefined;
+    const stagedForId    = isSessionChange && validated.sid !== undefined ? stagedMap?.get( validated.sid ) : undefined;
+    const bufferedSource = isSessionChange ? stagedForId : pending;
+    const drained: DecodedReplayFrame[] = [ decodeReplayFrame( validated, workCtx ) ];
+    let curFn = fn;
+
+    for( ;; )
+    {
+        const nextFn   = curFn + 1;
+        const buffered = bufferedSource?.get( nextFn );
+
+        if( buffered == null ){ break }
+
+        drained.push( decodeReplayFrame( buffered, workCtx ));
+        curFn = nextFn;
+    }
 
     if( isSessionChange )
     {
@@ -1380,36 +1417,27 @@ export function ingestContiguousReplayFrame(
 
         retired.add( oldSid );
 
-        const stagedMap   = stagedSessionsByCtx.get( decodeContext );
-        const stagedForId = validated.sid !== undefined ? stagedMap?.get( validated.sid ) : undefined;
-
         if( validated.sid !== undefined ){ stagedMap?.delete( validated.sid ) }
 
         clearContextData( decodeContext );
         decodeContext.sessionId = validated.sid;
-        Object.assign( decodeContext.strings, targetCtx.strings );
-        decodeContext.styles    = targetCtx.styles;
-        decodeContext.rootStyle = targetCtx.rootStyle;
-        stagedForId?.forEach(( rec, stagedFn ) => pending.set( stagedFn, rec ));
+        stagedForId?.forEach(( rec, stagedFn ) =>
+        {
+            if( stagedFn > curFn ){ pending.set( stagedFn, rec ) }
+        });
     }
-    else if( validated.sid !== undefined )
+    else
     {
-        decodeContext.sessionId = validated.sid;
+        if( validated.sid !== undefined ){ decodeContext.sessionId = validated.sid }
+
+        for( let k = fn; k <= curFn; k++ ){ pending.delete( k ) }
     }
 
-    const drained: DecodedReplayFrame[] = [ firstDecoded ];
-    let curFn = fn;
+    decodeContext.strings.push( ...workCtx.strings.slice( decodeContext.strings.length ));
 
-    for( ;; )
-    {
-        pending.delete( curFn );
-        decodeContext.nextExpectedFrameNumber = ++curFn;
-        const buffered = pending.get( curFn );
-
-        if( buffered == null ){ break }
-
-        drained.push( decodeReplayFrame( buffered, decodeContext ));
-    }
+    decodeContext.styles                  = workCtx.styles;
+    decodeContext.rootStyle               = workCtx.rootStyle;
+    decodeContext.nextExpectedFrameNumber = curFn + 1;
 
     return drained;
 }

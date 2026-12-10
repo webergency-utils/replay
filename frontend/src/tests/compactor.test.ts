@@ -1718,4 +1718,64 @@ describe( 'Zero-Closure Motion Compactor Kernel & Inline Worker Bridge (U3)', ()
         expect( anim3 ).toBeUndefined();
         expect( emptyPatches ).toHaveLength( 0 );
     });
+
+    it( 'suppresses concurrent samples while an active transition is running so duplicate overlapping animations are not emitted', () =>
+    {
+        // Arrange
+        const kernel = createCompactorKernel();
+
+        // Act: start a transition [100..400] and feed concurrent samples during its active window
+        kernel.ingest([
+            {
+                kind      : 'transition',
+                targetId  : 42,
+                timestamp : 100,
+                duration  : 300,
+                easing    : 'ease-out',
+                from      : { x : 0, opacity : '0' },
+                to        : { x : 120, opacity : '1' }
+            },
+            { kind : 'sample', targetId : 42, timestamp : 150, x : 20, opacity : '0.2' },
+            { kind : 'sample', targetId : 42, timestamp : 200, x : 45, opacity : '0.4' },
+            { kind : 'sample', targetId : 42, timestamp : 250, x : 70, opacity : '0.6' },
+            { kind : 'sample', targetId : 42, timestamp : 300, x : 95, opacity : '0.8' },
+            { kind : 'sample', targetId : 42, timestamp : 350, x : 110, opacity : '0.9' }
+        ], 350, 1 );
+
+        const settled = kernel.flushAll( 600 );
+        const anims   = settled.events.filter(
+            ( ev ): ev is ReplayAnimationEvent => ev.type === 'animation' && ev.targetId === 42
+        );
+
+        // Assert: only the single transition animation is emitted
+        expect( anims ).toHaveLength( 1 );
+        expect( anims[ 0 ]?.timestamp ).toBe( 100 );
+        expect( anims[ 0 ]?.duration ).toBe( 300 );
+        expect( anims[ 0 ]?.easing ).toBe( 'ease-out' );
+
+        // Samples arriving at/after transition end finalize the transition and start a new trajectory
+        const afterKernel = createCompactorKernel();
+        const afterIngest = afterKernel.ingest([
+            {
+                kind      : 'transition',
+                targetId  : 42,
+                timestamp : 100,
+                duration  : 200,
+                easing    : 'linear',
+                from      : { x : 0 },
+                to        : { x : 100 }
+            },
+            { kind : 'sample', targetId : 42, timestamp : 300, x : 100 },
+            { kind : 'sample', targetId : 42, timestamp : 360, x : 140 },
+            { kind : 'sample', targetId : 42, timestamp : 420, x : 180 }
+        ], 420, 1 );
+        const afterEvents = [ ...afterIngest.events, ...afterKernel.flushAll( 700 ).events ].filter(
+            ( ev ): ev is ReplayAnimationEvent => ev.type === 'animation' && ev.targetId === 42
+        );
+
+        expect( afterEvents ).toHaveLength( 2 );
+        expect( afterEvents[ 0 ]?.timestamp ).toBe( 100 );
+        expect( afterEvents[ 0 ]?.duration ).toBe( 200 );
+        expect( afterEvents[ 1 ]?.timestamp ).toBe( 300 );
+    });
 });

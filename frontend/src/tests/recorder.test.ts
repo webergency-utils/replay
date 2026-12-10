@@ -1719,7 +1719,7 @@ describe( 'ReplayRecorder orchestration (U6)', () =>
         expect( transportSpies.beaconCalls ).toHaveLength( 1 );
         const beaconCall = transportSpies.beaconCalls[ 0 ]!;
         expect( beaconCall.url ).toBe( 'https://replay.example.com/unload' );
-        expect( beaconCall.mimeType.startsWith( 'application/json' )).toBe( true );
+        expect( beaconCall.mimeType.startsWith( 'text/plain' )).toBe( true );
 
         const rawUnloadedChunk = JSON.parse( beaconCall.bodyText ) as ReplayRecording;
         expect( rawUnloadedChunk.v ).toBe( REPLAY_PROTOCOL_VERSION );
@@ -1777,6 +1777,7 @@ describe( 'ReplayRecorder orchestration (U6)', () =>
 
         setDocumentVisibility( 'hidden' );
         document.dispatchEvent( new Event( 'visibilitychange' ));
+        await flushMicrotasks();
 
         setDocumentVisibility( 'visible' );
         document.dispatchEvent( new Event( 'visibilitychange' ));
@@ -3812,6 +3813,7 @@ describe( 'ReplayRecorder orchestration (U6)', () =>
         // Act
         setDocumentVisibility( 'hidden' );
         document.dispatchEvent( new Event( 'visibilitychange' ));
+        await flushMicrotasks();
 
         setDocumentVisibility( 'visible' );
         document.dispatchEvent( new Event( 'visibilitychange' ));
@@ -4018,6 +4020,7 @@ describe( 'ReplayRecorder orchestration (U6)', () =>
 
         setDocumentVisibility( 'hidden' );
         document.dispatchEvent( new Event( 'visibilitychange' ));
+        await flushMicrotasks();
 
         setDocumentVisibility( 'visible' );
         document.dispatchEvent( new Event( 'visibilitychange' ));
@@ -8133,6 +8136,641 @@ describe( 'ReplayRecorder orchestration (U6)', () =>
             expect( recordedErr.meta?.email ).toBe( '••••••••' );
             expect( recordedErr.meta?.retryCount ).toBe( 2 );
             expect( wrapperSawCall ).toBe( true );
+        });
+
+        it( 'captures individual CSS translate/rotate/scale animations in WAAPI loop extraction', async () =>
+        {
+            // Arrange
+            vi.useFakeTimers();
+            const workerMock = installMockWorker( 'instant' );
+            cleanups.push(() => workerMock.restore());
+            const idleMock = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+
+            document.body.innerHTML = '<div id="rot-spinner" style="background-color: rgb(14, 165, 233);">Spin</div>';
+            const el = document.getElementById( 'rot-spinner' ) as HTMLElement;
+            mockElementLayout( el, { left : 20, top : 20, width : 40, height : 40 });
+            const origGetCS = window.getComputedStyle.bind( window );
+            vi.spyOn( window, 'getComputedStyle' ).mockImplementation(( target: Element, pseudo?: string | null ) =>
+            {
+                const base = origGetCS( target, pseudo );
+
+                if( target !== el ){ return base }
+
+                return new Proxy( base, {
+                    get( obj, prop, receiver )
+                    {
+                        if( prop === 'animationName' ){ return 'spin-ind' }
+
+                        const val = Reflect.get( obj, prop, receiver );
+
+                        return typeof val === 'function' ? val.bind( obj ) : val;
+                    }
+                });
+            });
+            Object.defineProperty( el, 'getAnimations', {
+                configurable : true,
+                value        : () =>
+                [
+                    {
+                        playState : 'running',
+                        effect    : {
+                            getComputedTiming : () => ({ duration : 1000, iterations : Infinity, direction : 'normal', easing : 'linear' }),
+                            getKeyframes      : () => [
+                                { offset : 0, rotate : '0deg', scale : '1' },
+                                { offset : 1, rotate : '360deg', scale : '1.2' }
+                            ]
+                        }
+                    }
+                ]
+            });
+
+            const recorder = new ReplayRecorder({ root : document.body });
+            activeRecorder = recorder;
+
+            // Act
+            recorder.start();
+            await flushMicrotasks();
+
+            for( let step = 0; step < 3; step++ )
+            {
+                vi.advanceTimersByTime( 120 );
+                idleMock.flushAll();
+            }
+
+            const decoded = decodeReplayFrame( recorder.stop());
+            activeRecorder = null;
+
+            // Assert
+            const anim = decoded.events.find(( ev ) => ev.type === REPLAY_EVENT_TYPE.ANIMATION );
+            expect( anim ).toBeDefined();
+
+            if( anim && anim.type === REPLAY_EVENT_TYPE.ANIMATION )
+            {
+                expect( anim.keyframes[ 0 ]?.transform ).toBe( 'rotate(0deg) scale(1)' );
+                expect( anim.keyframes[ anim.keyframes.length - 1 ]?.transform ).toBe( 'rotate(360deg) scale(1.2)' );
+            }
+        });
+
+        it( 'evicts host pseudo-boxes and dormant grandchildren on maxDormantBoxes overflow and compacts observedWeakRefs above 4096', async () =>
+        {
+            // Arrange
+            vi.useFakeTimers();
+            const workerMock = installMockWorker( 'instant' );
+            cleanups.push(() => workerMock.restore());
+            const idleMock = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+
+            const ioCallbacks: IntersectionObserverCallback[] = [];
+            const origIO = window.IntersectionObserver;
+            class FakeIO
+            {
+                observe     = vi.fn();
+                unobserve   = vi.fn();
+                disconnect  = vi.fn();
+                takeRecords = vi.fn(() => []);
+                constructor( cb: IntersectionObserverCallback ){ ioCallbacks.push( cb ) }
+            }
+            window.IntersectionObserver = FakeIO as unknown as typeof IntersectionObserver;
+            cleanups.push(() => { window.IntersectionObserver = origIO });
+
+            const styleEl       = document.createElement( 'style' );
+            styleEl.textContent = '.has-badge::before { content: "★"; display: inline-block; width: 12px; height: 12px; background-color: rgb(250, 204, 21); }';
+            document.head.appendChild( styleEl );
+
+            document.body.innerHTML = `
+                <div id="host-a" class="has-badge" style="background-color: rgb(30, 41, 59);">
+                    <div id="child-a" style="background-color: rgb(51, 65, 85);">
+                        <div id="grand-a" style="background-color: rgb(71, 85, 105);">Grandchild A</div>
+                    </div>
+                </div>
+                <div id="host-b" style="background-color: rgb(30, 41, 59);">Host B</div>
+                <div id="host-c" style="background-color: rgb(30, 41, 59);">Host C</div>
+            `;
+            const hostA  = document.getElementById( 'host-a' )!;
+            const childA = document.getElementById( 'child-a' )!;
+            const grandA = document.getElementById( 'grand-a' )!;
+            const hostB  = document.getElementById( 'host-b' )!;
+            const hostC  = document.getElementById( 'host-c' )!;
+
+            mockElementLayout( hostA, { left : 0, top : 0, width : 200, height : 80 });
+            mockElementLayout( childA, { left : 10, top : 10, width : 180, height : 60 });
+            mockElementLayout( grandA, { left : 20, top : 20, width : 140, height : 30 });
+            mockElementLayout( hostB, { left : 0, top : 100, width : 200, height : 40 });
+            mockElementLayout( hostC, { left : 0, top : 160, width : 200, height : 40 });
+
+            const origGetCS = window.getComputedStyle.bind( window );
+            vi.spyOn( window, 'getComputedStyle' ).mockImplementation(( el: Element, pseudo?: string | null ) =>
+            {
+                if( el === hostA && pseudo === '::before' )
+                {
+                    return {
+                        content         : '"★"',
+                        display         : 'inline-block',
+                        width           : '12px',
+                        height          : '12px',
+                        backgroundColor : 'rgb(250, 204, 21)',
+                        color           : 'rgb(0, 0, 0)',
+                        getPropertyValue : () => ''
+                    } as unknown as CSSStyleDeclaration;
+                }
+
+                if( pseudo )
+                {
+                    return { content : 'none', getPropertyValue : () => '' } as unknown as CSSStyleDeclaration;
+                }
+
+                return origGetCS( el );
+            });
+
+            const recorder = new ReplayRecorder({ root : document.body, maxDormantBoxes : 2 });
+            activeRecorder = recorder;
+            recorder.start();
+            await flushMicrotasks();
+
+            const snap = decodeReplayFrame( recorder.exportRecording()).events[ 0 ] as ReplaySnapshotEvent;
+            const pseudoBox = snap.boxes.find(( b ) => b.text === '★' );
+            const grandBox  = snap.boxes.find(( b ) => b.text === 'Grandchild A' );
+            expect( pseudoBox ).toBeDefined();
+            expect( grandBox ).toBeDefined();
+
+            // Act: mark grandA, childA, hostA dormant (in order: hostA oldest -> then hostB pushes dormant > 2)
+            const fireIO = ( targets: Element[]): void =>
+            {
+                const cb = ioCallbacks[ ioCallbacks.length - 1 ]!;
+                cb( targets.map(( target ) => ({ target, isIntersecting : false } as IntersectionObserverEntry )), {} as IntersectionObserver );
+            };
+            fireIO([ hostA, childA, grandA, hostB ]);
+            vi.advanceTimersByTime( 2200 );
+            await flushMicrotasks();
+
+            const decoded = decodeReplayFrame( recorder.stop());
+            activeRecorder = null;
+            const allRemovals = decoded.events
+                .filter(( ev ): ev is ReplayPatchEvent => ev.type === REPLAY_EVENT_TYPE.PATCH )
+                .flatMap(( ev ) => ev.removals );
+
+            // Assert: evicting hostA also evicted its pseudo-box and dormant descendant grandA
+            expect( allRemovals ).toContain( pseudoBox!.id );
+            expect( allRemovals ).toContain( grandBox!.id );
+        });
+
+        it( 'syncs deselected sibling radios across different wrappers on change and resyncs form controls on form.reset()', async () =>
+        {
+            // Arrange
+            vi.useFakeTimers();
+            const workerMock = installMockWorker( 'instant' );
+            cleanups.push(() => workerMock.restore());
+            const idleMock = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+
+            document.body.innerHTML = `
+                <form id="pref-form">
+                    <div class="wrap-a"><input id="r-a" type="radio" name="plan" value="a" checked /></div>
+                    <div class="wrap-b"><input id="r-b" type="radio" name="plan" value="b" /></div>
+                    <input id="note" type="text" value="initial" />
+                </form>
+            `;
+            const form = document.getElementById( 'pref-form' ) as HTMLFormElement;
+            const rA   = document.getElementById( 'r-a' ) as HTMLInputElement;
+            const rB   = document.getElementById( 'r-b' ) as HTMLInputElement;
+            const note = document.getElementById( 'note' ) as HTMLInputElement;
+
+            mockElementLayout( form, { left : 0, top : 0, width : 300, height : 160 });
+            mockElementLayout( rA, { left : 10, top : 10, width : 16, height : 16 });
+            mockElementLayout( rB, { left : 10, top : 40, width : 16, height : 16 });
+            mockElementLayout( note, { left : 10, top : 70, width : 180, height : 32 });
+
+            const recorder = new ReplayRecorder({ root : document.body });
+            activeRecorder = recorder;
+            recorder.start();
+            await flushMicrotasks();
+
+            // Act 1: select radio B in a different wrapper (deselects radio A)
+            rB.checked = true;
+            rA.checked = false;
+            rB.dispatchEvent( new Event( 'change', { bubbles : true }));
+
+            // Act 2: mutate text input then reset form
+            note.value = 'edited';
+            note.dispatchEvent( new Event( 'input', { bubbles : true }));
+            vi.advanceTimersByTime( 50 );
+            form.reset();
+            await flushMicrotasks();
+            vi.advanceTimersByTime( 2200 );
+            await flushMicrotasks();
+
+            const decoded = decodeReplayFrame( recorder.stop());
+            activeRecorder = null;
+            const inputs = decoded.events.filter(( ev ) => ev.type === REPLAY_EVENT_TYPE.INPUT );
+            const snap   = decoded.events[ 0 ] as ReplaySnapshotEvent;
+            const rAId   = snap.boxes.find(( b ) => b.tag === 'input' && b.y === 10 )?.id;
+            const rBId   = snap.boxes.find(( b ) => b.tag === 'input' && b.y === 40 )?.id;
+            const noteId = snap.boxes.find(( b ) => b.tag === 'input' && b.y === 70 )?.id;
+
+            // Assert: rA received checked:false on cross-wrapper change, and form.reset() restored rA=true, rB=false, note='initial'
+            const rAEvents   = inputs.filter(( ev ) => ev.targetId === rAId );
+            const rBEvents   = inputs.filter(( ev ) => ev.targetId === rBId );
+            const noteEvents = inputs.filter(( ev ) => ev.targetId === noteId );
+
+            expect( rAEvents.some(( ev ) => ev.checked === false )).toBe( true );
+            expect( rAEvents[ rAEvents.length - 1 ]?.checked ).toBe( true );
+            expect( rBEvents[ rBEvents.length - 1 ]?.checked ).toBe( false );
+            expect( noteEvents[ noteEvents.length - 1 ]?.value ).toBe( 'initial' );
+        });
+
+        it( 'safely instantiates and takes snapshots when document.body is null without throwing TypeError', () =>
+        {
+            // Arrange
+            const origBodyDesc = Object.getOwnPropertyDescriptor( Document.prototype, 'body' );
+            Object.defineProperty( document, 'body', { configurable : true, get : () => null });
+            cleanups.push(() =>
+            {
+                if( origBodyDesc ){ Object.defineProperty( document, 'body', origBodyDesc ) }
+                else { delete ( document as unknown as { body? : unknown }).body }
+            });
+
+            // Act & Assert
+            const recorder = new ReplayRecorder();
+            activeRecorder = recorder;
+            expect(() => recorder.start()).not.toThrow();
+            expect(() => recorder.takeSnapshot()).not.toThrow();
+            recorder.stop();
+            activeRecorder = null;
+        });
+
+        it( 'refreshes collected @font-face CSS on document.fonts loadingdone and removes the listener on stop()', async () =>
+        {
+            // Arrange
+            vi.useFakeTimers();
+            const origFontsDesc = Object.getOwnPropertyDescriptor( document, 'fonts' );
+            const fontTarget    = new EventTarget();
+            const faces         = [ { family : 'Initial', status : 'loaded' }, { family : 'LazyFont', status : 'unloaded' } ];
+            const addSpy        = vi.spyOn( fontTarget, 'addEventListener' );
+            const removeSpy     = vi.spyOn( fontTarget, 'removeEventListener' );
+
+            Object.defineProperty( fontTarget, 'forEach',
+            {
+                configurable : true,
+                value        : ( cb: ( face: { family : string, status : string }) => void ) => faces.forEach( cb )
+            });
+            Object.defineProperty( document, 'fonts', { configurable : true, value : fontTarget });
+            cleanups.push(() =>
+            {
+                if( origFontsDesc ){ Object.defineProperty( document, 'fonts', origFontsDesc ) }
+                else { delete ( document as unknown as { fonts? : unknown }).fonts }
+            });
+
+            document.head.innerHTML = `<style>
+                @font-face { font-family: "Initial"; src: url(data:font/woff2;base64,AAAA) format("woff2"); }
+                @font-face { font-family: "LazyFont"; src: url(data:font/woff2;base64,BBBB) format("woff2"); }
+            </style>`;
+            document.body.innerHTML = '<div id="font-hero" style="background-color: rgb(15, 23, 42);">Hero</div>';
+            mockElementLayout( document.getElementById( 'font-hero' )!, { left : 0, top : 0, width : 100, height : 40 });
+
+            const recorder = new ReplayRecorder({ root : document.body, lookaheadWindowMs : 0 });
+            activeRecorder = recorder;
+
+            // Act
+            recorder.start();
+            await flushMicrotasks();
+
+            faces[ 1 ]!.status = 'loaded';
+            vi.advanceTimersByTime( 50 );
+            fontTarget.dispatchEvent( new Event( 'loadingdone' ));
+            fontTarget.dispatchEvent( new Event( 'loadingdone' ));
+
+            const events = decodeReplayFrame( recorder.exportRecording()).events;
+            const snaps  = events.filter(( ev ): ev is ReplaySnapshotEvent => ev.type === REPLAY_EVENT_TYPE.SNAPSHOT );
+            const folded = foldEventsToState( null, events, Number.POSITIVE_INFINITY );
+
+            recorder.stop();
+            activeRecorder = null;
+
+            // Assert
+            expect( addSpy ).toHaveBeenCalledWith( 'loadingdone', expect.any( Function ));
+            expect( removeSpy ).toHaveBeenCalledWith( 'loadingdone', expect.any( Function ), undefined );
+            expect( snaps.length ).toBe( 2 );
+            expect( snaps[ 0 ]?.fonts ).toContain( 'font-family:"Initial"' );
+            expect( snaps[ 0 ]?.fonts ).not.toContain( 'font-family:"LazyFont"' );
+            expect( snaps[ 1 ]?.preserveDormant ).toBe( true );
+            expect( snaps[ 1 ]?.fonts ).toContain( 'font-family:"LazyFont"' );
+            expect( folded.fonts ).toContain( 'font-family:"LazyFont"' );
+            expect( folded.boxes.size ).toBeGreaterThan( 0 );
+        });
+
+        it( 'handles rage-click flaw escalation without Array.prototype.findLast (Safari < 15.4)', async () =>
+        {
+            // Arrange
+            vi.useFakeTimers();
+            const origFindLastDesc = Object.getOwnPropertyDescriptor( Array.prototype, 'findLast' );
+            Object.defineProperty( Array.prototype, 'findLast', { configurable : true, writable : true, value : undefined });
+            cleanups.push(() =>
+            {
+                if( origFindLastDesc ){ Object.defineProperty( Array.prototype, 'findLast', origFindLastDesc ) }
+                else { delete ( Array.prototype as unknown as { findLast? : unknown }).findLast }
+            });
+
+            document.body.innerHTML = '<div id="rage-card" style="background-color: rgb(37, 99, 235);">Pay</div>';
+            const card = document.getElementById( 'rage-card' ) as HTMLElement;
+            mockElementLayout( card, { left : 20, top : 20, width : 100, height : 40 });
+
+            const recorder = new ReplayRecorder({ root : document.body, lookaheadWindowMs : 0 });
+            activeRecorder = recorder;
+            recorder.start();
+            await flushMicrotasks();
+
+            // Act
+            for( let i = 0; i < 5; i++ )
+            {
+                vi.advanceTimersByTime( 80 );
+                card.dispatchEvent( new MouseEvent( 'click', { bubbles : true, clientX : 50, clientY : 35 }));
+            }
+
+            const decoded = decodeReplayFrame( recorder.stop());
+            activeRecorder = null;
+            const rageFlaw = decoded.events.find(
+                ( ev ): ev is ReplayFlawEvent => ev.type === REPLAY_EVENT_TYPE.FLAW && ev.kind === REPLAY_FLAW_KIND.REPEATED_NON_CLICKABLE
+            );
+
+            // Assert
+            expect( rageFlaw ).toBeDefined();
+            expect( rageFlaw?.clickCount ).toBe( 5 );
+        });
+
+        it( 'skips spurious T_RESIZE on history.pushState/replaceState when viewport is unchanged and emits when changed', async () =>
+        {
+            // Arrange
+            vi.useFakeTimers();
+            const origInnerW = Object.getOwnPropertyDescriptor( window, 'innerWidth' );
+            cleanups.push(() =>
+            {
+                if( origInnerW ){ Object.defineProperty( window, 'innerWidth', origInnerW ) }
+            });
+
+            Object.defineProperty( window, 'innerWidth', { configurable : true, value : 1024 });
+            document.body.innerHTML = '<div id="spa-view" style="background-color: rgb(15, 23, 42);">SPA</div>';
+            mockElementLayout( document.getElementById( 'spa-view' )!, { left : 0, top : 0, width : 200, height : 40 });
+
+            const recorder = new ReplayRecorder({ root : document.body, lookaheadWindowMs : 0 });
+            activeRecorder = recorder;
+            recorder.start();
+            await flushMicrotasks();
+
+            // Act 1: SPA navigations with unchanged viewport
+            window.history.pushState( null, '', '#route-a' );
+            window.history.replaceState( null, '', '#route-b' );
+            const beforeResizes = decodeReplayFrame( recorder.exportRecording()).events
+                .filter(( ev ) => ev.type === REPLAY_EVENT_TYPE.RESIZE );
+
+            // Act 2: SPA navigation after viewport width changes
+            Object.defineProperty( window, 'innerWidth', { configurable : true, value : 1280 });
+            window.history.pushState( null, '', '#route-c' );
+            const afterResizes = decodeReplayFrame( recorder.stop()).events
+                .filter(( ev ) => ev.type === REPLAY_EVENT_TYPE.RESIZE );
+            activeRecorder = null;
+
+            // Assert
+            expect( beforeResizes.length ).toBe( 0 );
+            expect( afterResizes.length ).toBe( 1 );
+            expect( afterResizes[ 0 ]?.viewportW ).toBe( 1280 );
+        });
+
+        it( 're-measures and patches shifted sibling boxes in sync when a layout-shift banner toggles display: none <-> block', async () =>
+        {
+            // Arrange
+            vi.useFakeTimers();
+            document.body.innerHTML = `
+                <main class="page-shell">
+                    <div id="shift-banner" style="display: none; background-color: rgb(30, 58, 138); color: rgb(219, 234, 254);">Layout Shift Banner</div>
+                    <section id="card-a" style="background-color: rgb(17, 24, 39); color: rgb(248, 250, 252);">Card A</section>
+                    <section id="card-b" style="background-color: rgb(17, 24, 39); color: rgb(248, 250, 252);">Card B</section>
+                </main>
+            `;
+            const banner = document.getElementById( 'shift-banner' ) as HTMLElement;
+            const cardA  = document.getElementById( 'card-a' ) as HTMLElement;
+            const cardB  = document.getElementById( 'card-b' ) as HTMLElement;
+            mockElementLayout( cardA, { left : 24, top : 20, width : 800, height : 100 });
+            mockElementLayout( cardB, { left : 24, top : 140, width : 800, height : 100 });
+
+            const recorder = new ReplayRecorder({ root : document.body });
+            activeRecorder = recorder;
+            recorder.start();
+            await flushMicrotasks();
+
+            const snap   = decodeReplayFrame( recorder.exportRecording()).events[ 0 ] as ReplaySnapshotEvent;
+            const cardAId = snap.boxes.find(( b ) => b.text === 'Card A' )!.id;
+            const cardBId = snap.boxes.find(( b ) => b.text === 'Card B' )!.id;
+
+            // Act 1: Show layout-shift banner, shifting both sibling cards down by 80px
+            vi.advanceTimersByTime( 100 );
+            banner.style.display = 'block';
+            mockElementLayout( banner, { left : 24, top : 20, width : 800, height : 60 });
+            mockElementLayout( cardA, { left : 24, top : 100, width : 800, height : 100 });
+            mockElementLayout( cardB, { left : 24, top : 220, width : 800, height : 100 });
+            const showPatch = recorder.flushDiff();
+
+            // Act 2: Hide layout-shift banner, shifting both sibling cards back up by 80px
+            vi.advanceTimersByTime( 200 );
+            banner.style.display = 'none';
+            mockElementLayout( banner, { left : 0, top : 0, width : 0, height : 0 });
+            mockElementLayout( cardA, { left : 24, top : 20, width : 800, height : 100 });
+            mockElementLayout( cardB, { left : 24, top : 140, width : 800, height : 100 });
+            const hidePatch = recorder.flushDiff();
+
+            recorder.stop();
+            activeRecorder = null;
+
+            // Assert: siblings are patched in the exact same patch as banner show/hide (no overlap)
+            expect( showPatch?.upserts.some(( b ) => b.text === 'Layout Shift Banner' )).toBe( true );
+            expect( showPatch?.moves.find(( m ) => m.id === cardAId )?.y ).toBe( 100 );
+            expect( showPatch?.moves.find(( m ) => m.id === cardBId )?.y ).toBe( 220 );
+
+            expect( hidePatch?.hiddenIds?.length ).toBe( 1 );
+            expect( hidePatch?.moves.find(( m ) => m.id === cardAId )?.y ).toBe( 20 );
+            expect( hidePatch?.moves.find(( m ) => m.id === cardBId )?.y ).toBe( 140 );
+        });
+
+        it( 'aligns position: sticky header moves to every T_SCROLL timestamp and preserves them across lookahead move collapsing', async () =>
+        {
+            // Arrange
+            vi.useFakeTimers();
+            const origScrollY = Object.getOwnPropertyDescriptor( window, 'scrollY' );
+            cleanups.push(() =>
+            {
+                if( origScrollY ){ Object.defineProperty( window, 'scrollY', origScrollY ) }
+            });
+            Object.defineProperty( window, 'scrollY', { value : 0, configurable : true });
+
+            document.body.innerHTML = `
+                <header id="top-nav" style="position: sticky; top: 0px; background-color: rgb(15, 23, 42); color: rgb(56, 189, 248);">@webergency-utils/replay v3</header>
+                <div id="content" style="background-color: rgb(17, 24, 39); color: rgb(248, 250, 252);">Body Content</div>
+            `;
+            const topNav  = document.getElementById( 'top-nav' ) as HTMLElement;
+            const content = document.getElementById( 'content' ) as HTMLElement;
+            mockElementLayout( topNav, { left : 0, top : 0, width : 1024, height : 56 });
+            mockElementLayout( content, { left : 0, top : 80, width : 1024, height : 2000 });
+
+            const recorder = new ReplayRecorder({ root : document.body });
+            activeRecorder = recorder;
+            recorder.start();
+            await flushMicrotasks();
+
+            const snap  = decodeReplayFrame( recorder.exportRecording()).events[ 0 ] as ReplaySnapshotEvent;
+            const navId = snap.boxes.find(( b ) => b.text === '@webergency-utils/replay v3' )!.id;
+
+            // Act: Scroll down in two steps, then scroll back up by 80px; sticky header stays pinned at viewport top=0
+            const scrollSteps = [ 200, 400, 320 ];
+
+            for( const sy of scrollSteps )
+            {
+                vi.advanceTimersByTime( 150 );
+                Object.defineProperty( window, 'scrollY', { value : sy, configurable : true });
+                mockElementLayout( topNav, { left : 0, top : 0, width : 1024, height : 56 });
+                mockElementLayout( content, { left : 0, top : 80 - sy, width : 1024, height : 2000 });
+                window.dispatchEvent( new Event( 'scroll' ));
+                vi.advanceTimersByTime( 45 );
+            }
+
+            const decoded = decodeReplayFrame( recorder.stop());
+            activeRecorder = null;
+            const scrollEvents = decoded.events.filter(
+                ( ev ): ev is ReplayScrollEvent => ev.type === REPLAY_EVENT_TYPE.SCROLL && ev.targetId === undefined
+            );
+
+            // Assert: at every T_SCROLL timestamp, sticky header document y === scrollY (viewport top === 0)
+            expect( scrollEvents.map(( s ) => s.scrollY )).toEqual( scrollSteps );
+
+            for( const sc of scrollEvents )
+            {
+                const folded = foldEventsToState( null, decoded.events, sc.timestamp );
+                const navBox = folded.boxes.get( navId );
+                expect( navBox ).toBeDefined();
+                expect( navBox!.y - folded.scrollY ).toBe( 0 );
+            }
+        });
+
+        it( 'captures and preserves hoverStyleId on div#test with CSS transitions inside pruned wrappers without losing it on mid-transition hover scans', async () =>
+        {
+            // Arrange
+            vi.useFakeTimers();
+            document.body.innerHTML = `
+                <div id="box" style="background-color: rgb(17, 24, 39); border: 1px solid rgb(31, 41, 55);">
+                    <div id="wrap">
+                        <div class="invisible-nested-wrapper">
+                            <div id="test" style="background-color: rgb(37, 99, 235); color: rgb(255, 255, 255); transition: transform 180ms ease, background-color 180ms ease;">Hover Me — div#test</div>
+                        </div>
+                    </div>
+                </div>
+            `;
+            const box  = document.getElementById( 'box' ) as HTMLElement;
+            const test = document.getElementById( 'test' ) as HTMLElement;
+            mockElementLayout( box, { left : 20, top : 20, width : 600, height : 140 });
+            mockElementLayout( test, { left : 40, top : 60, width : 260, height : 42 });
+
+            const hovered     = new Set<Element>();
+            let midTransition = false;
+            const origMatches = Element.prototype.matches;
+            vi.spyOn( Element.prototype, 'matches' ).mockImplementation( function( this: Element, selector: string )
+            {
+                return selector === ':hover' ? hovered.has( this ) : origMatches.call( this, selector );
+            });
+
+            const realGetComputedStyle = window.getComputedStyle.bind( window );
+            vi.spyOn( window, 'getComputedStyle' ).mockImplementation(( el: Element, pseudo?: string | null ) =>
+            {
+                const base = realGetComputedStyle( el, pseudo );
+
+                if( el === test && ( hovered.has( test ) || midTransition ))
+                {
+                    return new Proxy( base, {
+                        get( target, prop, receiver )
+                        {
+                            if( prop === 'backgroundColor' )
+                            {
+                                return midTransition ? 'rgb(80, 78, 236)' : 'rgb(124, 58, 237)';
+                            }
+
+                            if( prop === 'transform' )
+                            {
+                                return midTransition ? 'matrix(1, 0, 0, 1, 0, -2)' : 'translateY(-4px)';
+                            }
+
+                            const val = Reflect.get( target, prop, receiver );
+
+                            return typeof val === 'function' ? val.bind( target ) : val;
+                        }
+                    });
+                }
+
+                return base;
+            });
+
+            Object.defineProperty( test, 'getAnimations', {
+                configurable : true,
+                value        : () => (
+                    midTransition
+                        ? [
+                            {
+                                transitionProperty : 'background-color',
+                                playState          : 'running',
+                                effect             : {
+                                    getKeyframes : () => [
+                                        { offset : 0, backgroundColor : 'rgb(37, 99, 235)', transform : 'none' },
+                                        { offset : 1, backgroundColor : 'rgb(124, 58, 237)', transform : 'translateY(-4px)' }
+                                    ]
+                                }
+                            }
+                        ]
+                        : []
+                )
+            });
+
+            const recorder = new ReplayRecorder({ root : document.body });
+            activeRecorder = recorder;
+            recorder.start();
+            await flushMicrotasks();
+
+            const snap   = decodeReplayFrame( recorder.exportRecording()).events[ 0 ] as ReplaySnapshotEvent;
+            const testId = snap.boxes.find(( b ) => b.text === 'Hover Me — div#test' )!.id;
+
+            // Act 1: Hover div#box then move onto div#test while transition is running
+            vi.advanceTimersByTime( 50 );
+            hovered.add( box );
+            window.dispatchEvent( new MouseEvent( 'mousemove', { bubbles : true, clientX : 30, clientY : 30 }));
+            box.dispatchEvent( new MouseEvent( 'mouseover', { bubbles : true, clientX : 30, clientY : 30 }));
+            vi.advanceTimersByTime( 50 );
+
+            hovered.add( test );
+            midTransition = true;
+            window.dispatchEvent( new MouseEvent( 'mousemove', { bubbles : true, clientX : 80, clientY : 80 }));
+            test.dispatchEvent( new MouseEvent( 'mouseover', { bubbles : true, clientX : 80, clientY : 80 }));
+            test.dispatchEvent( new Event( 'transitionrun', { bubbles : true }));
+            vi.advanceTimersByTime( 60 );
+
+            // Act 2: Move off div#box while div#test is still mid-transition (triggers dirtyHoverDescendants)
+            hovered.delete( test );
+            hovered.delete( box );
+            box.dispatchEvent( new MouseEvent( 'mouseout', { bubbles : true, clientX : 800, clientY : 800 }));
+            vi.advanceTimersByTime( 60 );
+            midTransition = false;
+
+            const decoded = decodeReplayFrame( recorder.stop());
+            activeRecorder = null;
+
+            const hoverEv       = decoded.events.find(( ev ) => ev.type === REPLAY_EVENT_TYPE.HOVER && ev.hoveredIds.includes( testId ))!;
+            const foldedAtHover = foldEventsToState( null, decoded.events, hoverEv.timestamp );
+            const testAtHover   = foldedAtHover.boxes.get( testId );
+            const foldedEnd     = foldEventsToState( null, decoded.events, Number.POSITIVE_INFINITY );
+            const testAtEnd     = foldedEnd.boxes.get( testId );
+
+            // Assert: div#test gets hoverStyleId (purple + translateY(-4px)) and keeps it intact after mid-transition unhover
+            expect( foldedAtHover.hoveredIds ).toContain( testId );
+            expect( testAtHover?.hoverStyleId ).toBeGreaterThan( 0 );
+            expect( resolveEffectiveStyleRecord( testAtHover!.hoverStyleId!, decoded.styles )?.bg ).toBe( 'rgb(124, 58, 237)' );
+            expect( resolveEffectiveStyleRecord( testAtHover!.hoverStyleId!, decoded.styles )?.transform ).toBe( 'translateY(-4px)' );
+            expect( testAtEnd?.hoverStyleId ).toBe( testAtHover?.hoverStyleId );
+            expect( resolveEffectiveStyleRecord( testAtEnd!.styleId, decoded.styles )?.bg ).toBe( 'rgb(37, 99, 235)' );
         });
     });
 });

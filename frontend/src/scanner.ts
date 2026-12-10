@@ -47,6 +47,8 @@ const SVG_PAINT_URL_ATTRS  = /* @__PURE__ */ csvSet( 'fill,stroke,filter,clip-pa
 const MASKED_TEXT_ATTRS    = /* @__PURE__ */ csvSet( 'aria-label,title,alt,placeholder' );
 const MASKED_URL_ATTRS     = /* @__PURE__ */ csvSet( 'src,srcset,poster,href,xlink:href' );
 const INLINE_PHRASING_TAGS = /* @__PURE__ */ csvSet( 'strong,em,b,i,code,kbd,samp,var,mark,small,sub,sup,abbr,cite,s,u,time,q,dfn,del,ins,span,br' );
+const DEFAULT_INLINE_TAGS  = /* @__PURE__ */ csvSet( 'a,label,button,img,input,select,textarea,svg' );
+const INLINE_PLACEHOLDER   = '\uFFFC';
 const BORDER_SIDE_NAMES    = [ 'Top', 'Right', 'Bottom', 'Left' ] as const;
 const PSEUDO_KINDS         = [ 'before', 'marker', 'after' ] as const;
 const PSEUDO_LIST_TAGS     = /* @__PURE__ */ csvSet( 'li,summary' );
@@ -266,9 +268,9 @@ function tagOf( el: Element ): string
     return el.tagName.toLowerCase();
 }
 
-function readComputed( el: Element ): CSSStyleDeclaration | null
+function readComputed( el: Element | null | undefined ): CSSStyleDeclaration | null
 {
-    return window.getComputedStyle( el ) ?? null;
+    return el ? ( window.getComputedStyle( el ) ?? null ) : null;
 }
 
 function isNonNone( val: string | undefined | null ): boolean
@@ -279,6 +281,25 @@ function isNonNone( val: string | undefined | null ): boolean
 function isFixedPos( computed?: CSSStyleDeclaration | null ): boolean
 {
     return computed?.position === 'fixed';
+}
+
+function isStickyPos( computed?: CSSStyleDeclaration | null ): boolean
+{
+    return computed?.position === 'sticky' || computed?.position === '-webkit-sticky';
+}
+
+function hasDisplayNoneAncestor(
+    element: Element,
+    getStyle: ( el: Element ) => CSSStyleDeclaration | null = readComputed,
+    stopEl?: Element | null
+): boolean
+{
+    for( let anc = element.parentElement; anc && anc !== stopEl; anc = anc.parentElement )
+    {
+        if( getStyle( anc )?.display === 'none' ){ return true }
+    }
+
+    return false;
 }
 
 function readInputType( el: Element, fallback = '' ): string
@@ -520,15 +541,33 @@ function parseLengthOrPercent( raw: string | undefined, refSize = 0, fallback = 
     return !trimmed || Number.isNaN( num ) ? fallback : ( trimmed.endsWith( '%' ) ? ( num * refSize ) / 100 : num );
 }
 
-function getElementRect( element: Element, rect = element.getBoundingClientRect()): RawRect
+function getElementRect(
+    element: Element,
+    rect = element.getBoundingClientRect(),
+    getStyle: ( el: Element ) => CSSStyleDeclaration | null = readComputed
+): RawRect
 {
     if( rect.width > 0 || rect.height > 0 )
     {
         return mkRect( rect.left, rect.top, rect.width, rect.height );
     }
 
+    if( getStyle( element )?.display === 'none' || hasDisplayNoneAncestor( element, getStyle ))
+    {
+        return mkRect( 0, 0, 0, 0 );
+    }
+
     const style = ( element as HTMLElement ).style;
-    const px    = ( val?: string ): number => parseFloat( val || '0' ) || 0;
+    const px    = ( val?: string ): number =>
+    {
+        const trimmed = val?.trim() ?? '';
+
+        if( !trimmed || trimmed === '0' ){ return 0 }
+
+        const m = /^([+-]?(?:\d+\.?\d*|\.\d+))px$/i.exec( trimmed );
+
+        return m ? parseFloat( m[ 1 ]! ) : 0;
+    };
 
     return mkRect( px( style?.left ), px( style?.top ), px( style?.width ), px( style?.height ));
 }
@@ -665,6 +704,13 @@ function createsFixedContainingBlock( ancStyle: CSSStyleDeclaration ): boolean
     const willChange = readStyleProp( ancStyle, 'willChange', 'will-change' );
 
     return Boolean( willChange && /\b(?:transform|translate|rotate|scale|filter|backdrop-filter|perspective)\b/i.test( willChange ));
+}
+
+function establishesPositionedContainingBlock( computed: CSSStyleDeclaration ): boolean
+{
+    const pos = computed.position;
+
+    return ( Boolean( pos ) && pos !== 'static' ) || createsFixedContainingBlock( computed );
 }
 
 function isTrueRootFixed(
@@ -841,6 +887,31 @@ function isFoldedInlineChild(
     return tag === 'br' || !hasDivergentInlineStyle( element, parent, getStyle );
 }
 
+function isInlineFlowChild(
+    element: Element,
+    opts?: FoldCheckOptions,
+    getStyle?: ( el: Element ) => CSSStyleDeclaration | null
+): boolean
+{
+    const parent = element.parentElement;
+    const style  = parent && !isNonDirectTextTag( tagOf( parent )) && hasDirectNonWhitespaceText( parent )
+        && !isIgnoredNode( element, opts?.ignoreSelector ) && !isFoldedInlineChild( element, opts, getStyle )
+        ? ( getStyle ?? readComputed )( element )
+        : null;
+
+    if( !style ){ return false }
+
+    const pos  = style.position;
+    const flt  = style.cssFloat || style.getPropertyValue?.( 'float' ) || '';
+    const disp = style.display;
+    const tag  = tagOf( element );
+
+    return !( pos && pos !== 'static' && pos !== 'relative' )
+        && !( flt && flt !== 'none' )
+        && ( disp ? disp.startsWith( 'inline' ) : ( INLINE_PHRASING_TAGS.has( tag ) || DEFAULT_INLINE_TAGS.has( tag )))
+        && shouldRetainElement( element, style, opts, getStyle );
+}
+
 function getDirectText(
     element: Element,
     opts?: FoldCheckOptions,
@@ -856,9 +927,18 @@ function getDirectText(
         {
             text += n.textContent.replace( /\s+/g, ' ' );
         }
-        else if( foldIn && n.nodeType === 1 && isFoldedInlineChild( n as Element, opts, getStyle ))
+        else if( foldIn && n.nodeType === 1 )
         {
-            text += tagOf( n as Element ) === 'br' ? '\n' : ( n.textContent ?? '' ).replace( /\s+/g, ' ' );
+            const el = n as Element;
+
+            if( isFoldedInlineChild( el, opts, getStyle ))
+            {
+                text += tagOf( el ) === 'br' ? '\n' : ( n.textContent ?? '' ).replace( /\s+/g, ' ' );
+            }
+            else if( isInlineFlowChild( el, opts, getStyle ))
+            {
+                text += INLINE_PLACEHOLDER;
+            }
         }
     }
 
@@ -943,10 +1023,12 @@ export function extractInheritedStyleFromComputed( computed: CSSStyleDeclaration
 }
 
 function extractRootInheritedStyle(
-    root: Element,
+    root: Element | null | undefined,
     getStyle: ( el: Element ) => CSSStyleDeclaration | null = readComputed
 ): VisualStyleRecord
 {
+    if( !root ){ return {} }
+
     const doc                     = root.ownerDocument;
     const docEl                   = doc?.documentElement ?? null;
     const body                    = doc?.body && doc.body !== docEl ? doc.body : null;
@@ -1116,7 +1198,7 @@ const MASKED_VALUE = '••••••••';
 // A text run keeps a fixed mask, the same way a form value does, so the recorded string does not reveal the original length
 function maskText( value: string ): string
 {
-    return value.replace( /[^\n]+/g, () => MASKED_VALUE );
+    return value.replace( /[^\n\uFFFC]+/g, () => MASKED_VALUE );
 }
 
 // A form control keeps its size whatever it holds, so the mask must not reveal the value length
@@ -1146,10 +1228,12 @@ function shouldMaskElement( element: Element, options?: MaskCheckOptions ): bool
         return true;
     }
 
-    const ac = element.getAttribute( 'autocomplete' );
+    const ac = element.getAttribute( 'autocomplete' ) || ( element as HTMLInputElement ).autocomplete;
 
     if( ac && ac.trim().toLowerCase().split( /\s+/ ).some(( tok ) => SENSITIVE_AUTOCOMPLETE_TOKENS.has( tok )))
     {
+        if( options?.nodeId !== undefined ){ options.everPasswordNodeIds?.add( options.nodeId ) }
+
         return true;
     }
 
@@ -1666,7 +1750,7 @@ function measureElement(
     domRect: DOMRect
 ): [ UntransformedBoxRect, boolean, boolean ]
 {
-    const rect = getElementRect( element, domRect );
+    const rect = getElementRect( element, domRect, env[ 8 ]);
     const untf = invertTransformRect( element, computed, domRect );
     // A scroll container hides the rows it clips (the IO sees the same), so the window band alone must not admit them
     const inVp = intersectsLeadBand( rect.left, rect.top, rect.width, rect.height, 0, 0, env[ 0 ], env[ 1 ], env[ 10 ], env[ 4 ])
@@ -1755,8 +1839,8 @@ const ORDER_DOM_STEPS     = 1024;
 const FIXED_SELECTOR_CAP  = 24;
 const FIXED_RULE_READ_CAP = 32;
 
-// Class and id rules that set position:fixed. Bare tags are skipped so a gallery of plain divs is not style-read.
-function fixedPositionSelectors(): string[]
+// Class and id rules that set position:fixed (or position:absolute when probing static clips). Bare tags are skipped so a gallery of plain divs is not style-read.
+function fixedPositionSelectors( includeAbsolute = false ): string[]
 {
     if( typeof document === 'undefined' ){ return [] }
 
@@ -1773,7 +1857,7 @@ function fixedPositionSelectors(): string[]
             const sel   = ( rule as CSSStyleRule ).selectorText;
             const pos   = style ? ( style.position || style.getPropertyValue?.( 'position' )) : '';
 
-            if( sel && pos === 'fixed' && /[.#[]/.test( sel ))
+            if( sel && ( pos === 'fixed' || ( includeAbsolute && pos === 'absolute' )) && /[.#[]/.test( sel ))
             {
                 out.push( sel );
             }
@@ -1823,11 +1907,27 @@ function probeRootFixed(
     rootEl: Element,
     ignoreSelector: string | undefined,
     getStyle: ( el: Element ) => CSSStyleDeclaration | null,
-    onFixed: ( el: Element ) => void
+    onFixed: ( el: Element ) => void,
+    includeAbsolute = false
 ): void
 {
-    const seen  = new Set<Element>();
-    let reads   = 0;
+    const seen       = new Set<Element>();
+    let reads        = 0;
+    const escapesClip = ( ch: Element, st: CSSStyleDeclaration ): boolean =>
+    {
+        if( isTrueRootFixed( ch, st, getStyle )){ return true }
+
+        if( !includeAbsolute || st.position !== 'absolute' ){ return false }
+
+        for( let anc = ch.parentElement; anc && anc !== rootEl; anc = anc.parentElement )
+        {
+            const ancStyle = getStyle( anc );
+
+            if( ancStyle && establishesPositionedContainingBlock( ancStyle )){ return false }
+        }
+
+        return true;
+    };
     const visit = ( parent: Element, depth: number ): void =>
     {
         if( depth >= 256 ){ return }
@@ -1846,7 +1946,7 @@ function probeRootFixed(
 
             if( !st || st.display === 'none' ){ continue }
 
-            if( isVisibleComputed( st ) && isTrueRootFixed( ch, st, getStyle ))
+            if( isVisibleComputed( st ) && escapesClip( ch, st ))
             {
                 seen.add( ch );
                 onFixed( ch );
@@ -1857,7 +1957,7 @@ function probeRootFixed(
             if( !SCAN_LEAF_TAGS.has( tagOf( ch ))){ visit( ch, depth + 1 ) }
         }
     };
-    const selectors = fixedPositionSelectors();
+    const selectors = fixedPositionSelectors( includeAbsolute );
     let hinted      = 0;
     const hint = ( parent: Element ): void =>
     {
@@ -1865,10 +1965,15 @@ function probeRootFixed(
         {
             if( isIgnoredNode( ch, ignoreSelector )){ continue }
 
-            const inline = 'style' in ch ? ( ch as HTMLElement ).style.position : '';
-            let byRule   = false;
+            const inlineStyle = 'style' in ch ? ( ch as HTMLElement ).style : null;
 
-            if( inline !== 'fixed' && hinted < FIXED_RULE_READ_CAP && !seen.has( ch ) && selectors.length > 0 )
+            if( inlineStyle?.display === 'none' ){ continue }
+
+            const inline      = inlineStyle?.position ?? '';
+            const isInlineEsc = inline === 'fixed' || ( includeAbsolute && inline === 'absolute' );
+            let byRule        = false;
+
+            if( !isInlineEsc && hinted < FIXED_RULE_READ_CAP && !seen.has( ch ) && selectors.length > 0 )
             {
                 for( const sel of selectors )
                 {
@@ -1881,13 +1986,13 @@ function probeRootFixed(
                 }
             }
 
-            if(( inline === 'fixed' || byRule ) && !seen.has( ch ))
+            if(( isInlineEsc || byRule ) && !seen.has( ch ))
             {
                 if( byRule ){ hinted += 1 }
 
                 const st = getStyle( ch );
 
-                if( st && isTrueRootFixed( ch, st, getStyle ))
+                if( isVisibleComputed( st ) && !hasDisplayNoneAncestor( ch, getStyle, rootEl ) && escapesClip( ch, st ))
                 {
                     seen.add( ch );
                     onFixed( ch );
@@ -1965,6 +2070,11 @@ function makePopulatedBox(
     };
 
     applyProjectedBoxCoords( box, element, computed, rect, parentCtx, env, fixedOverride );
+
+    if( box.parentId !== undefined && parentCtx !== null && parentCtx[ 1 ] === element.parentElement && isInlineFlowChild( element, options, env[ 8 ]))
+    {
+        box.inline = true;
+    }
 
     const htmlEl     = element as HTMLElement;
     const maybeMask  = ( text: string ): string => ( masked ? maskText( text ) : text );
@@ -3181,17 +3291,17 @@ function evaluateIncrementalElement(
 
     const computed = getStyle( element );
 
-    if( !computed || computed.display === 'none' )
+    if( !computed || computed.display === 'none' || hasDisplayNoneAncestor( element, getStyle ))
     {
         options.onStickyElement?.( element, false );
         sweepSubtreeBoxes( element, context, caches );
 
-        if( computed ){ hiddenSubtreeElements.add( element ) }
+        if( computed && computed.display === 'none' ){ hiddenSubtreeElements.add( element ) }
 
         return;
     }
 
-    options.onStickyElement?.( element, computed.position === 'sticky' || computed.position === '-webkit-sticky' );
+    options.onStickyElement?.( element, isStickyPos( computed ));
 
     // visibility:hidden|collapse hides only the element itself, descendants may re-enable visibility (same as the full scan)
     const selfHidden = !isVisibleComputed( computed );
@@ -3337,7 +3447,7 @@ function evaluateIncrementalElement(
             if( element.firstElementChild && !isScanLeaf )
             {
                 pendingExpandElements.add( element );
-                probeRootFixed( element, options.ignoreSelector, getStyle, onDiscoverChild );
+                probeRootFixed( element, options.ignoreSelector, getStyle, onDiscoverChild, !establishesPositionedContainingBlock( computed ));
             }
         }
         else
@@ -3354,9 +3464,11 @@ function evaluateIncrementalElement(
     let retain        = shouldRetainElement( element, computed, options, getStyle )
         || Boolean( existingBox && existingBox.hoverStyleId !== undefined && safeMatches( element, ':hover' ));
 
-    if( !retain && !retainedParentEl && isFixedPos( computed ) && element.firstElementChild )
+    if( !retain && (( !retainedParentEl && isFixedPos( computed )) || isStickyPos( computed )) && element.firstElementChild )
     {
-        retain = collectDirectRetainedUnderUnretained( element, null, id, context ).length > 0 ||
+        const parentKey = retainedParentEl ? getNodeId( retainedParentEl ) : null;
+        retain          = ( context.retainedChildIdsByParentId.get( id )?.size ?? 0 ) > 0 ||
+            collectDirectRetainedUnderUnretained( element, parentKey, id, context ).length > 0 ||
             walkVisibleSubtree( element, 16, options.ignoreSelector, getStyle, ( ch, st ) => shouldRetainElement( ch, st, options, getStyle ));
     }
 
@@ -3366,7 +3478,7 @@ function evaluateIncrementalElement(
 
         if( boxById.has( id )){ unretainCurrent() }
 
-        if( isFoldedInlineChild( element, options, getStyle ) && element.parentElement )
+        if(( existingBox?.inline || isFoldedInlineChild( element, options, getStyle )) && element.parentElement )
         {
             onDiscoverChild( element.parentElement );
         }
@@ -3407,10 +3519,14 @@ function evaluateIncrementalElement(
         reparentRetainedChildIds( adoptedIds, element );
 
         // A phrasing child that just got its own box was previously folded into the parent's text: re-read the parent
-        if( INLINE_PHRASING_TAGS.has( tagOf( element )) && element.parentElement && hasDirectNonWhitespaceText( element.parentElement ))
+        if(( box.inline || INLINE_PHRASING_TAGS.has( tagOf( element ))) && element.parentElement && hasDirectNonWhitespaceText( element.parentElement ))
         {
             onDiscoverChild( element.parentElement );
         }
+    }
+    else if( Boolean( existingBox.inline ) !== Boolean( box.inline ) && element.parentElement )
+    {
+        onDiscoverChild( element.parentElement );
     }
 
     expandChildrenIfNeeded( !existingBox );
@@ -3776,11 +3892,25 @@ function pickMajority( vals: Iterable<string | undefined>, total: number ): stri
 }
 
 export function scanViewport(
-    root: HTMLElement,
+    root: HTMLElement | null | undefined,
     options: ScanViewportOptions,
     incrementalContext?: IncrementalScanContext
 ): ScanViewportResult
 {
+    if( !root )
+    {
+        return {
+            boxes                : [],
+            elementById          : new Map(),
+            rectById             : new Map(),
+            totalDomNodes        : 0,
+            skippedNodes         : 0,
+            animatedElements     : [],
+            hoverTaintedElements : [],
+            pseudoIds            : new Set()
+        };
+    }
+
     const env      = resolveScanEnv( options, root );
     const getStyle = env[ 8 ];
 
@@ -3828,7 +3958,7 @@ export function scanViewport(
             return;
         }
 
-        options.onStickyElement?.( element, computed.position === 'sticky' || computed.position === '-webkit-sticky' );
+        options.onStickyElement?.( element, isStickyPos( computed ));
 
         const isMediaLeaf = MEDIA_LEAF_TAGS.has( tag );
         const isScanLeaf  = SCAN_LEAF_TAGS.has( tag );
@@ -3870,7 +4000,13 @@ export function scanViewport(
                 if( element.firstElementChild && !isScanLeaf )
                 {
                     ctx.pendingExpandElements.add( element );
-                    probeRootFixed( element, options.ignoreSelector, getStyle, ( fx ) => walk( fx, retainedParent ));
+                    probeRootFixed(
+                        element,
+                        options.ignoreSelector,
+                        getStyle,
+                        ( fx ) => walk( fx, retainedParent ),
+                        !establishesPositionedContainingBlock( computed )
+                    );
                 }
             }
             else
@@ -3882,9 +4018,10 @@ export function scanViewport(
         }
 
         const directRetain = shouldRetainElement( element, computed, options, getStyle );
-        const probeFixed   = !directRetain && !retainedParent && isFixedPos( computed ) && Boolean( element.firstElementChild );
+        const probeWrapper = !directRetain && Boolean( element.firstElementChild )
+            && (( !retainedParent && isFixedPos( computed )) || isStickyPos( computed ));
 
-        if( !directRetain && !probeFixed )
+        if( !directRetain && !probeWrapper )
         {
             walkKids( retainedParent );
 
@@ -3918,7 +4055,7 @@ export function scanViewport(
         walkKids( buildParentContextFromMetrics( id, element, computed, domRect, untransformed, retainedParent?.[ 6 ], retainedParent?.[ 7 ]));
         pushPseudos( true );
 
-        if( probeFixed && boxes.length > insertIdx ){ boxes.splice( insertIdx, 0, box ) }
+        if( probeWrapper && boxes.length > insertIdx ){ boxes.splice( insertIdx, 0, box ) }
 
         if( directRetain || boxes.length > insertIdx )
         {
@@ -4161,6 +4298,7 @@ export
     isVisuallyActive,
     maskText,
     maskValue,
+    readCombinedTransform,
     readComputed,
     shouldMaskElement
 };
