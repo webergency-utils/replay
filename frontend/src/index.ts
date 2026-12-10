@@ -22,6 +22,7 @@ import
 }
     from './codec';
 import { createCompactorKernel } from './compactor';
+import { ConsoleRecorder, resolveConsoleLevels } from './console-recorder';
 import
 {
     DEFAULT_VIEWPORT_MARGIN_PX,
@@ -41,7 +42,9 @@ import
     resolveEffectiveViewportMarginPx
 }
     from './constants';
+import { NetworkRecorder, sanitizeNetworkUrl } from './network-recorder';
 import { ReplayPlayer } from './player';
+import { Record } from './record';
 import { ReplayRecorder } from './recorder';
 import
 {
@@ -137,6 +140,22 @@ export type {
     CompactorTransitionSpecItem,
     CompactorVisibilityGapItem
 } from './compactor';
+export type {
+    ConsoleLogLevel,
+    ConsoleRecorderOptions,
+    RecordConsoleConfig,
+    RecordedConsoleEntry
+} from './console-recorder';
+export type { NetworkRecorderOptions, RecordedNetworkRequest } from './network-recorder';
+export type {
+    RecordBrowserInfo,
+    RecordDeviceInfo,
+    RecordInitConfig,
+    RecordInputMode,
+    RecordPageTrigger,
+    RecordScreenInfo,
+    RecordViewportInfo
+} from './record';
 export type { InheritableStyleKey, MaskCheckOptions } from './scanner';
 export type {
     CompactBoxTuple,
@@ -192,12 +211,14 @@ export type {
 
 export
 {
+    ConsoleRecorder,
     DEFAULT_MAX_DECOMPRESSED_BYTES,
     DEFAULT_VIEWPORT_MARGIN_PX,
     IGNORED_TAGS,
     INHERITABLE_STYLE_KEYS,
     INTERACTIVE_SELECTOR,
     INTERACTIVE_TAGS,
+    NetworkRecorder,
     REPLAY_CAPTURE_MODE,
     REPLAY_EVENT_OPCODE,
     REPLAY_EVENT_TYPE,
@@ -205,6 +226,7 @@ export
     REPLAY_FLAW_PRIORITY,
     REPLAY_PROTOCOL_VERSION,
     REPLAY_WIRE_MODE,
+    Record,
     ReplayPlayer,
     ReplayRecorder,
     SAFE_STAGE_TAGS,
@@ -238,7 +260,9 @@ export
     parseReplayRecordingInput,
     readBinaryInputBytes,
     resetReplayDecodeContext,
+    resolveConsoleLevels,
     resolveEffectiveStyleRecord,
     resolveEffectiveViewportMarginPx,
+    sanitizeNetworkUrl,
     shouldMaskElement
 };

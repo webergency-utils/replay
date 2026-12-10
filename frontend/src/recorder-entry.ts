@@ -1,3 +1,4 @@
+import { ConsoleRecorder, resolveConsoleLevels } from './console-recorder';
 import
 {
     DEFAULT_VIEWPORT_MARGIN_PX,
@@ -11,6 +12,8 @@ import
     resolveEffectiveViewportMarginPx
 }
     from './constants';
+import { NetworkRecorder, sanitizeNetworkUrl } from './network-recorder';
+import { Record } from './record';
 import { ReplayRecorder } from './recorder';
 import type
 {
@@ -53,6 +56,22 @@ export function createRecorder( options?: ReplayRecorderOptions ): ReplayRecorde
 }
 
 export type {
+    ConsoleLogLevel,
+    ConsoleRecorderOptions,
+    RecordConsoleConfig,
+    RecordedConsoleEntry
+} from './console-recorder';
+export type { NetworkRecorderOptions, RecordedNetworkRequest } from './network-recorder';
+export type {
+    RecordBrowserInfo,
+    RecordDeviceInfo,
+    RecordInitConfig,
+    RecordInputMode,
+    RecordPageTrigger,
+    RecordScreenInfo,
+    RecordViewportInfo
+} from './record';
+export type {
     DecodedReplayFrame,
     FlawThresholdConfig,
     KeyframeBudgetConfig,
@@ -87,7 +106,9 @@ export type {
 
 export
 {
+    ConsoleRecorder,
     DEFAULT_VIEWPORT_MARGIN_PX,
+    NetworkRecorder,
     REPLAY_CAPTURE_MODE,
     REPLAY_EVENT_OPCODE,
     REPLAY_EVENT_TYPE,
@@ -95,6 +116,9 @@ export
     REPLAY_FLAW_PRIORITY,
     REPLAY_PROTOCOL_VERSION,
     REPLAY_WIRE_MODE,
+    Record,
     ReplayRecorder,
-    resolveEffectiveViewportMarginPx
+    resolveConsoleLevels,
+    resolveEffectiveViewportMarginPx,
+    sanitizeNetworkUrl
 };
