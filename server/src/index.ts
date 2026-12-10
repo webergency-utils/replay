@@ -6,6 +6,7 @@ import { config } from './config.js';
 import type { ServerConfig } from './config.js';
 import { ChunkModel } from './models/ChunkModel.js';
 import { SessionModel } from './models/SessionModel.js';
+import { handleGetAsset } from './routes/assets.js';
 import { handleSessionChunk } from './routes/sessionChunk.js';
 import { handleSessionEnd } from './routes/sessionEnd.js';
 import { handleSessionIdentify } from './routes/sessionIdentify.js';
@@ -116,6 +117,13 @@ class ReplayController
             chunks   : this.#models.chunks
         });
     }
+
+    getAsset( req: ServerRequest )
+    {
+        return handleGetAsset( req, {
+            config : this.#config
+        });
+    }
 }
 
 const CONTROLLER_NAME = 'ReplayController';
@@ -124,6 +132,8 @@ const REPLAY_ROUTES: ReadonlyArray<{
     methodName : keyof ReplayController
     httpMethod : 'GET' | 'POST'
     path       : string
+    cors?      : CorsOptions
+    security?  : Record<string, unknown>
 }> =
 [
     { methodName : 'sessionStart', httpMethod : 'POST', path : '/api/replay/session/start' },
@@ -132,7 +142,21 @@ const REPLAY_ROUTES: ReadonlyArray<{
     { methodName : 'sessionChunk', httpMethod : 'POST', path : '/api/replay/session/chunk' },
     { methodName : 'sessionEnd', httpMethod : 'POST', path : '/api/replay/session/end' },
     { methodName : 'listSessions', httpMethod : 'GET', path : '/api/replay/sessions' },
-    { methodName : 'getSession', httpMethod : 'GET', path : '/api/replay/sessions/:sessionId' }
+    { methodName : 'getSession', httpMethod : 'GET', path : '/api/replay/sessions/:sessionId' },
+    {
+        methodName : 'getAsset',
+        httpMethod : 'GET',
+        path       : '/assets/js/*filePath',
+        cors       :
+        {
+            origin  : '*',
+            methods : [ 'GET', 'HEAD', 'OPTIONS' ]
+        },
+        security   :
+        {
+            corp : 'cross-origin'
+        }
+    }
 ];
 
 function buildCorsOptions( corsOrigin: string ): CorsOptions
@@ -143,7 +167,7 @@ function buildCorsOptions( corsOrigin: string ): CorsOptions
 
     return {
         origin         : origin,
-        methods        : [ 'GET', 'POST', 'OPTIONS' ],
+        methods        : [ 'GET', 'HEAD', 'POST', 'OPTIONS' ],
         allowedHeaders : [ 'Content-Type', 'Content-Encoding', 'Authorization', 'Accept' ]
     };
 }
@@ -176,6 +200,8 @@ export function createReplayServer( cfg: ServerConfig, models: ReplayModels ): S
             params       : [ { source : 'Request' } ],
             guards       : [],
             interceptors : [],
+            cors         : route.cors,
+            security     : route.security,
             meta         : {}
         });
     }
