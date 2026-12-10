@@ -944,7 +944,7 @@
 
             <label class="sdk-field">
                 endPoint
-                <input id="cfg-endpoint" class="sdk-input" type="text" value="http://localhost:4000/api/replay" style="width: 220px;" />
+                <input id="cfg-endpoint" class="sdk-input" type="text" value="http://localhost:4000" style="width: 220px;" />
             </label>
 
             <label class="sdk-field">
@@ -996,8 +996,12 @@
             <button id="btn-set-user-id" class="sdk-btn" type="button" disabled>setUserID</button>
 
             <label class="sdk-field">
-                metadata
-                <input id="cfg-metadata" class="sdk-input" type="text" value='{"plan":"pro","page":"record-demo"}' style="width: 225px;" />
+                Key
+                <input id="cfg-metadata-key" class="sdk-input" type="text" value="plan" placeholder="key" style="width: 100px;" />
+            </label>
+            <label class="sdk-field">
+                Value
+                <input id="cfg-metadata-value" class="sdk-input" type="text" value="pro" placeholder="value" style="width: 118px;" />
             </label>
             <button id="btn-set-metadata" class="sdk-btn" type="button" disabled>setMetadata</button>
 
@@ -1320,7 +1324,8 @@
         const cfgConsoleLevelEls = Array.from(document.querySelectorAll('.cfg-console-level'));
         const cfgAutoSampleRequestEl = document.getElementById('cfg-auto-sample-request');
         const cfgUserIdEl = document.getElementById('cfg-user-id');
-        const cfgMetadataEl = document.getElementById('cfg-metadata');
+        const cfgMetadataKeyEl = document.getElementById('cfg-metadata-key');
+        const cfgMetadataValueEl = document.getElementById('cfg-metadata-value');
 
         const btnInit = document.getElementById('btn-sdk-init');
         const btnStart = document.getElementById('btn-sdk-start');
@@ -1366,8 +1371,20 @@
             btnSetMetadata.disabled = !initialized;
         }
 
+        function normalizeApiBase(raw) {
+            const trimmed = String(raw || '').trim();
+            if (!trimmed) return '';
+            try {
+                const parsed = new URL(trimmed);
+                const cleanPath = parsed.pathname.replace(/\/+$/, '');
+                return cleanPath === '' ? `${parsed.origin}/api/replay` : `${parsed.origin}${cleanPath}`;
+            } catch {
+                return trimmed.replace(/\/+$/, '');
+            }
+        }
+
         function getNormalizedEndpoint() {
-            return cfgEndpointEl.value.trim().replace(/\/+$/, '');
+            return normalizeApiBase(cfgEndpointEl.value);
         }
 
         function getSelectedConsoleConfig() {
@@ -1379,7 +1396,7 @@
 
         btnInit.addEventListener('click', async () => {
             const projectKey = cfgProjectKeyEl.value.trim();
-            const endPoint = getNormalizedEndpoint();
+            const endPoint = cfgEndpointEl.value.trim();
             const inputMode = cfgInputModeEl.value;
             const recordRequests = cfgRecordRequestsEl.checked;
             const recordConsole = getSelectedConsoleConfig();
@@ -1478,18 +1495,14 @@
 
         btnSetMetadata.addEventListener('click', () => {
             if (!recordInstance) return;
-            try {
-                const parsed = JSON.parse(cfgMetadataEl.value);
-                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-                    setSdkLog('metadata must be a JSON object.', 'warn');
-                    return;
-                }
-                recordInstance.setMetadata(parsed);
-                setSdkLog(`setMetadata()${isRecording ? ' → POST /session/identify' : ' (queued)'}`, 'ok');
-            } catch (err) {
-                const msg = err instanceof Error ? err.message : String(err);
-                setSdkLog(`Invalid JSON metadata: ${msg}`, 'err');
+            const key = cfgMetadataKeyEl.value.trim();
+            const value = cfgMetadataValueEl.value;
+            if (!key) {
+                setSdkLog('Metadata key must be non-empty.', 'warn');
+                return;
             }
+            recordInstance.setMetadata(key, value);
+            setSdkLog(`setMetadata(${JSON.stringify(key)}, ${JSON.stringify(value)})${isRecording ? ' → POST /session/identify' : ' (queued)'}`, 'ok');
         });
 
         // Quick SPA pushState buttons (triggers POST /session/page when recording)

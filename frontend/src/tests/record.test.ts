@@ -412,7 +412,73 @@ describe( 'Record facade SDK', () =>
         }
     });
 
-    it( 'sends /session/identify on setUserID and setMetadata with sanitized JSON-safe metadata', async () =>
+    it( 'normalizes origin-only endPoint to <origin>/api/replay while preserving explicit paths and NetworkRecorder ignore prefix', async () =>
+    {
+        vi.useFakeTimers();
+
+        const cases: ReadonlyArray<{ input : string, expectedBase : string }> =
+        [
+            { input : 'http://localhost:4000', expectedBase : 'http://localhost:4000/api/replay' },
+            { input : 'https://replay.example.com/', expectedBase : 'https://replay.example.com/api/replay' },
+            { input : 'https://example.com/custom/replay', expectedBase : 'https://example.com/custom/replay' },
+            { input : 'https://example.com/custom/replay///', expectedBase : 'https://example.com/custom/replay' },
+            { input : '/relative/replay/', expectedBase : '/relative/replay' }
+        ];
+
+        for( const tc of cases )
+        {
+            const fetchCap = installFetchCapture();
+            const rec      = new ReplayRecord();
+
+            const el = document.createElement( 'div' );
+            el.textContent = `Endpoint test ${ tc.input }`;
+            document.body.appendChild( el );
+            mockElementLayout( el, { left : 0, top : 0, width : 100, height : 30 });
+
+            try
+            {
+                rec.init({
+                    projectKey      : 'pk_ep',
+                    endPoint        : tc.input,
+                    recordRequests  : true,
+                    chunkIntervalMs : 1000
+                });
+                rec.start();
+
+                if( tc.input === 'http://localhost:4000' )
+                {
+                    // /health on the same origin must still be recorded while /api/replay/session/* is ignored
+                    await window.fetch( 'http://localhost:4000/health' );
+                }
+
+                await vi.advanceTimersByTimeAsync( 3100 );
+                await rec.stop();
+
+                const startCall = fetchCap.calls.find(( c ) => c.url === `${ tc.expectedBase }/session/start` );
+                const chunkCall = fetchCap.calls.find(( c ) => c.url === `${ tc.expectedBase }/session/chunk` );
+                const endCall   = fetchCap.calls.find(( c ) => c.url === `${ tc.expectedBase }/session/end` );
+
+                expect( startCall ).toBeDefined();
+                expect( chunkCall ).toBeDefined();
+                expect( endCall ).toBeDefined();
+
+                if( tc.input === 'http://localhost:4000' )
+                {
+                    const chunkBody = readPostJson( chunkCall! );
+                    const reqs      = ( chunkBody.requests as Array<{ url : string }> ) ?? [];
+                    expect( reqs.map(( r ) => r.url )).toEqual([ 'http://localhost:4000/health' ]);
+                }
+            }
+            finally
+            {
+                await rec.stop();
+                fetchCap.restore();
+                el.remove();
+            }
+        }
+    });
+
+    it( 'sends /session/identify on setUserID and setMetadata(key, value) with sanitized values and ignores invalid keys', async () =>
     {
         const fetchCap = installFetchCapture();
         const rec      = new ReplayRecord();
@@ -421,7 +487,12 @@ describe( 'Record facade SDK', () =>
         {
             rec
                 .setUserID( 'user_initial' )
-                .setMetadata({ plan : 'pro' })
+                .setMetadata( 'plan', 'pro' )
+                .setMetadata( 'locale', 'sk' )
+                .setMetadata( '   ', 'ignored' )
+                .setMetadata( '__proto__', 'polluted' )
+                .setMetadata( 'constructor', 'polluted' )
+                .setMetadata( 'prototype', 'polluted' )
                 .init({
                     projectKey : 'pk_ident',
                     endPoint   : 'https://api.example.com/api/replay'
@@ -430,37 +501,51 @@ describe( 'Record facade SDK', () =>
 
             const startBody = readPostJson( fetchCap.calls[ 0 ]! );
             expect( startBody.userId ).toBe( 'user_initial' );
-            expect( startBody.metadata ).toEqual({ plan : 'pro' });
+            expect( startBody.metadata ).toEqual({ plan : 'pro', locale : 'sk' });
 
             rec.setUserID( 'user_42' );
 
             const cyclic: { [ key: string ] : unknown } = { ok : true };
             cyclic.self                                 = cyclic;
 
-            rec.setMetadata({
-                role      : 'admin',
-                badNum    : Number.NaN,
-                fn        : () => 'nope',
-                createdAt : new Date( '2026-01-01T00:00:00.000Z' ),
-                nested    : cyclic
-            });
+            rec
+                .setMetadata( 'role', 'admin' )
+                .setMetadata( 'createdAt', new Date( '2026-01-01T00:00:00.000Z' ))
+                .setMetadata( 'nested', cyclic )
+                .setMetadata( 'badNum', Number.NaN )
+                .setMetadata( 'fn', () => 'nope' )
+                .setMetadata( '__proto__', 'ignored_active' )
+                .setMetadata( '', 'ignored_empty' );
 
             const identifyCalls = fetchCap.calls.filter(( c ) => c.url.endsWith( '/session/identify' ));
-            expect( identifyCalls.length ).toBe( 2 );
+            expect( identifyCalls.length ).toBe( 6 );
 
-            const firstIdent = readPostJson( identifyCalls[ 0 ]! );
-            expect( firstIdent.userId ).toBe( 'user_42' );
-            expect( firstIdent.metadata ).toEqual({ plan : 'pro' });
+            const userIdent = readPostJson( identifyCalls[ 0 ]! );
+            expect( userIdent.userId ).toBe( 'user_42' );
+            expect( userIdent.key ).toBeUndefined();
+            expect( typeof userIdent.updatedAt ).toBe( 'number' );
 
-            const secondIdent = readPostJson( identifyCalls[ 1 ]! );
-            expect( secondIdent.userId ).toBe( 'user_42' );
-            expect( secondIdent.metadata ).toEqual({
-                plan      : 'pro',
-                role      : 'admin',
-                createdAt : '2026-01-01T00:00:00.000Z',
-                nested    : { ok : true }
-            });
-            expect( typeof secondIdent.updatedAt ).toBe( 'number' );
+            const roleIdent = readPostJson( identifyCalls[ 1 ]! );
+            expect( roleIdent.userId ).toBe( 'user_42' );
+            expect( roleIdent.key ).toBe( 'role' );
+            expect( roleIdent.value ).toBe( 'admin' );
+            expect( typeof roleIdent.updatedAt ).toBe( 'number' );
+
+            const dateIdent = readPostJson( identifyCalls[ 2 ]! );
+            expect( dateIdent.key ).toBe( 'createdAt' );
+            expect( dateIdent.value ).toBe( '2026-01-01T00:00:00.000Z' );
+
+            const nestedIdent = readPostJson( identifyCalls[ 3 ]! );
+            expect( nestedIdent.key ).toBe( 'nested' );
+            expect( nestedIdent.value ).toEqual({ ok : true });
+
+            const nanIdent = readPostJson( identifyCalls[ 4 ]! );
+            expect( nanIdent.key ).toBe( 'badNum' );
+            expect( nanIdent.value ).toBeNull();
+
+            const fnIdent = readPostJson( identifyCalls[ 5 ]! );
+            expect( fnIdent.key ).toBe( 'fn' );
+            expect( fnIdent.value ).toBeNull();
         }
         finally
         {

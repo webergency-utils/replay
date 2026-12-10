@@ -682,7 +682,7 @@
 
             <label class="bar-field">
                 endPoint
-                <input id="cfg-endpoint" class="bar-input" type="text" value="http://localhost:4000/api/replay" style="width: 240px;" />
+                <input id="cfg-endpoint" class="bar-input" type="text" value="http://localhost:4000" style="width: 240px;" />
             </label>
 
             <label class="bar-field">
@@ -845,8 +845,20 @@
             });
         });
 
+        function normalizeApiBase(raw) {
+            const trimmed = String(raw || '').trim();
+            if (!trimmed) return '';
+            try {
+                const parsed = new URL(trimmed);
+                const cleanPath = parsed.pathname.replace(/\/+$/, '');
+                return cleanPath === '' ? `${parsed.origin}/api/replay` : `${parsed.origin}${cleanPath}`;
+            } catch {
+                return trimmed.replace(/\/+$/, '');
+            }
+        }
+
         function getNormalizedEndpoint() {
-            return cfgEndpointEl.value.trim().replace(/\/+$/, '');
+            return normalizeApiBase(cfgEndpointEl.value);
         }
 
         function setSidebarStatus(message, isError = false) {

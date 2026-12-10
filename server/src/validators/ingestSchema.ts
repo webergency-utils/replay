@@ -51,8 +51,10 @@ export interface SessionIdentifyPayload
 {
     projectKey : string
     sessionId  : string
-    userId     : string | null
-    metadata   : Record<string, unknown>
+    userId   ? : string | null
+    key      ? : string
+    value    ? : unknown
+    metadata ? : Record<string, unknown>
     updatedAt  : number
 }
 
@@ -282,6 +284,8 @@ const SESSION_IDENTIFY_SCHEMA: JsonSchema =
         projectKey : NON_EMPTY_STRING_SCHEMA,
         sessionId  : NON_EMPTY_STRING_SCHEMA,
         userId     : { type : [ 'string', 'null' ] },
+        key        : NON_EMPTY_STRING_SCHEMA,
+        value      : {},
         metadata   : { type : 'object', additionalProperties : true },
         updatedAt  : { type : 'number', minimum : 0 }
     },
@@ -406,14 +410,30 @@ export function validateSessionPage( input: unknown ): SessionPagePayload
 export function validateSessionIdentify( input: unknown ): SessionIdentifyPayload
 {
     const validated = validateWithSchema<Partial<SessionIdentifyPayload>>( SESSION_IDENTIFY_SCHEMA, input );
-
-    return {
+    const payload: SessionIdentifyPayload =
+    {
         projectKey : validated.projectKey!,
         sessionId  : validated.sessionId!,
-        userId     : validated.userId ?? null,
-        metadata   : validated.metadata ?? {},
         updatedAt  : validated.updatedAt!
     };
+
+    if( validated.userId !== undefined )
+    {
+        payload.userId = validated.userId;
+    }
+
+    if( validated.key !== undefined )
+    {
+        payload.key   = validated.key;
+        payload.value = validated.value ?? null;
+    }
+
+    if( validated.metadata !== undefined )
+    {
+        payload.metadata = validated.metadata;
+    }
+
+    return payload;
 }
 
 export function validateSessionChunk( input: unknown ): SessionChunkPayload

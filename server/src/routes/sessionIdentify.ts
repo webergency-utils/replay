@@ -22,7 +22,15 @@ export async function handleSessionIdentify( req: ServerRequest, deps: SessionId
 
     assertProjectKeyAllowed( payload.projectKey, deps.config.allowedProjectKeys );
 
-    await deps.sessions.identify( payload );
+    await deps.sessions.identify({
+        projectKey : payload.projectKey,
+        sessionId  : payload.sessionId,
+        userId     : payload.userId,
+        key        : payload.key,
+        value      : payload.value,
+        metadata   : payload.metadata,
+        updatedAt  : payload.updatedAt
+    });
 
     return {
         ok        : true,

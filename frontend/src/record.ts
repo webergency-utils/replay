@@ -335,18 +335,26 @@ function sanitizeMetaValue( value: unknown, depth: number, seen: WeakSet<object>
     return out;
 }
 
-function sanitizeMetadata( metadata: { [ key: string ] : unknown } ): { [ key: string ] : unknown }
+export function normalizeEndPoint( rawEndPoint: string ): string
 {
-    if( !metadata || typeof metadata !== 'object' || Array.isArray( metadata ))
+    const trimmed = rawEndPoint.trim();
+
+    try
     {
-        return {};
+        const parsed    = new URL( trimmed );
+        const cleanPath = parsed.pathname.replace( /\/+$/, '' );
+
+        if( cleanPath === '' )
+        {
+            return `${ parsed.origin }/api/replay`;
+        }
+
+        return `${ parsed.origin }${ cleanPath }`;
     }
-
-    const result = sanitizeMetaValue( metadata, 0, new WeakSet<object>());
-
-    return ( result && typeof result === 'object' && !Array.isArray( result ))
-        ? ( result as { [ key: string ] : unknown } )
-        : {};
+    catch
+    {
+        return trimmed.replace( /\/+$/, '' );
+    }
 }
 
 function getFetchFn(): typeof fetch | null
@@ -410,7 +418,7 @@ export class Record
             this.#active = false;
         }
 
-        const endPoint      = config.endPoint.trim().replace( /\/+$/, '' );
+        const endPoint      = normalizeEndPoint( config.endPoint );
         const inputMode     = config.inputMode ?? 'mask';
         const consoleLevels = resolveConsoleLevels( config.recordConsole );
 
@@ -515,20 +523,28 @@ export class Record
 
         if( this.#active && this.#config )
         {
-            void this.#sendIdentify();
+            void this.#sendIdentifyUser();
         }
 
         return this;
     }
 
-    setMetadata( metadata: { [ key: string ] : unknown } ): this
+    setMetadata( key: string, value: unknown ): this
     {
-        const sanitized = sanitizeMetadata( metadata );
-        this.#metadata  = { ...this.#metadata, ...sanitized };
+        if( typeof key !== 'string' ){ return this }
+
+        const normalizedKey = key.trim();
+
+        if( !normalizedKey || BLOCKED_META_KEYS.has( normalizedKey )){ return this }
+
+        const rawSanitized = sanitizeMetaValue( value, 0, new WeakSet<object>());
+        const sanitized    = rawSanitized === undefined ? null : rawSanitized;
+
+        this.#metadata[ normalizedKey ] = sanitized;
 
         if( this.#active && this.#config )
         {
-            void this.#sendIdentify();
+            void this.#sendIdentifyMetadata( normalizedKey, sanitized );
         }
 
         return this;
@@ -671,7 +687,7 @@ export class Record
         return this.#postChunk( `${ this.#config.endPoint }/session/chunk`, chunkPayload );
     }
 
-    #sendIdentify(): Promise<void>
+    #sendIdentifyUser(): Promise<void>
     {
         if( !this.#config ){ return Promise.resolve() }
 
@@ -679,7 +695,20 @@ export class Record
             projectKey : this.#config.projectKey,
             sessionId  : this.getSessionID(),
             userId     : this.#userId,
-            metadata   : { ...this.#metadata },
+            updatedAt  : Date.now()
+        });
+    }
+
+    #sendIdentifyMetadata( key: string, value: unknown ): Promise<void>
+    {
+        if( !this.#config ){ return Promise.resolve() }
+
+        return this.#postJson( `${ this.#config.endPoint }/session/identify`, {
+            projectKey : this.#config.projectKey,
+            sessionId  : this.getSessionID(),
+            ...( this.#userId !== null ? { userId : this.#userId } : {}),
+            key        : key,
+            value      : value,
             updatedAt  : Date.now()
         });
     }

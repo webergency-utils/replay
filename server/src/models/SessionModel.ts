@@ -137,8 +137,10 @@ export interface SessionIdentifyInput
 {
     projectKey : string
     sessionId  : string
-    userId     : string | null
-    metadata   : Record<string, unknown>
+    userId   ? : string | null
+    key      ? : string
+    value    ? : unknown
+    metadata ? : Record<string, unknown>
     updatedAt  : number
 }
 
@@ -174,6 +176,16 @@ export interface SessionListOptions
 }
 
 const SESSION_COLLECTION_NAME = 'replay_sessions';
+const BLOCKED_METADATA_KEYS   = new Set<string>([ '__proto__', 'constructor', 'prototype' ]);
+
+function isSafeMetadataKey( key: string ): boolean
+{
+    if( !key || BLOCKED_METADATA_KEYS.has( key )){ return false }
+
+    if( key.startsWith( '$' ) || key.includes( '.' )){ return false }
+
+    return true;
+}
 
 function toSessionDTO( dbe: ReplaySessionDBE ): ReplaySessionDTO
 {
@@ -350,48 +362,87 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
 
     async identify( input: SessionIdentifyInput ): Promise<void>
     {
-        const setDoc: Record<string, unknown> =
+        const setDoc: Record<string, unknown> = {};
+        let hasMetadataUpdate                 = false;
+
+        if( input.userId !== undefined )
         {
-            userId : input.userId
+            setDoc.userId = input.userId;
+        }
+
+        if( input.metadata )
+        {
+            for( const [ k, v ] of Object.entries( input.metadata ))
+            {
+                if( !isSafeMetadataKey( k )){ continue }
+
+                setDoc[ `metadata.${ k }` ] = v;
+                hasMetadataUpdate           = true;
+            }
+        }
+
+        if( input.key !== undefined )
+        {
+            const trimmedKey = input.key.trim();
+
+            if( isSafeMetadataKey( trimmedKey ))
+            {
+                setDoc[ `metadata.${ trimmedKey }` ] = input.value ?? null;
+                hasMetadataUpdate                    = true;
+            }
+        }
+
+        const setOnInsert: Record<string, unknown> =
+        {
+            _id             : await this.id(),
+            projectKey      : input.projectKey,
+            sessionId       : input.sessionId,
+            url             : '',
+            referrer        : '',
+            title           : '',
+            browser         : null,
+            device          : null,
+            screen          : null,
+            viewport        : null,
+            pages           : [],
+            startedAt       : input.updatedAt,
+            endedAt         : null,
+            endReason       : null,
+            durationMs      : 0,
+            chunkCount      : 0,
+            requestCount    : 0,
+            consoleLogCount : 0,
+            errorCount      : 0,
+            flawCount       : 0
         };
 
-        for( const [ key, value ] of Object.entries( input.metadata ))
+        if( input.userId === undefined )
         {
-            setDoc[ `metadata.${ key }` ] = value;
+            setOnInsert.userId = null;
+        }
+
+        if( !hasMetadataUpdate )
+        {
+            setOnInsert.metadata = {};
+        }
+
+        const updateDoc: Record<string, unknown> =
+        {
+            $max :
+            {
+                lastSeenAt : input.updatedAt
+            },
+            $setOnInsert : setOnInsert
+        };
+
+        if( Object.keys( setDoc ).length > 0 )
+        {
+            updateDoc.$set = setDoc;
         }
 
         await this.collection.updateOne(
             { projectKey : input.projectKey, sessionId : input.sessionId },
-            {
-                $set : setDoc,
-                $max :
-                {
-                    lastSeenAt : input.updatedAt
-                },
-                $setOnInsert :
-                {
-                    _id             : await this.id(),
-                    projectKey      : input.projectKey,
-                    sessionId       : input.sessionId,
-                    url             : '',
-                    referrer        : '',
-                    title           : '',
-                    browser         : null,
-                    device          : null,
-                    screen          : null,
-                    viewport        : null,
-                    pages           : [],
-                    startedAt       : input.updatedAt,
-                    endedAt         : null,
-                    endReason       : null,
-                    durationMs      : 0,
-                    chunkCount      : 0,
-                    requestCount    : 0,
-                    consoleLogCount : 0,
-                    errorCount      : 0,
-                    flawCount       : 0
-                }
-            },
+            updateDoc,
             { upsert : true }
         );
     }
