@@ -3052,6 +3052,10 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
             expect( d2 ).toHaveLength( 1 );
             expect( d3 ).toHaveLength( 1 );
             expect( d4 ).toHaveLength( 1 );
+            expect( d1[ 0 ]!.dictReset ).toBeUndefined();
+            expect( d2[ 0 ]!.dictReset ).toBeUndefined();
+            expect( d3[ 0 ]!.dictReset ).toBe( true );
+            expect( d4[ 0 ]!.dictReset ).toBeUndefined();
 
             const snap1  = d1[ 0 ]!.events[ 0 ] as ReplaySnapshotEvent;
             const snap2  = d3[ 0 ]!.events[ 0 ] as ReplaySnapshotEvent;

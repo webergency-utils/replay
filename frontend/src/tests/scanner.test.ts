@@ -3137,5 +3137,102 @@ describe( 'scanner module (v3 VisualBox, Incremental Dirty Slices, Micro-Checkpo
 
             expect( justNowBox.w ).toBeGreaterThanOrEqual( 48 );
         });
+
+        it( 'skips punch-out mask-composite pseudo overlays, emits nowrap on single-line leaf pills, preserves 1px flex gap dividers, and retains opacity:1 animated elements', () =>
+        {
+            // Arrange
+            document.head.innerHTML = `
+                <style>
+                    .r-glow-border::before {
+                        content: "";
+                        position: absolute;
+                        inset: 0;
+                        background-image: conic-gradient(#00f, #0ff);
+                        mask-composite: exclude;
+                        -webkit-mask-composite: xor;
+                    }
+                    .anim-row { animation-name: marquee-scroll; animation-duration: 10s; }
+                </style>
+            `;
+            document.body.innerHTML = `
+                <div id="art-root">
+                    <div id="glow-hub" class="r-glow-border" style="position: relative; background-color: rgb(255, 255, 255);">RAMP.Global</div>
+                    <p id="eyebrow-pill" style="display: inline-block; padding: 4px 12px; border: 1px solid rgb(200, 210, 220); background-color: rgb(240, 245, 255); font-size: 12px; line-height: 16px; white-space: normal;">Inside the platform</p>
+                    <p id="multiline-p" style="font-size: 12px; line-height: 16px; white-space: normal;">A longer paragraph that wraps across two lines</p>
+                    <div id="logo-bar" style="display: flex; gap: 1px; background-color: rgb(230, 235, 241);">
+                        <button id="logo-1" style="background-color: rgb(255, 255, 255);">one</button>
+                        <button id="logo-2" style="background-color: rgb(255, 255, 255);">Panasonic</button>
+                        <button id="logo-3" style="background-color: rgb(255, 255, 255);">articulate</button>
+                        <button id="logo-4" style="background-color: rgb(255, 255, 255);">SIEMENS</button>
+                    </div>
+                    <div id="anim-track" class="anim-row" style="opacity: 1;"></div>
+                </div>
+            `;
+
+            const root      = document.getElementById( 'art-root' )!;
+            const glowHub   = document.getElementById( 'glow-hub' )!;
+            const pill      = document.getElementById( 'eyebrow-pill' )!;
+            const multiP    = document.getElementById( 'multiline-p' )!;
+            const logoBar   = document.getElementById( 'logo-bar' )!;
+            const logos     = [ 1, 2, 3, 4 ].map(( i ) => document.getElementById( `logo-${i}` )!);
+            const animTrack = document.getElementById( 'anim-track' )!;
+
+            mockElementLayout( root, { left : 0, top : 0, width : 1200, height : 600 });
+            mockElementLayout( glowHub, { left : 0, top : 0, width : 200, height : 80 });
+            mockElementLayout( pill, { left : 0, top : 90, width : 192, height : 26 });
+            mockElementLayout( multiP, { left : 0, top : 130, width : 150, height : 40 });
+            mockElementLayout( logoBar, { left : 0, top : 180, width : 1120, height : 60 });
+            mockElementLayout( logos[ 0 ]!, { left : 0, top : 180, width : 279.25, height : 60 });
+            mockElementLayout( logos[ 1 ]!, { left : 280.25, top : 180, width : 279.25, height : 60 });
+            mockElementLayout( logos[ 2 ]!, { left : 560.5, top : 180, width : 279.25, height : 60 });
+            mockElementLayout( logos[ 3 ]!, { left : 840.75, top : 180, width : 279.25, height : 60 });
+            mockElementLayout( animTrack, { left : 0, top : 260, width : 1000, height : 40 });
+
+            const origGetStyle = window.getComputedStyle;
+            vi.spyOn( window, 'getComputedStyle' ).mockImplementation(( el, pseudo ) =>
+            {
+                if( pseudo )
+                {
+                    if( el !== glowHub || pseudo !== '::before' ){ return null as unknown as CSSStyleDeclaration }
+
+                    const base      = origGetStyle.call( window, el );
+                    const overrides : Record<string, string> =
+                    {
+                        content             : '""',
+                        position            : 'absolute',
+                        backgroundImage     : 'conic-gradient(rgb(0, 0, 255), rgb(0, 255, 255))',
+                        maskComposite       : 'exclude',
+                        webkitMaskComposite : 'xor',
+                        width               : '200px',
+                        height              : '80px'
+                    };
+
+                    return new Proxy( base, {
+                        get : ( t, p ) => ( typeof p === 'string' && p in overrides ? overrides[ p ] : Reflect.get( t, p ))
+                    });
+                }
+
+                return origGetStyle.call( window, el );
+            });
+
+            // Act
+            const styleRegistry = new StyleRegistry();
+            const scanned       = scanViewport( root, { styleRegistry });
+            const styles        = styleRegistry.exportStyles();
+            const glowBox       = findBoxForElement( scanned.boxes, scanned.elementById, glowHub )!;
+            const pillBox       = findBoxForElement( scanned.boxes, scanned.elementById, pill )!;
+            const multiBox      = findBoxForElement( scanned.boxes, scanned.elementById, multiP )!;
+            const logoBoxes     = logos.map(( el ) => findBoxForElement( scanned.boxes, scanned.elementById, el )!);
+            const animBox       = findBoxForElement( scanned.boxes, scanned.elementById, animTrack );
+
+            // Assert
+            expect( scanned.boxes.filter(( b ) => b.parentId === glowBox.id && scanned.pseudoIds.has( b.id ))).toHaveLength( 0 );
+            expect( resolveEffectiveStyleRecord( pillBox.styleId, styles ).whiteSpace ).toBe( 'nowrap' );
+            expect( resolveEffectiveStyleRecord( multiBox.styleId, styles ).whiteSpace ).toBeUndefined();
+            expect( logoBoxes[ 0 ]!.x + logoBoxes[ 0 ]!.w ).toBe( logoBoxes[ 1 ]!.x - 1 );
+            expect( logoBoxes[ 1 ]!.x + logoBoxes[ 1 ]!.w ).toBe( logoBoxes[ 2 ]!.x - 1 );
+            expect( logoBoxes[ 2 ]!.x + logoBoxes[ 2 ]!.w ).toBe( logoBoxes[ 3 ]!.x - 1 );
+            expect( animBox ).toBeDefined();
+        });
     });
 });

@@ -906,11 +906,15 @@ function flushCompletedAnimationsUpTo(
     }
 }
 
-function cancelAnimationsForTarget( inFlightAnimations: ReplayAnimationEvent[], targetId: number ): void
+function cancelAnimationsForTarget(
+    inFlightAnimations: ReplayAnimationEvent[],
+    targetId: number,
+    keepLoops = false
+): void
 {
     if( inFlightAnimations.length > 0 )
     {
-        retainInPlace( inFlightAnimations, ( anim ) => anim.targetId !== targetId );
+        retainInPlace( inFlightAnimations, ( anim ) => anim.targetId !== targetId || ( keepLoops && anim.periodMs != null ));
     }
 }
 
@@ -971,7 +975,7 @@ export function applyBoxMutationEvent(
         {
             if( boxes.has( upsert.id ))
             {
-                cancelAnimationsForTarget( inFlightAnimations, upsert.id );
+                cancelAnimationsForTarget( inFlightAnimations, upsert.id, true );
             }
 
             boxes.set( upsert.id, cloneVisualBox( upsert ));

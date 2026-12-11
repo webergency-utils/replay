@@ -6826,4 +6826,233 @@ describe( 'ReplayPlayer (U6 Protocol v3 Video Stage & Scrubber Pins)', () =>
         expect( codeBoxEl.style.width ).toBe( '' );
         expect( codeBoxEl.style.height ).toBe( '' );
     });
+
+    it( 'remaps styleIds, style.ext, and hoverStyleId across mid-session dictionary resets so Page 2 never overwrites Page 1 styles in both loadRecording and appendChunk', () =>
+    {
+        // Arrange: Page 1 (fn 1 + delta fn 2) and Page 2 (fresh dict fn 3 + delta fn 4) share styleId 1
+        const dict1    = createSessionDictionaryState();
+        const page1Fn1 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 2,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, x : 10, y : 10, w : 120, h : 40, styleId : 1, text : 'Page 1 Box' }) ]
+                }
+            ],
+            {
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-style-remap',
+                frameNumber     : 1,
+                sessionOffsetMs : 0,
+                duration        : 1000,
+                styles          : { 1 : { bg : 'rgb(255, 0, 0)' } }
+            },
+            dict1
+        );
+
+        const page1Fn2 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 200,
+                    upserts   : [ createBox({ id : 2, x : 10, y : 60, w : 120, h : 40, styleId : 1, text : 'Page 1 Delta' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            {
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-style-remap',
+                frameNumber     : 2,
+                sessionOffsetMs : 1000,
+                duration        : 1000,
+                styles          : { 1 : { bg : 'rgb(255, 0, 0)' } }
+            },
+            dict1
+        );
+
+        const dict2    = createSessionDictionaryState();
+        const page2Fn3 = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [
+                        createBox({ id : 10, x : 10, y : 10, w : 120, h : 40, styleId : 1, hoverStyleId : 3, text : 'Page 2 Hero' }),
+                        createBox({ id : 11, x : 10, y : 60, w : 120, h : 40, styleId : 2, text : 'Page 2 Child' })
+                    ]
+                },
+                {
+                    type       : REPLAY_EVENT_TYPE.HOVER,
+                    timestamp  : 100,
+                    targetId   : 10,
+                    hoveredIds : [ 10 ]
+                }
+            ],
+            {
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-style-remap',
+                frameNumber     : 3,
+                sessionOffsetMs : 3000,
+                duration        : 1000,
+                styles          :
+                {
+                    1 : { bg : 'rgb(0, 0, 255)' },
+                    2 : { ext : 1, color : 'rgb(255, 255, 0)' },
+                    3 : { ext : [ 1 ], bg : 'rgb(0, 255, 0)' }
+                }
+            },
+            dict2
+        );
+
+        const page2Fn4 = createRecording(
+            [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 200,
+                    upserts   : [
+                        createBox({ id : 12, x : 10, y : 110, w : 120, h : 40, styleId : 1, text : 'Page 2 Delta' }),
+                        createBox({ id : 13, x : 10, y : 160, w : 120, h : 40, styleId : 2, hoverStyleId : 3, text : 'Page 2 Delta Ext' })
+                    ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            {
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-style-remap',
+                frameNumber     : 4,
+                sessionOffsetMs : 4000,
+                duration        : 1000,
+                styles          :
+                {
+                    1 : { bg : 'rgb(0, 0, 255)' },
+                    2 : { ext : 1, color : 'rgb(255, 255, 0)' },
+                    3 : { ext : [ 1 ], bg : 'rgb(0, 255, 0)' }
+                }
+            },
+            dict2
+        );
+
+        const verifyPlayer = ( player: ReplayPlayer ): void =>
+        {
+            // Seek to Page 2 snapshot (rest state)
+            player.seek( 3000 );
+            const p2Box10 = player.shadowRoot.querySelector( '[data-box-id="10"]' ) as HTMLElement;
+            const p2Box11 = player.shadowRoot.querySelector( '[data-box-id="11"]' ) as HTMLElement;
+            expect( p2Box10.dataset.styleId ).toBe( '2' );
+            expect( p2Box10.getAttribute( 'data-hover-style-id' )).toBe( '4' );
+            expect( readShadowComputedStyle( p2Box10 ).backgroundColor ).toBe( 'rgb(0, 0, 255)' );
+            expect( readShadowComputedStyle( p2Box11 ).backgroundColor ).toBe( 'rgb(0, 0, 255)' );
+            expect( readShadowComputedStyle( p2Box11 ).color ).toBe( 'rgb(255, 255, 0)' );
+
+            // Seek to Page 2 hover state -> remapped hoverStyleId applies green background
+            player.seek( 3100 );
+            const p2Box10Hovered = player.shadowRoot.querySelector( '[data-box-id="10"]' ) as HTMLElement;
+            expect( p2Box10Hovered.getAttribute( 'data-replay-hover' )).toBe( 'true' );
+            expect( readShadowComputedStyle( p2Box10Hovered ).backgroundColor ).toBe( 'rgb(0, 255, 0)' );
+
+            // Seek to Page 2 delta frame -> patch upserts also use remapped styleIds
+            player.seek( 4200 );
+            const p2Box12 = player.shadowRoot.querySelector( '[data-box-id="12"]' ) as HTMLElement;
+            const p2Box13 = player.shadowRoot.querySelector( '[data-box-id="13"]' ) as HTMLElement;
+            expect( readShadowComputedStyle( p2Box12 ).backgroundColor ).toBe( 'rgb(0, 0, 255)' );
+            expect( readShadowComputedStyle( p2Box13 ).backgroundColor ).toBe( 'rgb(0, 0, 255)' );
+            expect( readShadowComputedStyle( p2Box13 ).color ).toBe( 'rgb(255, 255, 0)' );
+
+            // Seek BACK to Page 1 -> Page 1 styles MUST still be red (not overwritten by Page 2's blue)
+            player.seek( 0 );
+            const p1Box1 = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement;
+            expect( p1Box1.dataset.styleId ).toBe( '1' );
+            expect( readShadowComputedStyle( p1Box1 ).backgroundColor ).toBe( 'rgb(255, 0, 0)' );
+
+            player.seek( 1200 );
+            const p1Box2 = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLElement;
+            expect( p1Box2.dataset.styleId ).toBe( '1' );
+            expect( readShadowComputedStyle( p1Box2 ).backgroundColor ).toBe( 'rgb(255, 0, 0)' );
+        };
+
+        // Act & Assert 1: batch loadRecording([...])
+        const batchHost = document.createElement( 'div' );
+        document.body.appendChild( batchHost );
+        const batchPlayer = createPlayer( batchHost, page1Fn1, { controls : false });
+        activePlayers.push( batchPlayer );
+        batchPlayer.loadRecording([ page1Fn1, page1Fn2, page2Fn3, page2Fn4 ]);
+        verifyPlayer( batchPlayer );
+
+        // Act & Assert 2: streaming appendChunk(...)
+        const streamHost = document.createElement( 'div' );
+        document.body.appendChild( streamHost );
+        const streamPlayer = createPlayer( streamHost, page1Fn1, { controls : false });
+        activePlayers.push( streamPlayer );
+        streamPlayer.appendChunk( page1Fn2 );
+        streamPlayer.appendChunk( page2Fn3 );
+        streamPlayer.appendChunk( page2Fn4 );
+        verifyPlayer( streamPlayer );
+    });
+
+    it( 'uses minWidth + width:max-content on unclipped nowrap single-line pills with surface styles while keeping exact width on clipped boxes', () =>
+    {
+        // Arrange
+        const rec = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 3,
+                    skippedNodes  : 0,
+                    boxes         : [
+                        createBox({ id : 1, tag : 'p', x : 20, y : 20, w : 192, h : 25, styleId : 1, text : 'Inside the platform' }),
+                        createBox({ id : 2, tag : 'p', x : 20, y : 60, w : 192, h : 25, styleId : 1, clip : true, text : 'Clipped label' })
+                    ]
+                }
+            ],
+            {
+                duration : 500,
+                styles   :
+                {
+                    1 :
+                    {
+                        bg         : 'rgb(240, 245, 255)',
+                        border     : '1px solid rgb(200, 210, 220)',
+                        whiteSpace : 'nowrap'
+                    }
+                }
+            }
+        );
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        // Act
+        const player = createPlayer( host, rec, { controls : false });
+        activePlayers.push( player );
+        const pillEl    = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement;
+        const clippedEl = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLElement;
+
+        // Assert
+        expect( pillEl.style.minWidth ).toBe( '192px' );
+        expect( pillEl.style.width ).toBe( 'max-content' );
+        expect( clippedEl.style.minWidth ).toBe( '' );
+        expect( clippedEl.style.width ).toBe( '192px' );
+    });
 });

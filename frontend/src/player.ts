@@ -232,7 +232,7 @@ const toggleCls = ( el: Element | null, cls: string, on: boolean ): void =>
     el?.classList.toggle( cls, on );
 };
 
-function setBoxPos( el: HTMLElement, x?: number, y?: number, w?: number, h?: number ): void
+function setBoxPos( el: HTMLElement, x?: number, y?: number, w?: number, h?: number, expandWidth?: boolean ): void
 {
     const s = el.style;
 
@@ -240,7 +240,11 @@ function setBoxPos( el: HTMLElement, x?: number, y?: number, w?: number, h?: num
 
     if( y !== undefined ){ s.top = `${y}px` }
 
-    if( w !== undefined ){ s.width = `${w}px` }
+    if( w !== undefined )
+    {
+        s.width    = expandWidth ? 'max-content' : `${w}px`;
+        s.minWidth = expandWidth ? `${w}px` : '';
+    }
 
     if( h !== undefined ){ s.height = `${h}px` }
 }
@@ -865,6 +869,8 @@ function createPlayerCore(
 
     let mergedEvents: ReplayEvent[]                               = [];
     let mergedStyles: Record<number, VisualStyleRecord>           = {};
+    let activeStyleIdOffset                                       = 0;
+    let maxMergedStyleId                                          = 0;
     let rootStyleTimeline: Array<[ number, VisualStyleRecord, string ]> = [];
     let renderedRootDecls: string | null                          = null;
     let scopedSheetHead                                           = '';
@@ -1024,6 +1030,8 @@ function createPlayerCore(
     {
         mergedEvents         = [];
         mergedStyles         = {};
+        activeStyleIdOffset  = 0;
+        maxMergedStyleId     = 0;
         rootStyleTimeline    = [];
         stylesDirty          = true;
         mergedFontRules.clear();
@@ -1148,6 +1156,19 @@ function createPlayerCore(
         return SAFE_STAGE_TAGS.has( rawTag ) ? rawTag : 'div';
     };
 
+    const canExpandPill = ( box: VisualBox, asPlaceholder: boolean ): boolean =>
+    {
+        if( asPlaceholder || box.inline || hasBoxClip( box ) || !box.text || box.text.includes( INLINE_PLACEHOLDER )){ return false }
+
+        const style = getEffectiveStyle( box.styleId );
+
+        return Boolean(
+            style?.whiteSpace === 'nowrap' &&
+            ( !style.textOverflow || style.textOverflow === 'clip' ) &&
+            ( style.bg || style.bgImage || style.border || style.borderLeft || style.borderRight )
+        );
+    };
+
     const applyBoxStateToElement = (
         el: HTMLElement,
         box: VisualBox,
@@ -1167,8 +1188,9 @@ function createPlayerCore(
 
         toggleAttr( el, ATTR_HOVER, hoveredSet.has( box.id ), 'true' );
 
-        if( !box.inline || asPlaceholder ){ setBoxPos( el, box.x, box.y, box.w, box.h ) }
+        if( !box.inline || asPlaceholder ){ setBoxPos( el, box.x, box.y, box.w, box.h, canExpandPill( box, asPlaceholder )) }
         else if( isSizedInlineBox( box )){ setBoxPos( el, undefined, undefined, box.w, box.h ) }
+        else { el.style.minWidth = '' }
 
         if( asPlaceholder )
         {
@@ -1757,7 +1779,7 @@ function createPlayerCore(
             {
                 if(( dx || dy ) ? ( didApplyBox || offsetChanged || wasInline ) : ( !didApplyBox && ( offsetChanged || wasInline )))
                 {
-                    setBoxPos( el, localX, localY, box.w, box.h );
+                    setBoxPos( el, localX, localY, box.w, box.h, canExpandPill( box, isPh( el )));
                 }
 
                 if(
@@ -2662,15 +2684,29 @@ function createPlayerCore(
             cancelAllWaapiHandles();
         }
 
-        const offsetDelta = rawOffset - baseSessionOffsetMs;
+        const offsetDelta   = rawOffset - baseSessionOffsetMs;
+        const styleIdOffset = chunk.dictReset && maxMergedStyleId > 0
+            ? ( activeStyleIdOffset = maxMergedStyleId )
+            : activeStyleIdOffset;
 
         for( const [ idStr, record ] of Object.entries( chunk.styles ))
         {
             const numId = Number( idStr );
 
-            if( isFin( numId ))
+            if( isFin( numId ) && numId > 0 )
             {
-                mergedStyles[ numId ] = cloneVisualStyleRecord( record );
+                const remappedId = numId + styleIdOffset;
+                const cloned     = cloneVisualStyleRecord( record );
+
+                if( styleIdOffset > 0 && cloned.ext !== undefined )
+                {
+                    cloned.ext = isArr( cloned.ext )
+                        ? cloned.ext.map(( baseId ) => baseId > 0 ? baseId + styleIdOffset : baseId )
+                        : cloned.ext + styleIdOffset;
+                }
+
+                mergedStyles[ remappedId ] = cloned;
+                maxMergedStyleId           = max( maxMergedStyleId, remappedId );
                 effectiveStyles.clear();
                 stylesDirty = true;
             }
@@ -2682,6 +2718,16 @@ function createPlayerCore(
 
         for( const ev of chunk.events )
         {
+            if( styleIdOffset > 0 && ( ev.type === T_SNAP || ev.type === T_PATCH ))
+            {
+                for( const box of ( ev.type === T_SNAP ? ev.boxes : ev.upserts ))
+                {
+                    if( box.styleId > 0 ){ box.styleId += styleIdOffset }
+
+                    if( box.hoverStyleId !== undefined && box.hoverStyleId > 0 ){ box.hoverStyleId += styleIdOffset }
+                }
+            }
+
             const shifted = shiftReplayEvent( ev, offsetDelta );
 
             if( ev.type === T_RESIZE && ev.rootStyle ){ setRootStyleAt( shifted.timestamp, ev.rootStyle ) }

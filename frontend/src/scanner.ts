@@ -576,6 +576,15 @@ function parseBorderPixels( width: string, side: string, all: string ): number
     return parseFloat( width ) || parseFloat( /(\d+(?:\.\d+)?)px/.exec( side || all )?.[ 1 ] ?? '' ) || 0;
 }
 
+function readBorderPx( cs: CSSStyleDeclaration | null, side: string ): number
+{
+    if( !cs ){ return 0 }
+
+    const r = cs as unknown as Record<string, string>;
+
+    return parseBorderPixels( r[ `border${side}Width` ]!, r[ `border${side}` ]!, cs.border );
+}
+
 function hasOverflowInSet( computed: CSSStyleDeclaration, set: Set<string> ): boolean
 {
     return set.has( computed.overflow ) || set.has( computed.overflowX ) || set.has( computed.overflowY );
@@ -1047,11 +1056,26 @@ function areInheritableValuesEquivalent(
     return childVal === inheritedVal || Boolean( defs && defs.includes( childVal ) && defs.includes( inheritedVal ));
 }
 
+function isSingleLineLeafText(
+    element: Element,
+    computed: CSSStyleDeclaration,
+    text: string | undefined,
+    boxH: number
+): boolean
+{
+    if( !text || element.firstElementChild || text.includes( '\n' )){ return false }
+
+    const ch = boxH - ( parseFloat( computed.paddingTop ) || 0 ) - ( parseFloat( computed.paddingBottom ) || 0 ) - readBorderPx( computed, 'Top' ) - readBorderPx( computed, 'Bottom' );
+
+    return ch > 0 && ch <= ( parseFloat( computed.lineHeight ) || ( parseFloat( computed.fontSize ) || 16 ) * 1.2 ) * 1.45;
+}
+
 function extractVisualStyle(
     element: Element,
     computed: CSSStyleDeclaration,
     hasText: boolean,
-    inheritedContext?: VisualStyleRecord
+    inheritedContext?: VisualStyleRecord,
+    singleLineLeaf = false
 ): VisualStyleRecord
 {
     const record: VisualStyleRecord = {};
@@ -1089,6 +1113,12 @@ function extractVisualStyle(
     if( doesTagNeedTextStyles( tag, hasText ))
     {
         const rawInherited = readRawInheritedValues( computed );
+
+        if( singleLineLeaf && ( !rawInherited.whiteSpace || rawInherited.whiteSpace === 'normal' ))
+        {
+            rawInherited.whiteSpace = 'nowrap';
+        }
+
         const isCtrl       = tag === 'button' || FORM_VALUE_TAGS.has( tag );
 
         for( const key of INH_KEYS )
@@ -1718,6 +1748,7 @@ function shouldRetainElement(
 
     return isVisuallyActive( element, computed ) ||
         isInter ||
+        hasActiveAnimation( computed ) ||
         isNonVisibleOverflow( computed ) ||
         ( op > 0 && op < 1 ) ||
         isNonNone( readCombinedTransform( computed ));
@@ -1943,7 +1974,7 @@ function makePopulatedBox(
     getNodeId: (( node: Node ) => number ) | undefined,
     env: ScanEnv,
     fixedOverride?: boolean,
-    rawWidth?: number
+    domRect?: DOMRect
 ): [ VisualBox, boolean ]
 {
     const tag            = tagOf( element );
@@ -1961,6 +1992,17 @@ function makePopulatedBox(
     };
 
     applyProjectedBoxCoords( box, element, computed, rect, parentCtx, env, fixedOverride );
+
+    const parentStyle = domRect && !isNonNone( readCombinedTransform( computed )) && element.parentElement ? env[ 8 ]( element.parentElement ) : null;
+
+    if( parentStyle && /(?:flex|grid)$/.test( parentStyle.display ))
+    {
+        const snap = ( origin: number, size: number, scale: number ): number => max( 1, round( origin + size ) - round( origin )) / ( scale || 1 );
+
+        if( parseFloat( parentStyle.columnGap || parentStyle.gap ) > 0 ){ box.w = snap( domRect!.left, domRect!.width, parentCtx?.[ 6 ] ?? 1 ) }
+
+        if( parseFloat( parentStyle.rowGap || parentStyle.gap ) > 0 ){ box.h = snap( domRect!.top, domRect!.height, parentCtx?.[ 7 ] ?? 1 ) }
+    }
 
     if( box.parentId !== undefined && parentCtx !== null && parentCtx[ 1 ] === element.parentElement && isInlineFlowChild( element, options, env[ 8 ]))
     {
@@ -1987,19 +2029,7 @@ function makePopulatedBox(
 
     if( elScrollT ){ box.scrollTop = elScrollT }
 
-    if( directText )
-    {
-        box.text = maybeMask( directText );
-
-        if(
-            !box.inline && !element.firstElementChild && !directText.includes( '\n' ) &&
-            !computed.whiteSpace?.startsWith( 'pre' ) && rawWidth && ( rawWidth % 1 ) > 1e-3 &&
-            box.h <= ( parseFloat( computed.lineHeight ) || ( parseFloat( computed.fontSize ) || 16 ) * 1.2 ) * 1.45
-        )
-        {
-            box.w++;
-        }
-    }
+    if( directText ){ box.text = maybeMask( directText ) }
 
     if( FORM_VALUE_TAGS.has( tag ))
     {
@@ -2132,15 +2162,9 @@ function readPseudoBoxes(
     const len   = ( v: string | undefined ): number => parseLengthOrPercent( v, 0, 0 );
     const sides = ( cs: CSSStyleDeclaration, p: string ): [ number, number, number, number ] =>
         BORDER_SIDE_NAMES.map(( s ) => len(( cs as unknown as Record<string, string> )[ p + s ])) as [ number, number, number, number ];
-    const bpx   = ( cs: CSSStyleDeclaration, s: string ): number =>
-    {
-        const r = cs as unknown as Record<string, string>;
-
-        return parseBorderPixels( r[ `border${s}Width` ]!, r[ `border${s}` ]!, cs.border );
-    };
     const [ hostPT, hostPR, hostPB, hostPL ] = sides( hostComputed, 'padding' );
-    const areaW  = max( 0, hostBox.w - bpx( hostComputed, 'Left' ) - bpx( hostComputed, 'Right' ));
-    const areaH  = max( 0, hostBox.h - bpx( hostComputed, 'Top' ) - bpx( hostComputed, 'Bottom' ));
+    const areaW  = max( 0, hostBox.w - readBorderPx( hostComputed, 'Left' ) - readBorderPx( hostComputed, 'Right' ));
+    const areaH  = max( 0, hostBox.h - readBorderPx( hostComputed, 'Top' ) - readBorderPx( hostComputed, 'Bottom' ));
 
     for( const which of PSEUDO_KINDS )
     {
@@ -2155,6 +2179,16 @@ function readPseudoBoxes(
         if( !generated || !isVisibleComputed( pc ) || pc.opacity === '0' ){ continue }
 
         const hasText   = /\S/.test( rawText ) && !isTransparentColor( pc.color );
+
+        if(
+            !hasText &&
+            /\b(?:exclude|xor)\b/i.test(
+                `${readStyleProp( pc, 'maskComposite', 'mask-composite' )} ${readStyleProp( pc, 'webkitMaskComposite', '-webkit-mask-composite' )}`
+            )
+        )
+        {
+            continue;
+        }
         const text      = masked ? maskText( rawText ) : rawText;
         const borderBox = pc.boxSizing === 'border-box';
         const fontSize  = parseFloat( pc.fontSize ) || 16;
@@ -2162,8 +2196,8 @@ function readPseudoBoxes(
         const lines     = text.split( '\n' );
         const [ pT, pR, pB, pL ] = sides( pc, 'padding' );
         const [ mT, mR, mB, mL ] = sides( pc, 'margin' );
-        const extraW    = pL + pR + bpx( pc, 'Left' ) + bpx( pc, 'Right' );
-        const extraH    = pT + pB + bpx( pc, 'Top' ) + bpx( pc, 'Bottom' );
+        const extraW    = pL + pR + readBorderPx( pc, 'Left' ) + readBorderPx( pc, 'Right' );
+        const extraH    = pT + pB + readBorderPx( pc, 'Top' ) + readBorderPx( pc, 'Bottom' );
         const abs       = pc.position === 'absolute' || pc.position === 'fixed';
         const block     = abs || PSEUDO_BLOCK_DISPLAY.has( pc.display );
         let w           = parseLengthOrPercent( pc.width, areaW, NaN );
@@ -2276,15 +2310,13 @@ function buildParentContextFromMetrics(
     const htmlEl = element as HTMLElement;
     const sx     = untf.scaleX * ancScaleX;
     const sy     = untf.scaleY * ancScaleY;
-    const border = ( k: 'Left' | 'Top' ): number =>
-        computed ? parseBorderPixels( computed[ `border${k}Width` ], computed[ `border${k}` ], computed.border ) : 0;
     const base   = isNonNone( readCombinedTransform( computed )) ? getRawViewportRect( element, domRect ) : untf;
 
     return [
         boxId,
         element,
-        base.left + border( 'Left' ) * sx,
-        base.top + border( 'Top' ) * sy,
+        base.left + readBorderPx( computed, 'Left' ) * sx,
+        base.top + readBorderPx( computed, 'Top' ) * sy,
         round( htmlEl.scrollLeft || 0 ),
         round( htmlEl.scrollTop || 0 ),
         sx,
@@ -2349,10 +2381,11 @@ function registerStyledElement(
     masked: boolean,
     activeInherited: VisualStyleRecord,
     options: ScanViewportOptions,
-    adoptedStyle?: VisualStyleRecord
+    adoptedStyle?: VisualStyleRecord,
+    singleLineLeaf = false
 ): [ number, VisualStyleRecord ]
 {
-    const styleRecord = extractVisualStyle( element, computed, hasText, activeInherited );
+    const styleRecord = extractVisualStyle( element, computed, hasText, activeInherited, singleLineLeaf );
 
     if( adoptedStyle && !doesTagNeedTextStyles( tagOf( element ), hasText ))
     {
@@ -2405,7 +2438,8 @@ function assignBoxStyleAndInherited(
         masked,
         activeInherited,
         options,
-        adoptedStyle
+        adoptedStyle,
+        !box.inline && isSingleLineLeafText( element, computed, box.text, box.h )
     );
     box.styleId = styleId;
 
@@ -3309,7 +3343,7 @@ function evaluateIncrementalElement(
         getNodeId,
         env,
         undefined,
-        domRect.width
+        domRect
     );
 
     if( existingBox?.hoverStyleId !== undefined ){ box.hoverStyleId = existingBox.hoverStyleId }
@@ -3433,14 +3467,18 @@ export function sampleElementHoverStyle( element: Element, context: IncrementalS
     const parentId        = retainedParent ? context.idByElement.get( retainedParent ) : undefined;
     const activeInherited = ( parentId !== undefined ? context.inheritedByBoxId.get( parentId ) : undefined ) ?? context.rootStyle;
 
+    const knownBox        = context.boxById.get( id );
+    const text            = readBoxText( element, tagOf( element ), context.options );
+
     return registerStyledElement(
         element,
         effectiveComputed,
-        readBoxText( element, tagOf( element ), context.options ).length > 0,
+        text.length > 0,
         shouldMaskElement( element, { ...context.options, nodeId : id }),
         activeInherited,
         context.options,
-        context.options.inheritedCache?.get( id ) ?? context.inheritedByBoxId.get( id )
+        context.options.inheritedCache?.get( id ) ?? context.inheritedByBoxId.get( id ),
+        Boolean( knownBox && !knownBox.inline && isSingleLineLeafText( element, effectiveComputed, text, knownBox.h ))
     )[ 0 ];
 }
 
@@ -3779,7 +3817,7 @@ export function scanViewport(
         }
 
         const id              = getNodeId( element );
-        const [ box, masked ] = makePopulatedBox( id, 0, element, computed, untransformed, retainedParent, options, getNodeId, env, undefined, domRect.width );
+        const [ box, masked ] = makePopulatedBox( id, 0, element, computed, untransformed, retainedParent, options, getNodeId, env, undefined, domRect );
         const insertIdx       = boxes.length;
         const pseudos         = directRetain && env[ 9 ]
             ? readPseudoBoxes( element, box, computed, masked, ( which ) => allocPseudoBoxId( ctx, id, which ))
@@ -4010,7 +4048,7 @@ export function buildVisualBox(
         if( isFixedPos( readComputed( curr ))){ fixed = true; break }
     }
 
-    const [ box, masked ] = makePopulatedBox( id, order, element, computed, rect, null, opts, undefined, resolveScanEnv( opts ), fixed, domRect.width );
+    const [ box, masked ] = makePopulatedBox( id, order, element, computed, rect, null, opts, undefined, resolveScanEnv( opts ), fixed, domRect );
 
     assignBoxStyleAndInherited( box, element, computed, masked, {}, opts );
 

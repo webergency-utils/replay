@@ -297,6 +297,7 @@ export type DecodedReplayFrame
             frameNumber    ? : number
             sessionOffsetMs? : number
             truncatedUnload? : boolean
+            dictReset      ? : boolean
         };
 
 export type CompactStatsTuple

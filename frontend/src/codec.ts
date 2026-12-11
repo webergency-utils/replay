@@ -1280,6 +1280,8 @@ export function decodeReplayFrame(
 
     if( frame.tu === 1 ){ decoded.truncatedUnload = true }
 
+    if( isMidSessionDictReset ){ decoded.dictReset = true }
+
     return decoded;
 }
 

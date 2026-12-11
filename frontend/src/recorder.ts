@@ -3946,7 +3946,7 @@ function initRecorder(
         if( !existing )
         {
             [ baseFull, curFull, dirty ] = diffKnownMotion( el, knownBox );
-            baseTs                       = min( firstTs, max( lastBoxSyncTs.get( nodeId ) ?? 0, firstTs - 16 ));
+            baseTs                       = max( lastBoxSyncTs.get( nodeId ) ?? 0, firstTs - 16 );
 
             if( dirty.size === 0 ){ return }
 
@@ -3998,8 +3998,18 @@ function initRecorder(
         else if( !existing[ 6 ])
         {
             existing[ 6 ] = true;
-            const t1      = max( baseTs + 1, existing[ 3 ]);
-            batch         = [ samp( baseTs, baseFull ), samp( t1, existing[ 2 ]), samp( max( t1 + 1, lastTs )) ];
+            const syncTs  = lastBoxSyncTs.get( nodeId ) ?? 0;
+
+            if( syncTs > baseTs && ( dirty.has( 'transform' ) || dirty.has( 'opacity' )))
+            {
+                const tStart = max( syncTs, existing[ 3 ]);
+                batch        = [ samp( tStart, existing[ 2 ]), samp( max( tStart + 1, lastTs )) ];
+            }
+            else
+            {
+                const t1 = max( baseTs + 1, existing[ 3 ]);
+                batch    = [ samp( baseTs, baseFull ), samp( t1, existing[ 2 ]), samp( max( t1 + 1, lastTs )) ];
+            }
         }
         else
         {

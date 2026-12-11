@@ -8772,5 +8772,100 @@ describe( 'ReplayRecorder orchestration (U6)', () =>
             expect( testAtEnd?.hoverStyleId ).toBe( testAtHover?.hoverStyleId );
             expect( resolveEffectiveStyleRecord( testAtEnd!.styleId, decoded.styles )?.bg ).toBe( 'rgb(37, 99, 235)' );
         });
+
+        it( 'records and preserves active animations across all 4 rows of a JS translate3d marquee regardless of parent opacity (0.88 vs 1) even when frame 1 emits a T_PATCH upsert', async () =>
+        {
+            // Arrange
+            vi.useFakeTimers();
+            const workerMock = installMockWorker( 'instant' );
+            cleanups.push(() => workerMock.restore());
+            const idleMock = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+
+            document.body.innerHTML = `
+                <div id="marquee-band">
+                    <div id="vp-1" class="anc-viewport anc-lane-outer" style="overflow: hidden; opacity: 0.88; transition: opacity 0.25s;">
+                        <div id="track-1" class="anc-track" style="transform: translate3d(0px, 0px, 0px);">
+                            <span id="tile-1" style="background-color: rgb(255, 255, 255);">Logo 1</span>
+                        </div>
+                    </div>
+                    <div id="vp-2" class="anc-viewport" style="overflow: hidden; opacity: 1;">
+                        <div id="track-2" class="anc-track" style="transform: translate3d(-2200px, 0px, 0px);">
+                            <span id="tile-2" style="background-color: rgb(255, 255, 255);">Logo 2</span>
+                        </div>
+                    </div>
+                    <div id="vp-3" class="anc-viewport" style="overflow: hidden; opacity: 1;">
+                        <div id="track-3" class="anc-track" style="transform: translate3d(0px, 0px, 0px);">
+                            <span id="tile-3" style="background-color: rgb(255, 255, 255);">Logo 3</span>
+                        </div>
+                    </div>
+                    <div id="vp-4" class="anc-viewport anc-lane-outer" style="overflow: hidden; opacity: 0.88; transition: opacity 0.25s;">
+                        <div id="track-4" class="anc-track" style="transform: translate3d(-2172px, 0px, 0px);">
+                            <span id="tile-4" style="background-color: rgb(255, 255, 255);">Logo 4</span>
+                        </div>
+                    </div>
+                </div>
+            `;
+
+            const band = document.getElementById( 'marquee-band' )!;
+            mockElementLayout( band, { left : 0, top : 0, width : 1200, height : 320 });
+
+            const tracks: HTMLElement[] = [];
+            const starts                = [ 0, -2200, 0, -2172 ];
+            const dirs                  = [ -1, 1, -1, 1 ];
+
+            for( let i = 0; i < 4; i++ )
+            {
+                const vp    = document.getElementById( `vp-${i + 1}` )!;
+                const track = document.getElementById( `track-${i + 1}` ) as HTMLElement;
+                const tile  = document.getElementById( `tile-${i + 1}` )!;
+                mockElementLayout( vp, { left : 0, top : i * 80, width : 1200, height : 60 });
+                mockElementLayout( track, { left : starts[ i ]!, top : i * 80, width : 4400, height : 60 });
+                mockElementLayout( tile, { left : 10, top : i * 80 + 10, width : 100, height : 40 });
+                tracks.push( track );
+            }
+
+            const recorder = new ReplayRecorder({ root : document.body });
+            activeRecorder = recorder;
+            recorder.start();
+            await flushMicrotasks();
+
+            const snap     = decodeReplayFrame( recorder.exportRecording()).events[ 0 ] as ReplaySnapshotEvent;
+            const trackIds = tracks.map(( _t, i ) =>
+            {
+                const tileBox = snap.boxes.find(( b ) => b.text === `Logo ${i + 1}` )!;
+
+                return tileBox.parentId!;
+            });
+
+            // Act: drive 10 rAF-style frames, flushing idle after EVERY frame so frame 1 emits count===1 T_PATCH upserts
+            for( let frame = 1; frame <= 10; frame++ )
+            {
+                vi.advanceTimersByTime( 40 );
+
+                for( let i = 0; i < 4; i++ )
+                {
+                    const x                  = starts[ i ]! + dirs[ i ]! * frame * 12;
+                    tracks[ i ]!.style.transform = `translate3d(${x}px, 0px, 0px)`;
+                    mockElementLayout( tracks[ i ]!, { left : x, top : i * 80, width : 4400, height : 60 });
+                }
+
+                await flushMicrotasks();
+                idleMock.flushAll({ timeRemainingMs : 50 });
+            }
+
+            const decoded = decodeReplayFrame( recorder.stop());
+            activeRecorder = null;
+
+            const animEvents = decoded.events.filter(( ev ) => ev.type === REPLAY_EVENT_TYPE.ANIMATION );
+            const foldedMid  = foldEventsToState( null, decoded.events, 250 );
+
+            // Assert: ALL 4 marquee rows emit T_ANIM and remain actively animated (not cancelled by frame-1 T_PATCH)
+            for( const tid of trackIds )
+            {
+                expect( animEvents.some(( a ) => a.targetId === tid )).toBe( true );
+                expect( foldedMid.activeAnimations.some(( a ) => a.targetId === tid )).toBe( true );
+            }
+        });
     });
 });

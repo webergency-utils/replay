@@ -72,11 +72,11 @@ const V1_DIST_GLOBAL_MIN_BYTES = 230043;
 const V1_RECORDER_ONLY_MIN_GZ  = 47871;
 
 const MAX_RECORDER_ONLY_MIN_GZ_GROWTH = 24 * 1024; // + Shadow DOM player, URL/CSS/SVG/PII hardening, continuous rotation, Phase 1-3 recorder/scanner/styles hardening
-const MAX_V3_ESM_MIN_BYTES            = V1_DIST_ESM_MIN_BYTES + 26000; // + Record facade SDK, NetworkRecorder & ConsoleRecorder exports
-const MAX_V3_GLOBAL_MIN_BYTES         = V1_DIST_GLOBAL_MIN_BYTES + 26000; // + Record facade SDK, NetworkRecorder & ConsoleRecorder exports
-const MAX_V3_ESM_MIN_GZ_BYTES         = 100000; // + Record facade SDK & NetworkRecorder exports (~4.4KB min+gz)
-const MAX_V3_GLOBAL_MIN_GZ_BYTES      = 100500; // + Record facade SDK & NetworkRecorder exports (~4.4KB min+gz)
-const V2_INSPECTABLE_ESM_MIN_GZ_CAP   = 100000; // updated for Shadow DOM isolation + Phase 1/2 hardening + Record/NetworkRecorder SDK
+const MAX_V3_ESM_MIN_BYTES            = V1_DIST_ESM_MIN_BYTES + 27000; // + Record facade SDK, NetworkRecorder & ConsoleRecorder exports + replay fidelity fixes
+const MAX_V3_GLOBAL_MIN_BYTES         = V1_DIST_GLOBAL_MIN_BYTES + 27000; // + Record facade SDK, NetworkRecorder & ConsoleRecorder exports + replay fidelity fixes
+const MAX_V3_ESM_MIN_GZ_BYTES         = 101500; // + Record facade SDK, NetworkRecorder exports & cross-page style remap / marquee / layout fixes
+const MAX_V3_GLOBAL_MIN_GZ_BYTES      = 102000; // + Record facade SDK, NetworkRecorder exports & cross-page style remap / marquee / layout fixes
+const V2_INSPECTABLE_ESM_MIN_GZ_CAP   = 101500; // updated for Shadow DOM isolation + Phase 1/2 hardening + Record/NetworkRecorder SDK + replay fidelity fixes
 
 function assertNoPassiveBoxIdentity( box: VisualBox ): void
 {
