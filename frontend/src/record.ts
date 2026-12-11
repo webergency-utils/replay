@@ -12,7 +12,7 @@ export type RecordInputMode
     = 'mask' | 'clearText';
 
 export type RecordPageTrigger
-    = 'pushState' | 'replaceState' | 'popstate' | 'hashchange';
+    = 'pushState' | 'replaceState' | 'popstate' | 'hashchange' | 'navigation';
 
 export type RecordViewportInfo
     =
@@ -55,35 +55,51 @@ export type RecordDeviceInfo
 export type RecordInitConfig
     =
         {
-            projectKey      : string
-            endPoint        : string
-            inputMode     ? : RecordInputMode
-            recordRequests? : boolean
-            recordConsole ? : RecordConsoleConfig
-            autoStart     ? : boolean
+            projectKey       : string
+            endPoint         : string
+            inputMode      ? : RecordInputMode
+            recordRequests ? : boolean
+            recordConsole  ? : RecordConsoleConfig
+            autoStart      ? : boolean
             chunkIntervalMs? : number
-            mode          ? : ReplayCaptureMode
-            ignoreSelector? : string
-            maskSelector  ? : string
-            headers       ? : { [ key: string ] : string }
-            onError       ? : ( error: unknown ) => void
+            mode           ? : ReplayCaptureMode
+            ignoreSelector ? : string
+            maskSelector   ? : string
+            headers        ? : { [ key: string ] : string }
+            persistSession ? : boolean
+            sessionTimeoutMs? : number
+            onError        ? : ( error: unknown ) => void
         };
 
 type NormalizedConfig
     =
         {
-            projectKey      : string
-            endPoint        : string
-            inputMode       : RecordInputMode
-            recordRequests  : boolean
-            recordConsole   : ConsoleLogLevel[]
-            autoStart       : boolean
-            chunkIntervalMs : number
-            mode            : ReplayCaptureMode
-            ignoreSelector? : string
-            maskSelector  ? : string
-            headers         : { [ key: string ] : string }
-            onError       ? : ( error: unknown ) => void
+            projectKey       : string
+            endPoint         : string
+            inputMode        : RecordInputMode
+            recordRequests   : boolean
+            recordConsole    : ConsoleLogLevel[]
+            autoStart        : boolean
+            chunkIntervalMs  : number
+            mode             : ReplayCaptureMode
+            ignoreSelector ? : string
+            maskSelector   ? : string
+            headers          : { [ key: string ] : string }
+            persistSession   : boolean
+            sessionTimeoutMs : number
+            onError        ? : ( error: unknown ) => void
+        };
+
+type PersistedSessionState
+    =
+        {
+            sessionId       : string
+            startedAt       : number
+            lastActivityAt  : number
+            lastFrameNumber : number
+            lastUrl         : string
+            userId          : string | null
+            metadata        : { [ key: string ] : unknown }
         };
 
 type PendingChunkCapture
@@ -93,116 +109,100 @@ type PendingChunkCapture
             chunk       : ReplayRecording
         };
 
-const DEFAULT_CHUNK_INTERVAL_MS = 5000;
-const JSON_MIME                 = 'application/json';
-const BEACON_MIME               = 'text/plain;charset=UTF-8';
-const MAX_META_DEPTH            = 6;
-const MAX_META_KEYS             = 50;
-const MAX_META_ARRAY_LEN        = 100;
-const BLOCKED_META_KEYS         = /* @__PURE__ */ new Set<string>([ '__proto__', 'constructor', 'prototype' ]);
+const DEFAULT_CHUNK_INTERVAL_MS  = 5000;
+const DEFAULT_SESSION_TIMEOUT_MS = 30 * 60 * 1000;
+const SESSION_STORAGE_PREFIX     = '__webergency_replay_session__:';
+const JSON_MIME                  = 'application/json';
+const BEACON_MIME                = 'text/plain;charset=UTF-8';
+const BLOCKED_META_KEYS          = /* @__PURE__ */ new Set<string>([ '__proto__', 'constructor', 'prototype' ]);
+const isFin                      = Number.isFinite;
+const isArr                      = Array.isArray;
+const isNum                      = ( v: unknown ): v is number => typeof v === 'number' && isFin( v );
+const nowMs                      = (): number => Date.now();
+
+const BROWSER_RE: ReadonlyArray<[ string, RegExp ]> =
+[
+    [ 'Edge', /Edg(?:A|iOS)?\/([\d.]+)/ ],
+    [ 'Opera', /(?:OPR|Opera)\/([\d.]+)/ ],
+    [ 'Firefox', /(?:Firefox|FxiOS)\/([\d.]+)/ ],
+    [ 'Chrome', /(?:Chrome|CriOS)\/([\d.]+)/ ],
+    [ 'Safari', /Version\/([\d.]+).*Safari/ ]
+];
+
+const OS_RE: ReadonlyArray<[ string, RegExp ]> =
+[
+    [ 'iOS', /(?:iPhone OS|CPU OS|iOS)\s+([\d_]+)/i ],
+    [ 'Android', /Android\s+([\d.]+)/i ],
+    [ 'Windows', /Windows NT\s+([\d.]+)/i ],
+    [ 'macOS', /Mac OS X\s+([\d_]+)/i ],
+    [ 'ChromeOS', /CrOS\s+\S+\s+([\d.]+)/i ],
+    [ 'Linux', /Linux/i ]
+];
 
 let fallbackIdCounter = 0;
 
 function generateSessionId(): string
 {
-    if( typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' )
-    {
-        return crypto.randomUUID();
-    }
+    if( typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ){ return crypto.randomUUID() }
 
-    fallbackIdCounter += 1;
-    const rand = Math.random().toString( 36 ).slice( 2, 10 );
-
-    return `rec_${ Date.now().toString( 36 ) }_${ fallbackIdCounter.toString( 36 ) }_${ rand }`;
+    return `rec_${ Date.now().toString( 36 ) }_${ ( ++fallbackIdCounter ).toString( 36 ) }_${ Math.random().toString( 36 ).slice( 2, 10 ) }`;
 }
 
-function readCurrentUrl(): string
-{
-    return typeof location !== 'undefined' && location.href ? location.href : '';
-}
-
-function readReferrer(): string
-{
-    return typeof document !== 'undefined' && typeof document.referrer === 'string' ? document.referrer : '';
-}
-
-function readTitle(): string
-{
-    return typeof document !== 'undefined' && typeof document.title === 'string' ? document.title : '';
-}
+const readUrl = (): string => ( typeof location !== 'undefined' && location.href ) || '';
+const readDoc = ( k: 'referrer' | 'title' ): string => ( typeof document !== 'undefined' && typeof document[ k ] === 'string' ? document[ k ] : '' );
 
 function readDpr(): number
 {
-    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
+    const d = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
 
-    return Number.isFinite( dpr ) && dpr > 0 ? dpr : 1;
+    return Number.isFinite( d ) && d > 0 ? d : 1;
 }
 
-function readViewportInfo(): RecordViewportInfo
+function readViewport(): RecordViewportInfo
 {
-    const w = ( typeof window !== 'undefined' ? window.innerWidth : 0 )
-        || ( typeof document !== 'undefined' ? document.documentElement?.clientWidth : 0 )
-        || 0;
-    const h = ( typeof window !== 'undefined' ? window.innerHeight : 0 )
-        || ( typeof document !== 'undefined' ? document.documentElement?.clientHeight : 0 )
-        || 0;
-
-    return { w : w, h : h };
-}
-
-function readScreenInfo(): RecordScreenInfo
-{
-    const scr = typeof screen !== 'undefined' ? screen : undefined;
+    const de = typeof document !== 'undefined' ? document.documentElement : undefined;
 
     return {
-        width       : scr?.width || 0,
-        height      : scr?.height || 0,
-        availWidth  : scr?.availWidth || 0,
-        availHeight : scr?.availHeight || 0,
-        colorDepth  : scr?.colorDepth || 0,
+        w : ( typeof window !== 'undefined' ? window.innerWidth : 0 ) || de?.clientWidth || 0,
+        h : ( typeof window !== 'undefined' ? window.innerHeight : 0 ) || de?.clientHeight || 0
+    };
+}
+
+function readScreen(): RecordScreenInfo
+{
+    const s = typeof screen !== 'undefined' ? screen : undefined;
+
+    return {
+        width       : s?.width || 0,
+        height      : s?.height || 0,
+        availWidth  : s?.availWidth || 0,
+        availHeight : s?.availHeight || 0,
+        colorDepth  : s?.colorDepth || 0,
         dpr         : readDpr()
     };
 }
 
-function detectBrowserInfo(): RecordBrowserInfo
+function matchList( ua: string, list: ReadonlyArray<[ string, RegExp ]> ): [ string, string ]
 {
-    const nav = typeof navigator !== 'undefined' ? navigator : undefined;
-    const ua  = nav?.userAgent || '';
-    let name    = 'Unknown';
-    let version = '';
-
-    const matchers: ReadonlyArray<[ string, RegExp ]> =
-    [
-        [ 'Edge', /Edg(?:A|iOS)?\/([\d.]+)/ ],
-        [ 'Opera', /(?:OPR|Opera)\/([\d.]+)/ ],
-        [ 'Firefox', /(?:Firefox|FxiOS)\/([\d.]+)/ ],
-        [ 'Chrome', /(?:Chrome|CriOS)\/([\d.]+)/ ],
-        [ 'Safari', /Version\/([\d.]+).*Safari/ ]
-    ];
-
-    for( const [ bName, re ] of matchers )
+    for( const [ name, re ] of list )
     {
         const m = re.exec( ua );
 
-        if( m )
-        {
-            name    = bName;
-            version = m[ 1 ] ?? '';
-
-            break;
-        }
+        if( m ){ return [ name, m[ 1 ] ?? '' ] }
     }
 
-    let timezone = '';
+    return [ 'Unknown', '' ];
+}
 
-    try
-    {
-        timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
-    }
-    catch
-    {
-        timezone = '';
-    }
+function detectBrowser(): RecordBrowserInfo
+{
+    const nav               = typeof navigator !== 'undefined' ? navigator : undefined;
+    const ua                = nav?.userAgent || '';
+    const [ name, version ] = matchList( ua, BROWSER_RE );
+    let tz                  = '';
+
+    try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '' }
+    catch {}
 
     return {
         name      : name,
@@ -210,98 +210,46 @@ function detectBrowserInfo(): RecordBrowserInfo
         userAgent : ua,
         language  : nav?.language || '',
         platform  : nav?.platform || '',
-        timezone  : timezone
+        timezone  : tz
     };
 }
 
-function detectDeviceInfo(): RecordDeviceInfo
+function detectDevice(): RecordDeviceInfo
 {
-    const nav         = typeof navigator !== 'undefined' ? navigator : undefined;
-    const ua          = nav?.userAgent || '';
-    const touchPoints = nav?.maxTouchPoints || 0;
-
-    let type: 'mobile' | 'tablet' | 'desktop' = 'desktop';
-
-    if( /iPad|Tablet|PlayBook|Silk|(?:Android(?!.*Mobile))/i.test( ua ))
-    {
-        type = 'tablet';
-    }
-    else if( /Mobi|iPhone|iPod|Android.*Mobile|Windows Phone/i.test( ua ))
-    {
-        type = 'mobile';
-    }
-
-    let os        = 'Unknown';
-    let osVersion = '';
-
-    const osMatchers: ReadonlyArray<[ string, RegExp ]> =
-    [
-        [ 'iOS', /(?:iPhone OS|CPU OS|iOS)\s+([\d_]+)/i ],
-        [ 'Android', /Android\s+([\d.]+)/i ],
-        [ 'Windows', /Windows NT\s+([\d.]+)/i ],
-        [ 'macOS', /Mac OS X\s+([\d_]+)/i ],
-        [ 'ChromeOS', /CrOS\s+\S+\s+([\d.]+)/i ],
-        [ 'Linux', /Linux/i ]
-    ];
-
-    for( const [ osName, re ] of osMatchers )
-    {
-        const m = re.exec( ua );
-
-        if( m )
-        {
-            os        = osName;
-            osVersion = ( m[ 1 ] ?? '' ).replace( /_/g, '.' );
-
-            break;
-        }
-    }
+    const nav              = typeof navigator !== 'undefined' ? navigator : undefined;
+    const ua               = nav?.userAgent || '';
+    const [ os, rawVer ]   = matchList( ua, OS_RE );
+    const type             = /iPad|Tablet|PlayBook|Silk|(?:Android(?!.*Mobile))/i.test( ua )
+        ? 'tablet'
+        : ( /Mobi|iPhone|iPod|Android.*Mobile|Windows Phone/i.test( ua ) ? 'mobile' : 'desktop' );
 
     return {
         type        : type,
         os          : os,
-        osVersion   : osVersion,
-        touchPoints : touchPoints
+        osVersion   : rawVer.replace( /_/g, '.' ),
+        touchPoints : nav?.maxTouchPoints || 0
     };
 }
 
 function sanitizeMetaValue( value: unknown, depth: number, seen: WeakSet<object> ): unknown
 {
-    if( value === null || typeof value === 'string' || typeof value === 'boolean' )
-    {
-        return value;
-    }
+    if( value === null || typeof value === 'string' || typeof value === 'boolean' ){ return value }
 
-    if( typeof value === 'number' )
-    {
-        return Number.isFinite( value ) ? value : undefined;
-    }
+    if( typeof value === 'number' ){ return Number.isFinite( value ) ? value : undefined }
 
-    if( typeof value === 'bigint' )
-    {
-        return String( value );
-    }
+    if( typeof value === 'bigint' ){ return String( value ) }
 
-    if( value instanceof Date )
-    {
-        return Number.isNaN( value.getTime()) ? undefined : value.toISOString();
-    }
+    if( value instanceof Date ){ return Number.isNaN( value.getTime()) ? undefined : value.toISOString() }
 
-    if( typeof value !== 'object' || depth >= MAX_META_DEPTH )
-    {
-        return undefined;
-    }
-
-    if( seen.has( value )){ return undefined }
+    if( typeof value !== 'object' || depth >= 6 || seen.has( value )){ return undefined }
 
     seen.add( value );
 
     if( Array.isArray( value ))
     {
         const out: unknown[] = [];
-        const len            = Math.min( value.length, MAX_META_ARRAY_LEN );
 
-        for( let i = 0; i < len; i++ )
+        for( let i = 0, n = Math.min( value.length, 100 ); i < n; i++ )
         {
             const item = sanitizeMetaValue( value[ i ], depth + 1, seen );
             out.push( item === undefined ? null : item );
@@ -313,11 +261,11 @@ function sanitizeMetaValue( value: unknown, depth: number, seen: WeakSet<object>
     }
 
     const out: { [ key: string ] : unknown } = {};
-    let count                          = 0;
+    let count = 0;
 
     for( const [ k, v ] of Object.entries( value ))
     {
-        if( count >= MAX_META_KEYS ){ break }
+        if( count >= 50 ){ break }
 
         if( BLOCKED_META_KEYS.has( k )){ continue }
 
@@ -344,12 +292,7 @@ export function normalizeEndPoint( rawEndPoint: string ): string
         const parsed    = new URL( trimmed );
         const cleanPath = parsed.pathname.replace( /\/+$/, '' );
 
-        if( cleanPath === '' )
-        {
-            return `${ parsed.origin }/api/replay`;
-        }
-
-        return `${ parsed.origin }${ cleanPath }`;
+        return cleanPath ? `${ parsed.origin }${ cleanPath }` : `${ parsed.origin }/api/replay`;
     }
     catch
     {
@@ -357,45 +300,95 @@ export function normalizeEndPoint( rawEndPoint: string ): string
     }
 }
 
+function readPersisted( projectKey: string ): PersistedSessionState | null
+{
+    try
+    {
+        const raw = typeof window !== 'undefined' ? window.sessionStorage?.getItem( SESSION_STORAGE_PREFIX + projectKey ) : null;
+        const p   = raw ? JSON.parse( raw ) as { [ k: string ] : unknown } : null;
+
+        if(
+            !p || typeof p !== 'object' || isArr( p )
+            || typeof p.sessionId !== 'string' || !p.sessionId
+            || !isNum( p.startedAt ) || !isNum( p.lastActivityAt ) || !isNum( p.lastFrameNumber ) || p.lastFrameNumber < 0
+            || typeof p.lastUrl !== 'string'
+        )
+        {
+            return null;
+        }
+
+        const meta: { [ k: string ] : unknown } = {};
+
+        if( p.metadata && typeof p.metadata === 'object' && !isArr( p.metadata ))
+        {
+            for( const [ k, v ] of Object.entries( p.metadata ))
+            {
+                if( !BLOCKED_META_KEYS.has( k )){ meta[ k ] = v }
+            }
+        }
+
+        return {
+            sessionId       : p.sessionId,
+            startedAt       : p.startedAt,
+            lastActivityAt  : p.lastActivityAt,
+            lastFrameNumber : Math.floor( p.lastFrameNumber ),
+            lastUrl         : p.lastUrl,
+            userId          : typeof p.userId === 'string' ? p.userId : null,
+            metadata        : meta
+        };
+    }
+    catch
+    {
+        return null;
+    }
+}
+
+function storeOp( projectKey: string, state?: PersistedSessionState ): void
+{
+    try
+    {
+        const s = typeof window !== 'undefined' ? window.sessionStorage : null;
+        const k = SESSION_STORAGE_PREFIX + projectKey;
+
+        if( state ){ s?.setItem( k, JSON.stringify( state )) }
+        else { s?.removeItem( k ) }
+    }
+    catch
+    {
+    }
+}
+
 function getFetchFn(): typeof fetch | null
 {
-    if( typeof window !== 'undefined' && typeof window.fetch === 'function' )
-    {
-        return window.fetch.bind( window );
-    }
+    if( typeof window !== 'undefined' && typeof window.fetch === 'function' ){ return window.fetch.bind( window ) }
 
-    if( typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function' )
-    {
-        return globalThis.fetch.bind( globalThis );
-    }
+    if( typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function' ){ return globalThis.fetch.bind( globalThis ) }
 
     return null;
 }
 
 export class Record
 {
-    #config             : NormalizedConfig | null = null;
-    #recorder           : ReplayRecorder | null = null;
-    #networkRecorder    : NetworkRecorder | null = null;
-    #consoleRecorder    : ConsoleRecorder | null = null;
-    #sessionId          : string | null = null;
-    #userId             : string | null = null;
-    #metadata           : { [ key: string ] : unknown } = {};
-    #active             = false;
-    #stopping           = false;
-    #startedAt          = 0;
-    #lastUrl            = '';
-    #frameSeq           = 0;
-    #unloadSent         = false;
-    #pendingUnloadChunk : PendingChunkCapture | null = null;
-    #pendingStopChunk   : PendingChunkCapture | null = null;
-
-    #origPushState      : History[ 'pushState' ] | null = null;
-    #origReplaceState   : History[ 'replaceState' ] | null = null;
-    #onPopState         : (() => void ) | null = null;
-    #onHashChange       : (() => void ) | null = null;
-    #onVisibilityChange : (() => void ) | null = null;
-    #onPageHide         : (() => void ) | null = null;
+    #cfg      : NormalizedConfig | null = null;
+    #rec      : ReplayRecorder | null = null;
+    #net      : NetworkRecorder | null = null;
+    #con      : ConsoleRecorder | null = null;
+    #sid      : string | null = null;
+    #uid      : string | null = null;
+    #meta     : { [ key: string ] : unknown } = {};
+    #on       = false;
+    #ending   = false;
+    #ended    = false;
+    #t0       = 0;
+    #p0       = 0;
+    #url      = '';
+    #seq      = 0;
+    #off      = 0;
+    #from     : string | null = null;
+    #unloaded = false;
+    #uChunk   : PendingChunkCapture | null = null;
+    #sChunk   : PendingChunkCapture | null = null;
+    #offs     : Array<() => void> = [];
 
     init( config: RecordInitConfig ): this
     {
@@ -409,121 +402,159 @@ export class Record
             throw new Error( 'Record.init requires a non-empty endPoint' );
         }
 
-        if( this.#active )
+        if( this.#on )
         {
-            this.#teardownListeners();
-            this.#networkRecorder?.stop();
-            this.#consoleRecorder?.stop();
-            this.#recorder?.stop();
-            this.#active = false;
+            this.#unbind();
+            this.#net?.stop();
+            this.#con?.stop();
+            this.#rec?.stop();
+            this.#on = false;
         }
 
-        const endPoint      = normalizeEndPoint( config.endPoint );
-        const inputMode     = config.inputMode ?? 'mask';
-        const consoleLevels = resolveConsoleLevels( config.recordConsole );
+        const projectKey       = config.projectKey.trim();
+        const endPoint         = normalizeEndPoint( config.endPoint );
+        const inputMode        = config.inputMode ?? 'mask';
+        const consoleLevels    = resolveConsoleLevels( config.recordConsole );
+        const persistSession   = config.persistSession !== false;
+        const sessionTimeoutMs = typeof config.sessionTimeoutMs === 'number' && Number.isFinite( config.sessionTimeoutMs ) && config.sessionTimeoutMs >= 0
+            ? config.sessionTimeoutMs
+            : DEFAULT_SESSION_TIMEOUT_MS;
 
-        this.#config =
+        this.#cfg =
         {
-            projectKey      : config.projectKey.trim(),
-            endPoint        : endPoint,
-            inputMode       : inputMode,
-            recordRequests  : Boolean( config.recordRequests ),
-            recordConsole   : consoleLevels,
-            autoStart       : Boolean( config.autoStart ),
-            chunkIntervalMs : config.chunkIntervalMs ?? DEFAULT_CHUNK_INTERVAL_MS,
-            mode            : config.mode ?? 'continuous',
-            ignoreSelector  : config.ignoreSelector,
-            maskSelector    : config.maskSelector,
-            headers         : config.headers ? { ...config.headers } : {},
-            onError         : config.onError
+            projectKey       : projectKey,
+            endPoint         : endPoint,
+            inputMode        : inputMode,
+            recordRequests   : Boolean( config.recordRequests ),
+            recordConsole    : consoleLevels,
+            autoStart        : Boolean( config.autoStart ),
+            chunkIntervalMs  : config.chunkIntervalMs ?? DEFAULT_CHUNK_INTERVAL_MS,
+            mode             : config.mode ?? 'continuous',
+            ignoreSelector   : config.ignoreSelector,
+            maskSelector     : config.maskSelector,
+            headers          : config.headers ? { ...config.headers } : {},
+            persistSession   : persistSession,
+            sessionTimeoutMs : sessionTimeoutMs,
+            onError          : config.onError
         };
 
-        this.getSessionID();
-        this.#frameSeq = 0;
+        if( this.#ended )
+        {
+            this.#sid   = null;
+            this.#ended = false;
+        }
 
-        this.#recorder = new ReplayRecorder({
-            mode             : this.#config.mode,
-            chunkIntervalMs  : this.#config.chunkIntervalMs,
+        const stored = persistSession ? readPersisted( projectKey ) : null;
+
+        if( stored && ( Date.now() - stored.lastActivityAt ) <= sessionTimeoutMs )
+        {
+            this.#sid = stored.sessionId;
+            this.#t0  = stored.startedAt;
+            this.#off = stored.lastFrameNumber;
+            this.#from = stored.lastUrl;
+
+            if( this.#uid === null && stored.userId !== null ){ this.#uid = stored.userId }
+
+            this.#meta = { ...stored.metadata, ...this.#meta };
+        }
+        else
+        {
+            this.#t0   = 0;
+            this.#off  = 0;
+            this.#from = null;
+        }
+
+        this.getSessionID();
+        this.#seq = 0;
+
+        this.#rec = new ReplayRecorder({
+            mode             : this.#cfg.mode,
+            chunkIntervalMs  : this.#cfg.chunkIntervalMs,
             maskAllInputs    : inputMode !== 'clearText',
-            ignoreSelector   : this.#config.ignoreSelector,
-            maskSelector     : this.#config.maskSelector,
-            onTransportError : this.#config.onError,
-            onFlush          : ( payload: ReplayRecording, meta: ReplayFlushMeta ) => this.#handleFlush( payload, meta )
+            ignoreSelector   : this.#cfg.ignoreSelector,
+            maskSelector     : this.#cfg.maskSelector,
+            onTransportError : this.#cfg.onError,
+            onFlush          : ( payload: ReplayRecording, meta: ReplayFlushMeta ) => this.#flush( payload, meta )
         });
 
-        this.#networkRecorder = this.#config.recordRequests
-            ? new NetworkRecorder({ ignoreUrlPrefix : this.#config.endPoint })
-            : null;
+        this.#net = this.#cfg.recordRequests ? new NetworkRecorder({ ignoreUrlPrefix : endPoint }) : null;
+        this.#con = consoleLevels.length > 0 ? new ConsoleRecorder({ levels : consoleLevels }) : null;
 
-        this.#consoleRecorder = consoleLevels.length > 0
-            ? new ConsoleRecorder({ levels : consoleLevels })
-            : null;
-
-        if( this.#config.autoStart )
-        {
-            this.start();
-        }
+        if( this.#cfg.autoStart ){ this.start() }
 
         return this;
     }
 
     start(): void
     {
-        if( !this.#config || !this.#recorder )
+        if( !this.#cfg || !this.#rec ){ throw new Error( 'Record.init must be called before Record.start' ) }
+
+        if( this.#on ){ return }
+
+        const now      = Date.now();
+        this.#on       = true;
+        this.#ending   = false;
+        this.#ended    = false;
+        this.#unloaded = false;
+        this.#uChunk   = null;
+        this.#sChunk   = null;
+        this.#p0       = now;
+        this.#url      = readUrl();
+
+        this.#rec.start();
+        this.#net?.start();
+        this.#con?.start();
+        this.#bind();
+
+        if( this.#from !== null )
         {
-            throw new Error( 'Record.init must be called before Record.start' );
+            const fromUrl = this.#from;
+            this.#from    = null;
+
+            if( this.#t0 <= 0 ){ this.#t0 = now }
+
+            this.#save();
+            void this.#post( '/session/page', {
+                projectKey : this.#cfg.projectKey,
+                sessionId  : this.getSessionID(),
+                timestamp  : now,
+                fromUrl    : fromUrl,
+                toUrl      : this.#url,
+                title      : readDoc( 'title' ),
+                viewport   : readViewport(),
+                trigger    : 'navigation'
+            });
+
+            return;
         }
 
-        if( this.#active ){ return }
+        this.#t0 = now;
+        this.#save( 0 );
 
-        this.#active             = true;
-        this.#stopping           = false;
-        this.#unloadSent         = false;
-        this.#pendingUnloadChunk = null;
-        this.#pendingStopChunk   = null;
-        this.#startedAt          = Date.now();
-        this.#lastUrl            = readCurrentUrl();
-
-        this.#recorder.start();
-
-        if( this.#config.recordRequests && this.#networkRecorder )
-        {
-            this.#networkRecorder.start();
-        }
-
-        if( this.#config.recordConsole.length > 0 && this.#consoleRecorder )
-        {
-            this.#consoleRecorder.start();
-        }
-
-        this.#attachListeners();
-
-        const startPayload =
-        {
-            projectKey : this.#config.projectKey,
+        void this.#post( '/session/start', {
+            projectKey : this.#cfg.projectKey,
             sessionId  : this.getSessionID(),
-            userId     : this.#userId,
-            metadata   : { ...this.#metadata },
-            startedAt  : this.#startedAt,
-            url        : this.#lastUrl,
-            referrer   : readReferrer(),
-            title      : readTitle(),
-            browser    : detectBrowserInfo(),
-            device     : detectDeviceInfo(),
-            screen     : readScreenInfo(),
-            viewport   : readViewportInfo()
-        };
-
-        void this.#postJson( `${ this.#config.endPoint }/session/start`, startPayload );
+            userId     : this.#uid,
+            metadata   : { ...this.#meta },
+            startedAt  : now,
+            url        : this.#url,
+            referrer   : readDoc( 'referrer' ),
+            title      : readDoc( 'title' ),
+            browser    : detectBrowser(),
+            device     : detectDevice(),
+            screen     : readScreen(),
+            viewport   : readViewport()
+        });
     }
 
     setUserID( userId: string | null ): this
     {
-        this.#userId = userId === null ? null : String( userId );
+        this.#uid = userId === null ? null : String( userId );
 
-        if( this.#active && this.#config )
+        if( this.#on && this.#cfg )
         {
-            void this.#sendIdentifyUser();
+            this.#save();
+            void this.#ident({ userId : this.#uid });
         }
 
         return this;
@@ -533,18 +564,23 @@ export class Record
     {
         if( typeof key !== 'string' ){ return this }
 
-        const normalizedKey = key.trim();
+        const k = key.trim();
 
-        if( !normalizedKey || BLOCKED_META_KEYS.has( normalizedKey )){ return this }
+        if( !k || BLOCKED_META_KEYS.has( k )){ return this }
 
-        const rawSanitized = sanitizeMetaValue( value, 0, new WeakSet<object>());
-        const sanitized    = rawSanitized === undefined ? null : rawSanitized;
+        const raw = sanitizeMetaValue( value, 0, new WeakSet<object>());
+        const val = raw === undefined ? null : raw;
 
-        this.#metadata[ normalizedKey ] = sanitized;
+        this.#meta[ k ] = val;
 
-        if( this.#active && this.#config )
+        if( this.#on && this.#cfg )
         {
-            void this.#sendIdentifyMetadata( normalizedKey, sanitized );
+            this.#save();
+            void this.#ident({
+                ...( this.#uid !== null ? { userId : this.#uid } : {}),
+                key   : k,
+                value : val
+            });
         }
 
         return this;
@@ -552,218 +588,215 @@ export class Record
 
     getSessionID(): string
     {
-        if( !this.#sessionId )
-        {
-            this.#sessionId = generateSessionId();
-        }
+        if( !this.#sid ){ this.#sid = generateSessionId() }
 
-        return this.#sessionId;
+        return this.#sid;
     }
 
     async stop(): Promise<void>
     {
-        if( !this.#active || !this.#config || !this.#recorder ){ return }
+        if( !this.#on || !this.#cfg || !this.#rec ){ return }
 
-        this.#active           = false;
-        this.#stopping         = true;
-        this.#pendingStopChunk = null;
+        this.#on     = false;
+        this.#ending = true;
+        this.#ended  = true;
+        this.#sChunk = null;
 
-        this.#teardownListeners();
+        storeOp( this.#cfg.projectKey );
+        this.#unbind();
 
-        const requests    = this.#networkRecorder ? this.#networkRecorder.drain() : [];
-        this.#networkRecorder?.stop();
-
-        const consoleLogs = this.#consoleRecorder ? this.#consoleRecorder.drain() : [];
-        this.#consoleRecorder?.stop();
+        const requests    = this.#net ? this.#net.drain() : [];
+        this.#net?.stop();
+        const consoleLogs = this.#con ? this.#con.drain() : [];
+        this.#con?.stop();
 
         try
         {
-            if( this.#config.mode === 'ring-buffer' )
-            {
-                await this.#recorder.flushClip();
-            }
-            else
-            {
-                await this.#recorder.flushChunk();
-            }
+            await ( this.#cfg.mode === 'ring-buffer' ? this.#rec.flushClip() : this.#rec.flushChunk());
         }
         catch( err )
         {
-            this.#reportError( err );
+            this.#err( err );
         }
         finally
         {
-            this.#stopping = false;
-            this.#recorder.stop();
+            this.#ending = false;
+            this.#rec.stop();
         }
 
-        const endedAt   = Date.now();
-        const stopChunk = this.#pendingStopChunk as PendingChunkCapture | null;
-        this.#pendingStopChunk = null;
+        const endedAt   = nowMs();
+        const stopChunk = this.#sChunk as PendingChunkCapture | null;
+        this.#sChunk    = null;
 
-        const endPayload =
-        {
-            projectKey : this.#config.projectKey,
+        await this.#post( '/session/end', this.#endBody( endedAt, 'stop', stopChunk, requests, consoleLogs ));
+    }
+
+    #endBody(
+        endedAt: number,
+        reason: string,
+        c: PendingChunkCapture | null,
+        r: RecordedNetworkRequest[],
+        l: RecordedConsoleEntry[]
+    ): { [ key: string ] : unknown }
+    {
+        return {
+            projectKey : this.#cfg!.projectKey,
             sessionId  : this.getSessionID(),
             endedAt    : endedAt,
-            durationMs : Math.max( 0, endedAt - this.#startedAt ),
-            reason     : 'stop',
-            viewport   : readViewportInfo(),
+            durationMs : Math.max( 0, endedAt - this.#t0 ),
+            reason     : reason,
+            viewport   : readViewport(),
             dpr        : readDpr(),
-            ...( stopChunk ? { frameNumber : stopChunk.frameNumber, chunk : stopChunk.chunk } : {}),
-            ...( requests.length > 0 ? { requests : requests } : {}),
-            ...( consoleLogs.length > 0 ? { consoleLogs : consoleLogs } : {})
+            ...( c ? { frameNumber : c.frameNumber, chunk : c.chunk } : {}),
+            ...( r.length > 0 ? { requests : r } : {}),
+            ...( l.length > 0 ? { consoleLogs : l } : {})
         };
-
-        await this.#postJson( `${ this.#config.endPoint }/session/end`, endPayload );
     }
 
-    #reportError( err: unknown ): void
+    #err( err: unknown ): void
     {
-        if( !this.#config?.onError ){ return }
+        if( !this.#cfg?.onError ){ return }
 
-        try
-        {
-            this.#config.onError( err );
-        }
-        catch
-        {
-            // Ignore user onError callback failures
-        }
+        try { this.#cfg.onError( err ) }
+        catch {}
     }
 
-    #nextFrameNumber( payload: ReplayRecording, meta: ReplayFlushMeta ): number
+    #save( lastFrameNumber?: number ): void
+    {
+        if( !this.#cfg?.persistSession ){ return }
+
+        storeOp( this.#cfg.projectKey, {
+            sessionId       : this.getSessionID(),
+            startedAt       : this.#t0 || Date.now(),
+            lastActivityAt  : Date.now(),
+            lastFrameNumber : lastFrameNumber ?? ( this.#off + this.#seq ),
+            lastUrl         : this.#url || readUrl(),
+            userId          : this.#uid,
+            metadata        : { ...this.#meta }
+        });
+    }
+
+    #nextFn( payload: ReplayRecording, meta: ReplayFlushMeta ): number
     {
         const explicit = meta.frameNumber ?? payload.fn;
 
         if( typeof explicit === 'number' && Number.isFinite( explicit ))
         {
-            this.#frameSeq = Math.max( this.#frameSeq, explicit );
+            this.#seq = Math.max( this.#seq, explicit );
 
-            return explicit;
+            return this.#off + explicit;
         }
 
-        this.#frameSeq += 1;
-
-        return this.#frameSeq;
+        return this.#off + ( ++this.#seq );
     }
 
-    #handleFlush( payload: ReplayRecording, meta: ReplayFlushMeta ): Promise<void> | void
+    #flush( payload: ReplayRecording, meta: ReplayFlushMeta ): Promise<void> | void
     {
-        const frameNumber = this.#nextFrameNumber( payload, meta );
+        const fn      = this.#nextFn( payload, meta );
+        const sid     = this.getSessionID();
+        const shiftMs = this.#t0 > 0 ? Math.max( 0, this.#p0 - this.#t0 ) : 0;
+        const nextSo  = Math.round(( payload.so ?? 0 ) + shiftMs );
+        const chunk   : ReplayRecording =
+        {
+            ...payload,
+            sid : sid,
+            fn  : fn,
+            ...( nextSo !== 0 ? { so : nextSo } : {})
+        };
 
         if( meta.isUnload )
         {
-            this.#pendingUnloadChunk = { frameNumber : frameNumber, chunk : payload };
+            this.#uChunk = { frameNumber : fn, chunk : chunk };
+            this.#save( fn );
 
             return;
         }
 
-        if( this.#stopping )
+        if( this.#ending )
         {
-            this.#pendingStopChunk = { frameNumber : frameNumber, chunk : payload };
+            this.#sChunk = { frameNumber : fn, chunk : chunk };
 
             return;
         }
 
-        if( !this.#active || !this.#config ){ return }
+        if( !this.#on || !this.#cfg ){ return }
 
-        const requests     = this.#networkRecorder ? this.#networkRecorder.drain() : [];
-        const consoleLogs  = this.#consoleRecorder ? this.#consoleRecorder.drain() : [];
-        const chunkPayload =
-        {
-            projectKey  : this.#config.projectKey,
-            sessionId   : this.getSessionID(),
-            frameNumber : frameNumber,
+        this.#save( fn );
+
+        const requests    = this.#net ? this.#net.drain() : [];
+        const consoleLogs = this.#con ? this.#con.drain() : [];
+
+        return this.#post( '/session/chunk', {
+            projectKey  : this.#cfg.projectKey,
+            sessionId   : sid,
+            frameNumber : fn,
             sentAt      : Date.now(),
-            url         : readCurrentUrl(),
-            viewport    : readViewportInfo(),
+            url         : readUrl(),
+            viewport    : readViewport(),
             dpr         : readDpr(),
-            chunk       : payload,
+            chunk       : chunk,
             requests    : requests,
             ...( consoleLogs.length > 0 ? { consoleLogs : consoleLogs } : {})
-        };
-
-        return this.#postChunk( `${ this.#config.endPoint }/session/chunk`, chunkPayload );
+        }, true );
     }
 
-    #sendIdentifyUser(): Promise<void>
+    #ident( extra: { [ key: string ] : unknown } ): Promise<void>
     {
-        if( !this.#config ){ return Promise.resolve() }
+        if( !this.#cfg ){ return Promise.resolve() }
 
-        return this.#postJson( `${ this.#config.endPoint }/session/identify`, {
-            projectKey : this.#config.projectKey,
+        return this.#post( '/session/identify', {
+            projectKey : this.#cfg.projectKey,
             sessionId  : this.getSessionID(),
-            userId     : this.#userId,
+            ...extra,
             updatedAt  : Date.now()
         });
     }
 
-    #sendIdentifyMetadata( key: string, value: unknown ): Promise<void>
+    #page( trigger: RecordPageTrigger ): void
     {
-        if( !this.#config ){ return Promise.resolve() }
+        if( !this.#on || !this.#cfg ){ return }
 
-        return this.#postJson( `${ this.#config.endPoint }/session/identify`, {
-            projectKey : this.#config.projectKey,
-            sessionId  : this.getSessionID(),
-            ...( this.#userId !== null ? { userId : this.#userId } : {}),
-            key        : key,
-            value      : value,
-            updatedAt  : Date.now()
-        });
-    }
+        const nextUrl = readUrl();
 
-    #handlePageChange( trigger: RecordPageTrigger ): void
-    {
-        if( !this.#active || !this.#config ){ return }
+        if( nextUrl === this.#url ){ return }
 
-        const nextUrl = readCurrentUrl();
+        const fromUrl = this.#url;
+        this.#url     = nextUrl;
+        this.#save();
 
-        if( nextUrl === this.#lastUrl ){ return }
-
-        const fromUrl = this.#lastUrl;
-        this.#lastUrl = nextUrl;
-
-        void this.#postJson( `${ this.#config.endPoint }/session/page`, {
-            projectKey : this.#config.projectKey,
+        void this.#post( '/session/page', {
+            projectKey : this.#cfg.projectKey,
             sessionId  : this.getSessionID(),
             timestamp  : Date.now(),
             fromUrl    : fromUrl,
             toUrl      : nextUrl,
-            title      : readTitle(),
-            viewport   : readViewportInfo(),
+            title      : readDoc( 'title' ),
+            viewport   : readViewport(),
             trigger    : trigger
         });
     }
 
-    #handleUnload( reason: 'pagehide' | 'visibilitychange' ): void
+    #unload( reason: 'pagehide' | 'visibilitychange' ): void
     {
-        if( !this.#active || !this.#config || this.#unloadSent ){ return }
+        if( !this.#on || !this.#cfg || this.#unloaded ){ return }
 
-        this.#unloadSent = true;
+        this.#unloaded = true;
+        this.#save();
 
-        const endedAt     = Date.now();
-        const unloadChunk = this.#pendingUnloadChunk;
-        this.#pendingUnloadChunk = null;
+        const endedAt = Date.now();
+        const uChunk  = this.#uChunk;
+        this.#uChunk  = null;
 
-        const requests    = this.#networkRecorder ? this.#networkRecorder.drain() : [];
-        const consoleLogs = this.#consoleRecorder ? this.#consoleRecorder.drain() : [];
-        const url         = `${ this.#config.endPoint }/session/end`;
-        const json        = this.#serializeUnloadEnd( endedAt, reason, unloadChunk, requests, consoleLogs );
-
-        let sent = false;
+        const reqs = this.#net ? this.#net.drain() : [];
+        const logs = this.#con ? this.#con.drain() : [];
+        const url  = `${ this.#cfg.endPoint }/session/end`;
+        const json = this.#serEnd( endedAt, reason, uChunk, reqs, logs );
+        let sent   = false;
 
         if( typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function' )
         {
-            try
-            {
-                const blob = new Blob([ json ], { type : BEACON_MIME });
-                sent       = navigator.sendBeacon( url, blob );
-            }
-            catch
-            {
-                sent = false;
-            }
+            try { sent = navigator.sendBeacon( url, new Blob([ json ], { type : BEACON_MIME })) }
+            catch { sent = false }
         }
 
         if( !sent )
@@ -777,139 +810,63 @@ export class Record
                 void fetchFn( url, {
                     method    : 'POST',
                     keepalive : true,
-                    headers   :
-                    {
-                        ...this.#config.headers,
-                        'Content-Type' : JSON_MIME
-                    },
-                    body : json
-                }).catch(( err: unknown ) => this.#reportError( err ));
+                    headers   : { ...this.#cfg.headers, 'Content-Type' : JSON_MIME },
+                    body      : json
+                }).catch(( err: unknown ) => this.#err( err ));
             }
             catch( err )
             {
-                this.#reportError( err );
+                this.#err( err );
             }
         }
     }
 
-    #serializeUnloadEnd(
+    #serEnd(
         endedAt: number,
         reason: string,
-        unloadChunk: PendingChunkCapture | null,
-        requests: RecordedNetworkRequest[],
-        consoleLogs: RecordedConsoleEntry[]
+        uChunk: PendingChunkCapture | null,
+        reqs: RecordedNetworkRequest[],
+        logs: RecordedConsoleEntry[]
     ): string
     {
-        const base =
+        const build = ( c: PendingChunkCapture | null, r: RecordedNetworkRequest[], l: RecordedConsoleEntry[] ): string =>
+            JSON.stringify( this.#endBody( endedAt, reason, c, r, l ));
+
+        let curR = reqs;
+        let curL = logs;
+        let json = build( uChunk, curR, curL );
+
+        if( measureUtf8Bytes( json ) <= DEFAULT_UNLOAD_BEACON_CAP_BYTES ){ return json }
+
+        while(( curR.length > 0 || curL.length > 0 ) && measureUtf8Bytes( json ) > DEFAULT_UNLOAD_BEACON_CAP_BYTES )
         {
-            projectKey : this.#config!.projectKey,
-            sessionId  : this.getSessionID(),
-            endedAt    : endedAt,
-            durationMs : Math.max( 0, endedAt - this.#startedAt ),
-            reason     : reason,
-            viewport   : readViewportInfo(),
-            dpr        : readDpr()
-        };
+            if( curL.length > 0 ){ curL = curL.length > 4 ? curL.slice( curL.length - Math.floor( curL.length / 2 )) : [] }
 
-        const buildJson = (
-            chunkCap: PendingChunkCapture | null,
-            reqs: RecordedNetworkRequest[],
-            logs: RecordedConsoleEntry[]
-        ): string =>
-            JSON.stringify({
-                ...base,
-                ...( chunkCap ? { frameNumber : chunkCap.frameNumber, chunk : chunkCap.chunk } : {}),
-                ...( reqs.length > 0 ? { requests : reqs } : {}),
-                ...( logs.length > 0 ? { consoleLogs : logs } : {})
-            });
+            if( curR.length > 0 ){ curR = curR.length > 4 ? curR.slice( curR.length - Math.floor( curR.length / 2 )) : [] }
 
-        let currentReqs = requests;
-        let currentLogs = consoleLogs;
-        let json        = buildJson( unloadChunk, currentReqs, currentLogs );
-
-        if( measureUtf8Bytes( json ) <= DEFAULT_UNLOAD_BEACON_CAP_BYTES )
-        {
-            return json;
+            json = build( uChunk, curR, curL );
         }
 
-        // Shed oldest requests and consoleLogs first to respect the 60KB beacon cap
-        while(( currentReqs.length > 0 || currentLogs.length > 0 ) && measureUtf8Bytes( json ) > DEFAULT_UNLOAD_BEACON_CAP_BYTES )
-        {
-            if( currentLogs.length > 0 )
-            {
-                const nextLogLen = currentLogs.length > 4 ? Math.floor( currentLogs.length / 2 ) : 0;
-                currentLogs      = nextLogLen > 0 ? currentLogs.slice( currentLogs.length - nextLogLen ) : [];
-            }
-
-            if( currentReqs.length > 0 )
-            {
-                const nextReqLen = currentReqs.length > 4 ? Math.floor( currentReqs.length / 2 ) : 0;
-                currentReqs      = nextReqLen > 0 ? currentReqs.slice( currentReqs.length - nextReqLen ) : [];
-            }
-
-            json = buildJson( unloadChunk, currentReqs, currentLogs );
-        }
-
-        if( measureUtf8Bytes( json ) <= DEFAULT_UNLOAD_BEACON_CAP_BYTES )
-        {
-            return json;
-        }
-
-        // If the residual chunk itself still exceeds 60KB, drop it so the end beacon succeeds
-        return buildJson( null, [], []);
+        return measureUtf8Bytes( json ) <= DEFAULT_UNLOAD_BEACON_CAP_BYTES ? json : build( null, [], []);
     }
 
-    async #postJson( url: string, body: unknown ): Promise<void>
+    async #post( path: string, body: unknown, gzip = false ): Promise<void>
     {
         const fetchFn = getFetchFn();
 
-        if( !fetchFn || !this.#config ){ return }
+        if( !fetchFn || !this.#cfg ){ return }
 
         try
         {
-            const res = await fetchFn( url, {
-                method  : 'POST',
-                headers :
-                {
-                    ...this.#config.headers,
-                    'Content-Type' : JSON_MIME
-                },
-                body : JSON.stringify( body )
-            });
+            const json    = JSON.stringify( body );
+            const headers : { [ key: string ] : string } = { ...this.#cfg.headers, 'Content-Type' : JSON_MIME };
+            let wireBody  : BodyInit = json;
 
-            if( !res.ok )
-            {
-                this.#reportError( new Error( `HTTP ${ res.status }` ));
-            }
-        }
-        catch( err )
-        {
-            this.#reportError( err );
-        }
-    }
-
-    async #postChunk( url: string, body: unknown ): Promise<void>
-    {
-        const fetchFn = getFetchFn();
-
-        if( !fetchFn || !this.#config ){ return }
-
-        try
-        {
-            const json                         = JSON.stringify( body );
-            const headers: { [ key: string ] : string } =
-            {
-                ...this.#config.headers,
-                'Content-Type' : JSON_MIME
-            };
-            let wireBody: BodyInit = json;
-
-            if( typeof CompressionStream !== 'undefined' )
+            if( gzip && typeof CompressionStream !== 'undefined' )
             {
                 try
                 {
-                    const compressed             = await compressReplayFrame( json );
-                    wireBody                     = compressed as unknown as BodyInit;
+                    wireBody                      = await compressReplayFrame( json ) as unknown as BodyInit;
                     headers[ 'Content-Encoding' ] = 'gzip';
                 }
                 catch
@@ -918,115 +875,64 @@ export class Record
                 }
             }
 
-            const res = await fetchFn( url, {
-                method  : 'POST',
-                headers : headers,
-                body    : wireBody
-            });
+            const res = await fetchFn( this.#cfg.endPoint + path, { method : 'POST', headers : headers, body : wireBody });
 
-            if( !res.ok )
-            {
-                this.#reportError( new Error( `HTTP ${ res.status }` ));
-            }
+            if( !res.ok ){ this.#err( new Error( `HTTP ${ res.status }` )) }
         }
         catch( err )
         {
-            this.#reportError( err );
+            this.#err( err );
         }
     }
 
-    #attachListeners(): void
+    #bind(): void
     {
+        const add = ( target: EventTarget | undefined, ev: string, fn: () => void ): void =>
+        {
+            if( !target ){ return }
+
+            target.addEventListener( ev, fn );
+            this.#offs.push(() => target.removeEventListener( ev, fn ));
+        };
+
         if( typeof history !== 'undefined' )
         {
             const self = this;
 
-            if( typeof history.pushState === 'function' )
+            for( const m of [ 'pushState', 'replaceState' ] as const )
             {
-                const origPush       = history.pushState;
-                this.#origPushState  = origPush;
-                history.pushState    = function patchedPushState( data: unknown, unused: string, url?: string | URL | null ): void
-                {
-                    origPush.call( this, data, unused, url );
-                    self.#handlePageChange( 'pushState' );
-                };
-            }
+                const orig = history[ m ];
 
-            if( typeof history.replaceState === 'function' )
-            {
-                const origReplace      = history.replaceState;
-                this.#origReplaceState = origReplace;
-                history.replaceState   = function patchedReplaceState( data: unknown, unused: string, url?: string | URL | null ): void
+                if( typeof orig !== 'function' ){ continue }
+
+                history[ m ] = function patched( data: unknown, unused: string, url?: string | URL | null ): void
                 {
-                    origReplace.call( this, data, unused, url );
-                    self.#handlePageChange( 'replaceState' );
+                    orig.call( this, data, unused, url );
+                    self.#page( m );
                 };
+                this.#offs.push(() => { history[ m ] = orig });
             }
         }
 
         if( typeof window !== 'undefined' )
         {
-            this.#onPopState   = () => this.#handlePageChange( 'popstate' );
-            this.#onHashChange = () => this.#handlePageChange( 'hashchange' );
-            this.#onPageHide   = () => this.#handleUnload( 'pagehide' );
-
-            window.addEventListener( 'popstate', this.#onPopState );
-            window.addEventListener( 'hashchange', this.#onHashChange );
-            window.addEventListener( 'pagehide', this.#onPageHide );
+            add( window, 'popstate', () => this.#page( 'popstate' ));
+            add( window, 'hashchange', () => this.#page( 'hashchange' ));
+            add( window, 'pagehide', () => this.#unload( 'pagehide' ));
         }
 
         if( typeof document !== 'undefined' )
         {
-            this.#onVisibilityChange = () =>
+            add( document, 'visibilitychange', () =>
             {
-                if( document.visibilityState === 'hidden' )
-                {
-                    this.#handleUnload( 'visibilitychange' );
-                }
-                else if( document.visibilityState === 'visible' )
-                {
-                    this.#unloadSent = false;
-                }
-            };
-
-            document.addEventListener( 'visibilitychange', this.#onVisibilityChange );
+                if( document.visibilityState === 'hidden' ){ this.#unload( 'visibilitychange' ) }
+                else if( document.visibilityState === 'visible' ){ this.#unloaded = false }
+            });
         }
     }
 
-    #teardownListeners(): void
+    #unbind(): void
     {
-        if( typeof history !== 'undefined' )
-        {
-            if( this.#origPushState )
-            {
-                history.pushState   = this.#origPushState;
-                this.#origPushState = null;
-            }
-
-            if( this.#origReplaceState )
-            {
-                history.replaceState   = this.#origReplaceState;
-                this.#origReplaceState = null;
-            }
-        }
-
-        if( typeof window !== 'undefined' )
-        {
-            if( this.#onPopState ){ window.removeEventListener( 'popstate', this.#onPopState ) }
-
-            if( this.#onHashChange ){ window.removeEventListener( 'hashchange', this.#onHashChange ) }
-
-            if( this.#onPageHide ){ window.removeEventListener( 'pagehide', this.#onPageHide ) }
-        }
-
-        if( typeof document !== 'undefined' && this.#onVisibilityChange )
-        {
-            document.removeEventListener( 'visibilitychange', this.#onVisibilityChange );
-        }
-
-        this.#onPopState         = null;
-        this.#onHashChange       = null;
-        this.#onPageHide         = null;
-        this.#onVisibilityChange = null;
+        for( const fn of this.#offs.splice( 0 )){ fn() }
     }
 }

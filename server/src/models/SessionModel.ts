@@ -48,7 +48,7 @@ export interface SessionPageEntry
     toUrl     : string
     title     : string
     viewport  : SessionViewportInfo
-    trigger   : 'pushState' | 'replaceState' | 'popstate' | 'hashchange'
+    trigger   : 'pushState' | 'replaceState' | 'popstate' | 'hashchange' | 'navigation' | 'initial'
 }
 
 export interface ReplaySessionDBE
@@ -130,7 +130,7 @@ export interface SessionPageInput
     toUrl      : string
     title      : string
     viewport   : SessionViewportInfo
-    trigger    : 'pushState' | 'replaceState' | 'popstate' | 'hashchange'
+    trigger    : 'pushState' | 'replaceState' | 'popstate' | 'hashchange' | 'navigation' | 'initial'
 }
 
 export interface SessionIdentifyInput
@@ -322,9 +322,11 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
             {
                 $set :
                 {
-                    url      : input.toUrl,
-                    title    : input.title,
-                    viewport : input.viewport
+                    url       : input.toUrl,
+                    title     : input.title,
+                    viewport  : input.viewport,
+                    endedAt   : null,
+                    endReason : null
                 },
                 $push :
                 {
@@ -346,8 +348,6 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
                     device          : null,
                     screen          : null,
                     startedAt       : input.timestamp,
-                    endedAt         : null,
-                    endReason       : null,
                     durationMs      : 0,
                     chunkCount      : 0,
                     requestCount    : 0,
@@ -449,7 +449,11 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
 
     async recordChunkStats( input: SessionChunkStatsInput ): Promise<void>
     {
-        const setFields: Partial<ReplaySessionDBE> = {};
+        const setFields: Partial<ReplaySessionDBE> =
+        {
+            endedAt   : null,
+            endReason : null
+        };
 
         if( input.url !== undefined )
         {
@@ -474,6 +478,7 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
 
         const updateDoc: Record<string, unknown> =
         {
+            $set : setFields,
             $max :
             {
                 lastSeenAt : input.seenAt
@@ -500,16 +505,9 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
                 screen     : null,
                 pages      : [],
                 startedAt  : input.seenAt,
-                endedAt    : null,
-                endReason  : null,
                 durationMs : 0
             }
         };
-
-        if( Object.keys( setFields ).length > 0 )
-        {
-            updateDoc.$set = setFields;
-        }
 
         await this.collection.updateOne(
             { projectKey : input.projectKey, sessionId : input.sessionId },

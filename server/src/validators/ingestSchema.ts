@@ -44,7 +44,7 @@ export interface SessionPagePayload
     toUrl      : string
     title      : string
     viewport   : SessionViewportInfo
-    trigger    : 'pushState' | 'replaceState' | 'popstate' | 'hashchange'
+    trigger    : 'pushState' | 'replaceState' | 'popstate' | 'hashchange' | 'navigation' | 'initial'
 }
 
 export interface SessionIdentifyPayload
@@ -270,7 +270,7 @@ const SESSION_PAGE_SCHEMA: JsonSchema =
         toUrl      : { type : 'string' },
         title      : { type : 'string' },
         viewport   : VIEWPORT_SCHEMA,
-        trigger    : { type : 'string', enum : [ 'pushState', 'replaceState', 'popstate', 'hashchange' ] }
+        trigger    : { type : 'string', enum : [ 'pushState', 'replaceState', 'popstate', 'hashchange', 'navigation', 'initial' ] }
     },
     additionalProperties : false
 };

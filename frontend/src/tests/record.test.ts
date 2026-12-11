@@ -2,7 +2,7 @@ import { gunzipSync } from 'node:zlib';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { decodeReplayFrame } from '../codec';
+import { createReplayDecodeContext, decodeReplayFrame, ingestContiguousReplayFrame } from '../codec';
 import { ConsoleRecorder, resolveConsoleLevels } from '../console-recorder';
 import type { ConsoleLogLevel, RecordConsoleConfig, RecordedConsoleEntry } from '../console-recorder';
 import { DEFAULT_UNLOAD_BEACON_CAP_BYTES } from '../constants';
@@ -353,6 +353,7 @@ describe( 'Record facade SDK', () =>
     {
         document.body.innerHTML = '';
         document.title          = 'Replay Test App';
+        window.sessionStorage.clear();
         history.replaceState( null, '', '/initial' );
         restoreGzip = installMicrotaskCompressionStreams();
     });
@@ -1116,6 +1117,221 @@ describe( 'Record facade SDK', () =>
             await rec.stop();
             console.log = origLog;
             beaconCap.restore();
+            fetchCap.restore();
+        }
+    });
+
+    it( 'persists session across full page reload (same sessionId, continuous frameNumber 1->2->3, continuous so offset, /session/page navigation, decodes cleanly)', async () =>
+    {
+        vi.useFakeTimers();
+        vi.setSystemTime( new Date( '2026-01-01T12:00:00.000Z' ));
+
+        const fetchCap        = installFetchCapture();
+        const beaconCap       = installBeaconCapture( true );
+        const origReplace     = history.replaceState;
+        const rec1            = new ReplayRecord();
+        const rec2            = new ReplayRecord();
+
+        const box1 = document.createElement( 'div' );
+        box1.textContent = 'Page 1 Content';
+        document.body.appendChild( box1 );
+        mockElementLayout( box1, { left : 0, top : 0, width : 160, height : 40 });
+
+        try
+        {
+            // Page 1: init + start + flush chunk 1
+            rec1
+                .setUserID( 'user_persist_1' )
+                .setMetadata( 'tier', 'enterprise' )
+                .init({
+                    projectKey      : 'pk_persist_reload',
+                    endPoint        : 'https://api.example.com/api/replay',
+                    chunkIntervalMs : 1000
+                });
+            rec1.start();
+
+            const page1SessionId = rec1.getSessionID();
+            await vi.advanceTimersByTimeAsync( 3100 );
+
+            // Mutate DOM on Page 1 so pagehide has residual events for chunk 2
+            box1.textContent = 'Page 1 Before Reload';
+            window.dispatchEvent( new Event( 'resize' ));
+
+            // Simulate full-page unload via pagehide (must NOT clear sessionStorage)
+            window.dispatchEvent( new Event( 'pagehide' ));
+
+            const p1Chunks = fetchCap.calls.filter(( c ) => c.url.endsWith( '/session/chunk' ));
+            expect( p1Chunks.length ).toBeGreaterThanOrEqual( 1 );
+            const chunk1Body  = readPostJson( p1Chunks[ 0 ]! );
+            const chunk1Frame = chunk1Body.frameNumber as number;
+            const chunk1Wire  = chunk1Body.chunk as ReplayRecording;
+            expect( chunk1Frame ).toBe( 1 );
+            expect( chunk1Wire.fn ).toBe( 1 );
+            expect( chunk1Wire.sid ).toBe( page1SessionId );
+
+            expect( beaconCap.calls.length ).toBe( 1 );
+            const unloadBody  = JSON.parse( beaconCap.calls[ 0 ]!.bodyText ) as { [ key: string ] : unknown };
+            const unloadFrame = unloadBody.frameNumber as number;
+            const unloadWire  = unloadBody.chunk as ReplayRecording;
+            expect( unloadFrame ).toBe( 2 );
+            expect( unloadWire.fn ).toBe( 2 );
+            expect( unloadWire.sid ).toBe( page1SessionId );
+
+            // Detach Page 1 as a real page unload destroys the JS environment (restore persisted state as if stop() hadn't run)
+            const storedRaw = window.sessionStorage.getItem( '__webergency_replay_session__:pk_persist_reload' );
+            expect( storedRaw ).not.toBeNull();
+            await rec1.stop();
+            window.sessionStorage.setItem( '__webergency_replay_session__:pk_persist_reload', storedRaw! );
+
+            // Simulate full page navigation to /page-2 after 5 seconds
+            vi.setSystemTime( Date.now() + 5000 );
+            origReplace.call( history, null, '', '/page-2' );
+            document.title          = 'Page 2 Checkout';
+            document.body.innerHTML = '';
+
+            const box2 = document.createElement( 'div' );
+            box2.textContent = 'Page 2 Content';
+            document.body.appendChild( box2 );
+            mockElementLayout( box2, { left : 0, top : 0, width : 180, height : 50 });
+
+            const startCountBeforePage2 = fetchCap.calls.filter(( c ) => c.url.endsWith( '/session/start' )).length;
+            const chunkCountBeforePage2 = fetchCap.calls.filter(( c ) => c.url.endsWith( '/session/chunk' )).length;
+
+            // Page 2: fresh Record instance resumes persisted session
+            rec2.init({
+                projectKey      : 'pk_persist_reload',
+                endPoint        : 'https://api.example.com/api/replay',
+                chunkIntervalMs : 1000
+            });
+            expect( rec2.getSessionID()).toBe( page1SessionId );
+
+            rec2.start();
+
+            // Must NOT send a duplicate /session/start; must send /session/page with trigger: 'navigation'
+            const startCallsAfterPage2 = fetchCap.calls.filter(( c ) => c.url.endsWith( '/session/start' ));
+            expect( startCallsAfterPage2.length ).toBe( startCountBeforePage2 );
+
+            const pageCalls = fetchCap.calls.filter(( c ) => c.url.endsWith( '/session/page' ));
+            expect( pageCalls.length ).toBe( 1 );
+            const navBody = readPostJson( pageCalls[ 0 ]! );
+            expect( navBody.sessionId ).toBe( page1SessionId );
+            expect( navBody.trigger ).toBe( 'navigation' );
+            expect( String( navBody.fromUrl )).toContain( '/initial' );
+            expect( String( navBody.toUrl )).toContain( '/page-2' );
+            expect( navBody.title ).toBe( 'Page 2 Checkout' );
+
+            // Advance timers on Page 2 to flush chunk 3
+            await vi.advanceTimersByTimeAsync( 3100 );
+
+            const allChunkCalls = fetchCap.calls.filter(( c ) => c.url.endsWith( '/session/chunk' ));
+            expect( allChunkCalls.length ).toBeGreaterThan( chunkCountBeforePage2 );
+
+            const chunk3Body = readPostJson( allChunkCalls[ chunkCountBeforePage2 ]! );
+            const chunk3Wire = chunk3Body.chunk as ReplayRecording;
+            expect( chunk3Body.sessionId ).toBe( page1SessionId );
+            expect( chunk3Body.frameNumber ).toBe( 3 );
+            expect( chunk3Wire.fn ).toBe( 3 );
+            expect( chunk3Wire.sid ).toBe( page1SessionId );
+            expect( chunk3Wire.so ).toBeGreaterThanOrEqual( 8000 );
+
+            // Verify all 3 chunks decode seamlessly in one shared decodeContext
+            const decodeCtx = createReplayDecodeContext();
+            const d1        = ingestContiguousReplayFrame( chunk1Wire, decodeCtx );
+            const d2        = ingestContiguousReplayFrame( unloadWire, decodeCtx );
+            const d3        = ingestContiguousReplayFrame( chunk3Wire, decodeCtx );
+            expect( d1 ).toHaveLength( 1 );
+            expect( d2 ).toHaveLength( 1 );
+            expect( d3 ).toHaveLength( 1 );
+            expect( d3[ 0 ]!.frameNumber ).toBe( 3 );
+            expect( d3[ 0 ]!.sessionOffsetMs ).toBeGreaterThanOrEqual( 8000 );
+
+            // Verify persisted userId & metadata were restored on Page 2
+            const storedAfterP2 = JSON.parse(
+                window.sessionStorage.getItem( '__webergency_replay_session__:pk_persist_reload' )!
+            ) as { userId : string | null, metadata : { [ key: string ] : unknown }, lastFrameNumber : number };
+            expect( storedAfterP2.userId ).toBe( 'user_persist_1' );
+            expect( storedAfterP2.metadata ).toEqual({ tier : 'enterprise' });
+            expect( storedAfterP2.lastFrameNumber ).toBeGreaterThanOrEqual( 3 );
+        }
+        finally
+        {
+            await rec2.stop();
+            await rec1.stop();
+            beaconCap.restore();
+            fetchCap.restore();
+        }
+    });
+
+    it( 'starts a fresh session when persistSession is false, when sessionTimeoutMs expires, or after explicit stop()', async () =>
+    {
+        vi.useFakeTimers();
+        vi.setSystemTime( new Date( '2026-01-01T12:00:00.000Z' ));
+
+        const fetchCap = installFetchCapture();
+        const rec1     = new ReplayRecord();
+        const rec2     = new ReplayRecord();
+        const rec3     = new ReplayRecord();
+        const rec4     = new ReplayRecord();
+
+        try
+        {
+            // 1. Start initial session and persist it in sessionStorage
+            rec1.init({
+                projectKey : 'pk_persist_opts',
+                endPoint   : 'https://api.example.com/api/replay'
+            });
+            rec1.start();
+            const sid1 = rec1.getSessionID();
+
+            // 2. persistSession: false must ignore stored session and create a brand-new sessionId + /session/start
+            rec2.init({
+                projectKey     : 'pk_persist_opts',
+                endPoint       : 'https://api.example.com/api/replay',
+                persistSession : false
+            });
+            rec2.start();
+            const sid2 = rec2.getSessionID();
+            expect( sid2 ).not.toBe( sid1 );
+
+            const startCallsAfter2 = fetchCap.calls.filter(( c ) => c.url.endsWith( '/session/start' ));
+            expect( startCallsAfter2.length ).toBe( 2 );
+
+            // 3. Advancing wall clock past sessionTimeoutMs (while Page 1 is closed/idle) must expire the persisted session
+            vi.setSystemTime( Date.now() + 15000 );
+            rec3.init({
+                projectKey       : 'pk_persist_opts',
+                endPoint         : 'https://api.example.com/api/replay',
+                sessionTimeoutMs : 10000
+            });
+            rec3.start();
+            const sid3 = rec3.getSessionID();
+            expect( sid3 ).not.toBe( sid1 );
+            expect( sid3 ).not.toBe( sid2 );
+
+            const startCallsAfter3 = fetchCap.calls.filter(( c ) => c.url.endsWith( '/session/start' ));
+            expect( startCallsAfter3.length ).toBe( 3 );
+
+            // 4. Explicit stop() clears sessionStorage so the next instance starts a brand-new session
+            await rec3.stop();
+            expect( window.sessionStorage.getItem( '__webergency_replay_session__:pk_persist_opts' )).toBeNull();
+
+            rec4.init({
+                projectKey : 'pk_persist_opts',
+                endPoint   : 'https://api.example.com/api/replay'
+            });
+            rec4.start();
+            const sid4 = rec4.getSessionID();
+            expect( sid4 ).not.toBe( sid3 );
+
+            const startCallsAfter4 = fetchCap.calls.filter(( c ) => c.url.endsWith( '/session/start' ));
+            expect( startCallsAfter4.length ).toBe( 4 );
+        }
+        finally
+        {
+            await rec4.stop();
+            await rec3.stop();
+            await rec2.stop();
+            await rec1.stop();
             fetchCap.restore();
         }
     });

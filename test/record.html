@@ -944,7 +944,7 @@
 
             <label class="sdk-field">
                 endPoint
-                <input id="cfg-endpoint" class="sdk-input" type="text" value="http://localhost:4000" style="width: 220px;" />
+                <input id="cfg-endpoint" class="sdk-input" type="text" value="http://localhost:6091" style="width: 220px;" />
             </label>
 
             <label class="sdk-field">
@@ -958,6 +958,11 @@
             <label class="sdk-check">
                 <input id="cfg-record-requests" type="checkbox" checked />
                 <span>recordRequests</span>
+            </label>
+
+            <label class="sdk-check" title="Keep the same sessionId across full page reloads and navigations">
+                <input id="cfg-persist-session" type="checkbox" checked />
+                <span>persistSession</span>
             </label>
 
             <span class="sdk-console-levels" id="cfg-record-console-group">
@@ -1011,6 +1016,8 @@
             <button class="sdk-btn sdk-btn-purple spa-nav-btn" type="button" data-path="/test/record.html#overview">pushState /dashboard</button>
             <button class="sdk-btn sdk-btn-purple spa-nav-btn" type="button" data-path="/test/checkout">pushState /checkout</button>
             <button class="sdk-btn sdk-btn-purple spa-nav-btn" type="button" data-path="/test/settings">pushState /settings</button>
+            <button id="btn-full-reload" class="sdk-btn" type="button">Full Reload (Test 1 Session)</button>
+            <a id="link-full-nav-page2" class="sdk-btn" href="./record.html?page=2" style="text-decoration: none;">Full Navigate (?page=2)</a>
 
             <span class="sdk-divider"></span>
 
@@ -1273,6 +1280,8 @@
         // Keep Player link anchored to /test/index.html even after history.pushState
         const openPlayerLink = document.getElementById('open-player-link');
         openPlayerLink.href = PLAYER_PAGE_URL;
+        const fullNavPage2Link = document.getElementById('link-full-nav-page2');
+        fullNavPage2Link.href = new URL('./record.html?page=2', INITIAL_BASE_URL).href;
 
         // Populate 14 rows inside the nested scrollable container
         const nestedLogEl = document.getElementById('nested-scroll-log');
@@ -1321,6 +1330,7 @@
         const cfgEndpointEl = document.getElementById('cfg-endpoint');
         const cfgInputModeEl = document.getElementById('cfg-input-mode');
         const cfgRecordRequestsEl = document.getElementById('cfg-record-requests');
+        const cfgPersistSessionEl = document.getElementById('cfg-persist-session');
         const cfgConsoleLevelEls = Array.from(document.querySelectorAll('.cfg-console-level'));
         const cfgAutoSampleRequestEl = document.getElementById('cfg-auto-sample-request');
         const cfgUserIdEl = document.getElementById('cfg-user-id');
@@ -1399,6 +1409,7 @@
             const endPoint = cfgEndpointEl.value.trim();
             const inputMode = cfgInputModeEl.value;
             const recordRequests = cfgRecordRequestsEl.checked;
+            const persistSession = cfgPersistSessionEl.checked;
             const recordConsole = getSelectedConsoleConfig();
 
             if (!projectKey || !endPoint) {
@@ -1424,6 +1435,7 @@
                     inputMode,
                     recordRequests,
                     recordConsole,
+                    persistSession,
                     autoStart: false,
                     onError: (err) => {
                         const msg = err instanceof Error ? err.message : String(err);
@@ -1435,7 +1447,7 @@
                 sessionIdReadout.textContent = sid;
                 setSdkStatus('ready', 'Initialized');
                 syncButtons();
-                setSdkLog(`init() ok — sid=${sid}, inputMode=${inputMode}, recordRequests=${recordRequests}, recordConsole=${recordConsole}`, 'ok');
+                setSdkLog(`init() ok — sid=${sid}, inputMode=${inputMode}, recordRequests=${recordRequests}, persistSession=${persistSession}, recordConsole=${recordConsole}`, 'ok');
             } catch (err) {
                 const msg = err instanceof Error ? err.message : String(err);
                 setSdkLog(`init() failed: ${msg}`, 'err');
@@ -1513,6 +1525,10 @@
                 window.history.pushState({ demoRoute: targetPath }, '', targetPath);
                 setSdkLog(`history.pushState → ${targetPath}${isRecording ? ' (POST /session/page)' : ''}`, 'ok');
             });
+        });
+
+        document.getElementById('btn-full-reload').addEventListener('click', () => {
+            window.location.reload();
         });
 
         // --- Network Requests Lab & Quick Control Bar Network Helpers ---
