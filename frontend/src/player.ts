@@ -82,6 +82,7 @@ type PlayerCore = readonly [
 ];
 
 const isArr = Array.isArray;
+const toArr = Array.from;
 const isFin = Number.isFinite;
 const { abs, max, min, round } = Math;
 const clamp   = ( v: number, lo: number, hi: number ): number => max( lo, min( hi, v ));
@@ -89,21 +90,31 @@ const low     = ( s: string ): string => s.toLowerCase();
 const nowMs   = (): number => performance.now();
 const setAttr = ( el: Element, k: string, v: string ): void => el.setAttribute( k, v );
 const getAttr = ( el: Element, k: string ): string | null => el.getAttribute( k );
+const setTxt  = ( el: Node, v: string ): void => { el.textContent = v };
+const setDisp = ( el: HTMLElement, on: boolean ): void => { el.style.display = on ? 'block' : 'none' };
+const addEl   = ( p: Node, c: Node ): Node => p.appendChild( c );
+const clrEl   = ( el: Element | ShadowRoot, ...nodes: Node[]): void => el.replaceChildren( ...nodes );
+const onEv    = ( t: EventTarget, ev: string, fn: EventListener ): void => t.addEventListener( ev, fn );
 
 const [
     T_SNAP, T_PATCH, , T_CLICK, , T_RESIZE, T_INPUT, T_ERR, T_ANIM, T_FLAW
 ] = OP_NAMES;
 
-const SVG_NS        = 'http://www.w3.org/2000/svg';
-const XLINK_NS      = 'http://www.w3.org/1999/xlink';
+const SVG_NS             = 'http://www.w3.org/2000/svg';
+const XLINK_NS           = 'http://www.w3.org/1999/xlink';
+const RP_PFX             = 'data-replay-';
 const ATTR_SENTINEL      = 'data-ss';
-const ATTR_SVG           = 'data-replay-svg';
-const ATTR_TEXT          = 'data-replay-text';
-const ATTR_INLINE        = 'data-replay-inline';
-const ATTR_PH            = 'data-replay-placeholder';
+const ATTR_SVG           = `${RP_PFX}svg`;
+const ATTR_TEXT          = `${RP_PFX}text`;
+const ATTR_INLINE        = `${RP_PFX}inline`;
+const ATTR_SIZED         = `${RP_PFX}s`;
+const ATTR_PH            = `${RP_PFX}placeholder`;
+const ATTR_IGNORE        = `${RP_PFX}ignore`;
+const ATTR_HOVER         = `${RP_PFX}hover`;
 const INLINE_PLACEHOLDER = '\uFFFC';
 const SPEED_OPTIONS = [ -2, -1, -0.5, 0.5, 1, 2, 4, 8 ] as const;
-const isPh          = ( el: Element ): boolean => getAttr( el, ATTR_PH ) === '1';
+const isPh             = ( el: Element ): boolean => getAttr( el, ATTR_PH ) === '1';
+const isSizedInlineBox = ( box: VisualBox ): boolean => Boolean( box.svg || low( box.tag ) === 'img' );
 
 const makeSet          = ( raw: string ): Set<string> => new Set( raw.split( ' ' ));
 const makeCanonicalMap = ( raw: string ): Map<string, string> =>
@@ -127,6 +138,7 @@ const STYLE_CSS_OVERRIDES: Record<string, string> =
 {
     bg      : 'background-color',
     bgImage : 'background-image',
+    bgClip  : 'background-clip',
     radius  : 'border-radius',
     shadow  : 'box-shadow'
 };
@@ -146,52 +158,63 @@ const CHROME_CSS
     = '@,@>footer,@ .c5,@ .c6{display:flex}'
     + '@,@>footer{flex-direction:column}'
     + '@ .c5,@ .c6,? [~placeholder]{align-items:center}'
-    + ':where(? [data-box-id]),@ [~stage-wrap],@ .c1,?>.c3,? [data-ss],? [~flaw-ring],? [~click-ripple],@ [~banner],@ .p0,?{position:absolute}'
-    + '? [~flaw-ring],? [~click-ripple],@ .p0{border-radius:50%}'
-    + '@{position:relative;width:100%;height:100%;`#0f172a;color:#fff;font:12px system-ui,sans-serif;border-radius:12px;overflow:hidden;border:1px solid #1e293b;user-select:none}'
-    + '@.fs{position:fixed;inset:0;width:100vw;height:100vh;z-index:2147483646;border-radius:0}'
+    + ':where(? [data-box-id]),@ [~stage-wrap],@ .c1,?>.c3,? [data-ss],? [~flaw-ring],? [~click-ripple],@ [~banner],@ [~tooltip],@ .p0,?{position:absolute}'
+    + '? [~flaw-ring],? [~click-ripple],@ .p0{^radius:50%}'
+    + '@,@>.c0,@ [~stage-wrap],?{overflow:hidden}'
+    + '@,@>.c0,?.ac,@ .c5{position:relative}'
+    + '@,@>.c0,@>footer{`#0f172a}'
+    + '@,@ [~banner],@>footer button,@>footer select,@ [~tooltip]>b{color:#fff}'
+    + '@ .p0,@ [~tooltip]{transform:translateX(-50%)}'
+    + '@{width:100%;height:100%;font:12px system-ui,sans-serif;^radius:12px;border:1px solid #1e293b;user-select:none}'
+    + '@.fs{position:fixed;inset:0;width:100vw;height:100vh;z-index:2147483646;^radius:0}'
     + '@.pa ?,@.pa ? *{animation-play-state:paused!important}'
-    + '@>.c0{position:relative;flex:1;min-height:240px;overflow:hidden;`#0f172a}'
+    + '@>.c0{flex:1;min-height:240px}'
     + '@ [~stage-wrap],@ .c1{inset:0}'
-    + '@ [~stage-wrap]{overflow:hidden}'
-    + '?{left:50%;top:50%;flex-shrink:0;overflow:hidden;`#fff;border-radius:6px;container-type:size;container-name:replay-stage}'
+    + '?{left:50%;top:50%;flex-shrink:0;`#fff;^radius:6px;container-type:size;container-name:replay-stage}'
     + ':where(?){color:#000;font:16px serif;line-height:normal;text-align:initial;letter-spacing:normal;text-transform:none;white-space:normal}'
-    + '?.ac{position:relative;left:auto;top:auto;margin:16px auto}'
+    + '?.ac{left:auto;top:auto;margin:16px auto}'
     + '?>.c2{z-index:2147483638}'
     + '?>.c3{left:0;top:0;width:22px;height:22px;z-index:2147483640;transform:translate3d(-100px,-100px,0)}'
-    + ':where(?,? *),@ [~banner],@ .c1{pointer-events:none}'
+    + ':where(?,? *),@ [~banner],@ [~tooltip],@ .c1{pointer-events:none}'
     + ':where(? [data-box-id]){box-sizing:border-box;margin:0;padding:0;border:0;`0 0;appearance:none}'
+    + ':where(? ul,? ol,? li){list-style:none}'
     + ':where(? [~inline="1"]){position:static;left:auto;top:auto;width:auto;height:auto;display:inline}'
+    + ':where(? [~inline="1"][~s="1"]){display:inline-block;flex-shrink:0}'
     + ':where(? input[type="checkbox"],? input[type="radio"],? input[type="range"]){appearance:auto}'
     + '? [~placeholder]{display:flex!important;justify-content:center;padding:4px;`#1e293b59!important;border:1px dashed #94a3b8!important;color:#94a3b8!important;font:11px monospace!important;overflow:hidden!important;white-space:nowrap;text-overflow:ellipsis}'
-    + '? [~svg],? [~svg]>svg{display:block;width:100%;height:100%}'
+    + '? [~svg],? [~svg]>svg,@ [~tooltip]>b{display:block}'
+    + '? [~svg],? [~svg]>svg{width:100%;height:100%}'
     + '? [data-ss]{width:1px;height:1px;visibility:hidden}'
     + '? [~flaw-ring]{width:36px;height:36px;margin:-18px 0 0 -18px;border:2px solid #06b6d4;`#06b6d433}'
-    + '? [~flaw-ring="high"]{border-color:#f59e0b;`#f59e0b33}'
+    + '? [~flaw-ring="high"]{^color:#f59e0b;`#f59e0b33}'
     + '? [~click-ripple]{width:28px;height:28px;margin:-14px 0 0 -14px;border:2px solid #ef4444;`#ef444447;z-index:2147483639;transition:.38s ease-out;transform:scale(.3)}'
-    + '@ [~banner]{left:12px;right:12px;bottom:12px;z-index:2147483645;`#1e293bf2;border:1px solid #ef4444;color:#fff;padding:10px 14px;border-radius:8px;font:12px monospace}'
-    + '@ [~banner].t1{border-color:#f59e0b}'
-    + '@ [~banner].t2{border-color:#06b6d4}'
-    + '@>footer{gap:8px;padding:10px 14px;`#0f172a;border-top:1px solid #1e293b}'
-    + '@ .c5{position:relative;height:22px}'
+    + '@ [~banner],@ [~tooltip]{z-index:2147483645;`#1e293bf2}'
+    + '@ [~banner]{left:12px;right:12px;bottom:12px;border:1px solid #ef4444;padding:10px 14px;^radius:8px;font:12px monospace}'
+    + '@ [~banner].t1{^color:#f59e0b}'
+    + '@ [~banner].t2{^color:#06b6d4}'
+    + '@>footer{gap:8px;padding:10px 14px;^top:1px solid #1e293b}'
+    + '@ .c5{height:22px}'
     + '@ .c5>input{width:100%;cursor:pointer;accent-color:#3b82f6;margin:0}'
     + '@ .c6{gap:6px;flex-wrap:wrap}'
     + '@ .c7{justify-content:space-between}'
-    + '@>footer button,@>footer select{`#1e293b;color:#fff;border:1px solid #334155;border-radius:5px;padding:4px 8px;font:600 11px system-ui,sans-serif;cursor:pointer}'
+    + '@>footer button,@>footer select{`#1e293b;border:1px solid #334155;^radius:5px;padding:4px 8px;font:600 11px system-ui,sans-serif;cursor:pointer}'
     + '@>footer button:disabled{opacity:.5}'
     + '@ .b1{`#3b82f6;border:0;padding:5px 11px;font-size:12px}'
-    + '@ .on{border-color:#3b82f6}'
+    + '@ .on{^color:#3b82f6}'
     + '@ .b2{color:#f59e0b}'
-    + '@ .b2.on{border-color:#f59e0b}'
+    + '@ .b2.on{^color:#f59e0b}'
     + '@ .b3{`#334155}'
     + '@.fs .b3{`#ef4444}'
-    + '@ .c8{font:11px monospace;color:#94a3b8}'
-    + '@ .p0{top:5px;width:7px;height:7px;padding:0;transform:translateX(-50%);pointer-events:auto}'
-    + '@ .p5{top:2px;width:9px;height:9px;border-color:#fff;`#ef4444}'
-    + '@ .p4{top:3px;width:9px;height:9px;border-radius:2px;border-color:#fff;`#f59e0b;transform:translateX(-50%) rotate(45deg)}'
-    + '@ .p3{border-color:#06b6d4;`#06b6d4}'
-    + '@ .p2{top:6px;width:6px;height:6px;border-color:#3b82f6;`#3b82f6}'
-    + '@ .p1{width:5px;height:8px;border-radius:2px;border-color:#a855f7;`#a855f7}';
+    + '@ .c8,@ [~tooltip]{font:11px monospace;color:#94a3b8}'
+    + '@ .p0{top:5px;width:7px;height:7px;padding:0;pointer-events:auto}'
+    + '@ .p5,@ .p4{width:9px;height:9px;^color:#fff}'
+    + '@ .p1,@ .p4{^radius:2px}'
+    + '@ .p5{top:2px;`#ef4444}'
+    + '@ .p4{top:3px;`#f59e0b;transform:translateX(-50%) rotate(45deg)}'
+    + '@ .p3{^color:#06b6d4;`#06b6d4}'
+    + '@ .p2{top:6px;width:6px;height:6px;^color:#3b82f6;`#3b82f6}'
+    + '@ .p1{width:5px;height:8px;^color:#a855f7;`#a855f7}'
+    + '@ [~tooltip]{bottom:28px;left:0;border:1px solid #334155;^radius:6px;padding:4px 8px;white-space:pre}';
 
 let nextStageInstanceCounter = 0;
 
@@ -211,23 +234,23 @@ const toggleCls = ( el: Element | null, cls: string, on: boolean ): void =>
 
 function setBoxPos( el: HTMLElement, x?: number, y?: number, w?: number, h?: number ): void
 {
-    if( x !== undefined ){ el.style.left = `${x}px` }
+    const s = el.style;
 
-    if( y !== undefined ){ el.style.top = `${y}px` }
+    if( x !== undefined ){ s.left = `${x}px` }
 
-    if( w !== undefined ){ el.style.width = `${w}px` }
+    if( y !== undefined ){ s.top = `${y}px` }
 
-    if( h !== undefined ){ el.style.height = `${h}px` }
+    if( w !== undefined ){ s.width = `${w}px` }
+
+    if( h !== undefined ){ s.height = `${h}px` }
 }
 
-function setAnimStyles( el: HTMLElement, op = '', tf = '', bg = '', col = '', flt = '', shd = '' ): void
+const ANIM_SRC_KEYS = 'opacity transform bg color filter shadow'.split( ' ' ) as ReadonlyArray<'opacity' | 'transform' | 'bg' | 'color' | 'filter' | 'shadow'>;
+const ANIM_CSS_KEYS = 'opacity transform backgroundColor color filter boxShadow'.split( ' ' ) as ReadonlyArray<'opacity' | 'transform' | 'backgroundColor' | 'color' | 'filter' | 'boxShadow'>;
+
+function setAnimStyles( el: HTMLElement, vals: readonly string[] = []): void
 {
-    el.style.opacity         = op;
-    el.style.transform       = tf;
-    el.style.backgroundColor = bg;
-    el.style.color           = col;
-    el.style.filter          = flt;
-    el.style.boxShadow       = shd;
+    for( let i = 0; i < 6; i++ ){ el.style[ ANIM_CSS_KEYS[ i ]! ] = vals[ i ] ?? '' }
 }
 
 function mkEl<K extends keyof HTMLElementTagNameMap>(
@@ -245,16 +268,19 @@ function mkEl<K extends keyof HTMLElementTagNameMap>(
     return el;
 }
 
+const mkDiv     = ( cls?: string ): HTMLDivElement => mkEl( 'div', cls ? { class : cls } : undefined );
+const mkDataDiv = ( attr: string, val = '1' ): HTMLDivElement => mkEl( 'div', { [ `${RP_PFX}${attr}` ] : val });
+
 function mkBtn(
     text: string,
     onClick: ( e: MouseEvent ) => void,
     cls?: string
 ): HTMLButtonElement
 {
-    const btn       = mkEl( 'button', cls ? { class : cls } : undefined );
-    btn.type        = 'button';
-    btn.textContent = text;
-    btn.addEventListener( 'click', onClick );
+    const btn = mkEl( 'button', cls ? { class : cls } : undefined );
+    btn.type  = 'button';
+    setTxt( btn, text );
+    onEv( btn, 'click', onClick as EventListener );
 
     return btn;
 }
@@ -364,6 +390,8 @@ function styleRecordToDeclarations(
                 if( key === 'fontFamily' ){ clean = rewriteFontFamilyList( clean, scopedFontFamilies ) }
                 else if( key === 'font' ){ clean = rewriteFontShorthand( clean, scopedFontFamilies ) }
             }
+
+            if( key === 'bgClip' && clean === 'text' ){ parts.push( '-webkit-background-clip:text' ) }
 
             parts.push( `${STYLE_CSS_PROPS[ i ]}:${clean}` );
         }
@@ -607,11 +635,11 @@ function sanitizeSvgElement( rawSvg: string, svgIdPrefix = '' ): SVGSVGElement |
             {
                 const clonedChild = cloneAllowedNode( child as Element );
 
-                if( clonedChild ){ cleanEl.appendChild( clonedChild ) }
+                if( clonedChild ){ addEl( cleanEl, clonedChild ) }
             }
             else if( allowText && child.nodeType === 3 && child.textContent )
             {
-                cleanEl.appendChild( document.createTextNode( child.textContent ));
+                addEl( cleanEl, document.createTextNode( child.textContent ));
             }
         }
 
@@ -622,7 +650,7 @@ function sanitizeSvgElement( rawSvg: string, svgIdPrefix = '' ): SVGSVGElement |
 }
 
 const findDirectChildrenByDataAttr = ( parent: HTMLElement, attrName: string ): HTMLElement[] =>
-    Array.from( parent.children ).filter(( child ) => getAttr( child, attrName ) === '1' ) as HTMLElement[];
+    toArr( parent.children ).filter(( child ) => getAttr( child, attrName ) === '1' ) as HTMLElement[];
 
 const findDirectChildByDataAttr = ( parent: HTMLElement, attrName: string ): HTMLElement | null =>
     findDirectChildrenByDataAttr( parent, attrName )[ 0 ] ?? null;
@@ -724,6 +752,18 @@ function findNeighborOrder( start: Element | null, prev: boolean, fallback: numb
 
 const fmtPinSec = ( ms: number ): string => `${( ms / 1000 ).toFixed( 2 )}s`;
 
+const mkTzFmt = ( timeZone?: string ): Intl.DateTimeFormat | null =>
+{
+    try
+    {
+        return new Intl.DateTimeFormat( 'en-GB', { timeZone, timeStyle : 'medium' });
+    }
+    catch
+    {
+        return null;
+    }
+};
+
 function callCb<A extends unknown[]>( cb: (( ...args: A ) => void ) | undefined, ...args: A ): void
 {
     if( !cb ){ return }
@@ -744,25 +784,42 @@ function createPlayerCore(
 ): PlayerCore
 {
     const stageUid           = `rs-${++nextStageInstanceCounter}`;
-    const stageSel           = `[data-replay-stage="${stageUid}"]`;
-    const chromeCss          = CHROME_CSS.replace( /@/g, `[data-rp="${stageUid}"]` ).replace( /\?/g, stageSel ).replace( /~/g, 'data-replay-' ).replace( /`/g, 'background:' );
-    let speed                = options.speed !== undefined && options.speed !== 0 ? clampPlaybackSpeed( options.speed ) : 1;
-    const loop               = Boolean( options.loop );
-    const showControls       = options.controls !== false;
-    const showSkipped        = Boolean( options.showSkipped );
-    let scaleMode            = options.scaleMode || 'fit';
-    const stageLeadPx        = max( 0, options.viewportMarginPx ?? 0 );
-    const assetBaseUrl       = options.assetBaseUrl?.trim() || undefined;
-    const allowRelUrl        = Boolean( assetBaseUrl );
-    const imgUrlOpts: ResolveAssetUrlOptions = { allowRelative : allowRelUrl, allowBlobAndFile : false, allowFragment : false };
+    const stageSel           = `[${RP_PFX}stage="${stageUid}"]`;
+    const chromeCss          = CHROME_CSS.replace( /@/g, `[data-rp="${stageUid}"]` ).replace( /\?/g, stageSel ).replace( /~/g, RP_PFX ).replace( /`/g, 'background:' ).replace( /\^/g, 'border-' );
+    const
+    {
+        speed : optSpeed, loop : optLoop, controls, showSkipped : optSkipped, scaleMode : optScale,
+        viewportMarginPx, assetBaseUrl : optBase, flawReel : optFlaw, autoPlay : optAutoPlay,
+        sessionStartedAt : rawEpoch, userTimeZone,
+        onTick, onError, onFlaw, onStateChange, onFullscreenChange
+    } = options;
+    let speed                = optSpeed ? clampPlaybackSpeed( optSpeed ) : 1;
+    const loop               = !!optLoop;
+    const showControls       = controls !== false;
+    const showSkipped        = !!optSkipped;
+    let scaleMode            = optScale || 'fit';
+    const stageLeadPx        = max( 0, viewportMarginPx ?? 0 );
+    const assetBaseUrl       = optBase?.trim() || undefined;
+    const allowRelUrl        = !!assetBaseUrl;
     const cssUrlOpts: ResolveAssetUrlOptions = { allowRelative : allowRelUrl, allowBlobAndFile : false };
-    const requestedFlawReel  = Boolean( options.flawReel );
+    const imgUrlOpts: ResolveAssetUrlOptions = { ...cssUrlOpts, allowFragment : false };
+    const requestedFlawReel  = !!optFlaw;
     let flawReel             = requestedFlawReel;
-    const onTick             = options.onTick;
-    const onError            = options.onError;
-    const onFlaw             = options.onFlaw;
-    const onStateChange      = options.onStateChange;
-    const onFullscreenChange = options.onFullscreenChange;
+    const parsedEpoch = rawEpoch instanceof Date ? rawEpoch.getTime() : typeof rawEpoch === 'number' ? rawEpoch : rawEpoch !== undefined ? Date.parse( rawEpoch ) : NaN;
+    const baseEpochMs = isFin( parsedEpoch ) ? parsedEpoch : null;
+    const tzList: Array<readonly [ string, Intl.DateTimeFormat ]> = [];
+
+    if( baseEpochMs !== null && showControls )
+    {
+        const u  = userTimeZone?.trim();
+        const uf = u ? mkTzFmt( u ) : null;
+
+        if( uf ){ tzList.push([ `User (${u}): `, uf ]) }
+
+        const lf = mkTzFmt();
+
+        if( lf ){ tzList.push([ `Local (${lf.resolvedOptions().timeZone || 'Local'}): `, lf ]) }
+    }
 
     let destroyed            = false;
     let playing              = false;
@@ -835,24 +892,24 @@ function createPlayerCore(
     const activeRipples    = new Set<() => void>();
     let lastFlawRingSignature = '';
 
-    const prevIgnoreAttr   = getAttr( container, 'data-replay-ignore' );
+    const prevIgnoreAttr   = getAttr( container, ATTR_IGNORE );
     const didSetIgnore     = prevIgnoreAttr !== 'true';
-    const hostEl           = mkEl( 'div', { 'data-replay-player-host' : '1', 'data-replay-ignore' : 'true' });
+    const hostEl           = mkEl( 'div', { [ `${RP_PFX}player-host` ] : '1', [ ATTR_IGNORE ] : 'true' });
     const shadowRoot       = hostEl.attachShadow({ mode : 'open', delegatesFocus : true });
     const playerRootEl     = mkEl( 'div', { 'data-rp' : stageUid, class : 'pa', tabindex : '0' });
-    const scopedStyleEl    = mkEl( 'style', { 'data-replay-scoped-styles' : '1' });
-    const stageFrameEl     = mkEl( 'div', { class : 'c0' });
-    const stageWrapEl      = mkEl( 'div', { 'data-replay-stage-wrap' : '1' });
-    const viewportEl       = mkEl( 'div', { 'data-replay-stage' : stageUid });
-    const docCanvasEl      = mkEl( 'div', { class : 'c1' });
-    const fixedCanvasEl    = mkEl( 'div', { class : 'c1' });
-    const flawRingsLayerEl = mkEl( 'div', { class : 'c1 c2' });
-    const cursorEl         = mkEl( 'div', { class : 'c3' });
-    const errorBannerEl    = mkEl( 'div', { 'data-replay-banner' : '1' });
+    const scopedStyleEl    = mkEl( 'style', { [ `${RP_PFX}scoped-styles` ] : '1' });
+    const stageFrameEl     = mkDiv( 'c0' );
+    const stageWrapEl      = mkDataDiv( 'stage-wrap' );
+    const viewportEl       = mkDataDiv( 'stage', stageUid );
+    const docCanvasEl      = mkDiv( 'c1' );
+    const fixedCanvasEl    = mkDiv( 'c1' );
+    const flawRingsLayerEl = mkDiv( 'c1 c2' );
+    const cursorEl         = mkDiv( 'c3' );
+    const errorBannerEl    = mkDataDiv( 'banner' );
 
-    hostEl.style.cssText        = 'display:block;width:100%;height:100%';
-    scopedStyleEl.textContent   = chromeCss;
-    errorBannerEl.style.display = 'none';
+    hostEl.style.cssText = 'display:block;width:100%;height:100%';
+    setTxt( scopedStyleEl, chromeCss );
+    setDisp( errorBannerEl, false );
 
     let timelinePinsHostEl : HTMLElement | null = null;
     let playBtnEl          : HTMLButtonElement | null = null;
@@ -901,7 +958,7 @@ function createPlayerCore(
 
     const cancelAllWaapiHandles = (): void =>
     {
-        for( const id of Array.from( waapiHandles.keys())){ cancelWaapiForBox( id ) }
+        for( const id of toArr( waapiHandles.keys())){ cancelWaapiForBox( id ) }
     };
 
     const boxCaches        = [ boxSvgCache, boxCoordOffsets, renderedBoxCache, boxScrollCache ] as const;
@@ -909,25 +966,25 @@ function createPlayerCore(
 
     const clearClickRipples = (): void =>
     {
-        for( const cleanup of Array.from( activeRipples )){ cleanup() }
+        for( const cleanup of toArr( activeRipples )){ cleanup() }
     };
 
     const clearStageBoxes = (): void =>
     {
         cancelAllWaapiHandles();
         clearClickRipples();
-        docCanvasEl.replaceChildren();
-        fixedCanvasEl.replaceChildren();
-        flawRingsLayerEl.replaceChildren();
+        clrEl( docCanvasEl );
+        clrEl( fixedCanvasEl );
+        clrEl( flawRingsLayerEl );
         lastFlawRingSignature = '';
         boxElements.clear();
 
         for( const m of boxCaches ){ m.clear() }
 
         animatedBoxIds.clear();
-        hasState                    = false;
-        errorBannerEl.style.display = 'none';
-        errorBannerEl.textContent   = '';
+        hasState = false;
+        setDisp( errorBannerEl, false );
+        setTxt( errorBannerEl, '' );
     };
 
     const syncHeadFonts = (): void =>
@@ -942,10 +999,10 @@ function createPlayerCore(
         }
         else if( css !== renderedHeadFontCss || !headFontStyleEl?.isConnected )
         {
-            headFontStyleEl ??= mkEl( 'style', { 'data-replay-fonts' : stageUid, 'data-replay-ignore' : 'true' });
-            headFontStyleEl.textContent = renderedHeadFontCss = css;
+            headFontStyleEl ??= mkEl( 'style', { [ `${RP_PFX}fonts` ] : stageUid, [ ATTR_IGNORE ] : 'true' });
+            setTxt( headFontStyleEl, renderedHeadFontCss = css );
 
-            if( !headFontStyleEl.isConnected ){ document.head?.appendChild( headFontStyleEl ) }
+            if( !headFontStyleEl.isConnected && document.head ){ addEl( document.head, headFontStyleEl ) }
         }
     };
 
@@ -1026,79 +1083,46 @@ function createPlayerCore(
 
         if( fw <= 0 || fh <= 0 )
         {
-            const frameRect = stageFrameEl.getBoundingClientRect();
-            fw              = frameRect.width;
-            fh              = frameRect.height;
+            const r = stageFrameEl.getBoundingClientRect();
+            fw      = r.width;
+            fh      = r.height;
 
-            if( resizeObserver && fw > 0 && fh > 0 )
-            {
-                cachedFrameW = fw;
-                cachedFrameH = fh;
-            }
+            if( resizeObserver && fw > 0 && fh > 0 ){ cachedFrameW = fw; cachedFrameH = fh }
         }
 
-        if( fw <= 0 || fh <= 0 )
-        {
-            viewportEl.style.transform = 'translate(-50%, -50%) scale(1)';
-
-            return;
-        }
-
-        const scale = min(
-            1,
-            max( 80, fw - 20 ) / max( 1, viewportW ),
-            max( 80, fh - 20 ) / max( 1, viewportH )
-        );
-
-        viewportEl.style.transform = `translate(-50%, -50%) scale(${scale.toFixed( 4 )})`;
+        viewportEl.style.transform = `translate(-50%, -50%) scale(${fw > 0 && fh > 0
+            ? min( 1, max( 80, fw - 20 ) / max( 1, viewportW ), max( 80, fh - 20 ) / max( 1, viewportH )).toFixed( 4 )
+            : 1})`;
     };
 
     const updateControlsUI = (): void =>
     {
-        if( playBtnEl ){ playBtnEl.textContent = playing ? '⏸ Pause' : '▶ Play' }
+        if( !scrubberEl ){ return }
+
+        setTxt( playBtnEl!, playing ? '⏸ Pause' : '▶ Play' );
 
         const pinCount = flawPins.length;
         const noPins   = pinCount === 0;
 
-        if( flawReelBtnEl )
-        {
-            flawReelBtnEl.disabled    = noPins;
-            flawReelBtnEl.textContent = noPins ? 'Flaw-Reel (0 flaws)' : `⚡ Flaw-Reel (${pinCount})`;
-            toggleCls( flawReelBtnEl, 'on', !noPins && flawReel );
-        }
+        flawReelBtnEl!.disabled = noPins;
+        setTxt( flawReelBtnEl!, noPins ? 'Flaw-Reel (0 flaws)' : `⚡ Flaw-Reel (${pinCount})` );
+        toggleCls( flawReelBtnEl, 'on', !noPins && flawReel );
 
-        if( prevFlawBtnEl ){ prevFlawBtnEl.disabled = noPins }
+        prevFlawBtnEl!.disabled = noPins;
+        nextFlawBtnEl!.disabled = noPins;
 
-        if( nextFlawBtnEl ){ nextFlawBtnEl.disabled = noPins }
+        setTxt( scaleBtnEl!, scaleMode === 'fit' ? 'Fit' : '1:1 Actual' );
+        toggleCls( scaleBtnEl, 'on', scaleMode === 'actual' );
 
-        if( scaleBtnEl )
-        {
-            scaleBtnEl.textContent = scaleMode === 'fit' ? 'Fit' : '1:1 Actual';
-            toggleCls( scaleBtnEl, 'on', scaleMode === 'actual' );
-        }
+        const speedStr = String( speed );
 
-        if( speedSelectEl )
-        {
-            const speedStr = String( speed );
+        if( speedSelectEl!.value !== speedStr ){ speedSelectEl!.value = speedStr }
 
-            if( speedSelectEl.value !== speedStr ){ speedSelectEl.value = speedStr }
-        }
+        setTxt( fullscreenBtnEl!, isFullscreen ? '✕ Exit Fullscreen' : '⛶ Fullscreen' );
 
-        if( fullscreenBtnEl )
-        {
-            fullscreenBtnEl.textContent = isFullscreen ? '✕ Exit Fullscreen' : '⛶ Fullscreen';
-        }
-
-        if( scrubberEl )
-        {
-            scrubberEl.max   = String( max( 1, durationMs ));
-            scrubberEl.value = String( round( currentTimeMs ));
-        }
-
-        if( timeLabelEl )
-        {
-            timeLabelEl.textContent = `${( currentTimeMs / 1000 ).toFixed( 1 )}s / ${( durationMs / 1000 ).toFixed( 1 )}s`;
-        }
+        scrubberEl.max   = String( max( 1, durationMs ));
+        scrubberEl.value = String( round( currentTimeMs ));
+        setTxt( timeLabelEl!, `${( currentTimeMs / 1000 ).toFixed( 1 )}s / ${( durationMs / 1000 ).toFixed( 1 )}s` );
     };
 
     const shouldRenderAsPlaceholder = ( box: VisualBox ): readonly [ boolean, string ] =>
@@ -1141,9 +1165,10 @@ function createPlayerCore(
 
         if( el.className !== desiredClass ){ el.className = desiredClass }
 
-        toggleAttr( el, 'data-replay-hover', hoveredSet.has( box.id ), 'true' );
+        toggleAttr( el, ATTR_HOVER, hoveredSet.has( box.id ), 'true' );
 
         if( !box.inline || asPlaceholder ){ setBoxPos( el, box.x, box.y, box.w, box.h ) }
+        else if( isSizedInlineBox( box )){ setBoxPos( el, undefined, undefined, box.w, box.h ) }
 
         if( asPlaceholder )
         {
@@ -1151,7 +1176,7 @@ function createPlayerCore(
                 ? ( box.placeholderLabel || `${box.tag.toUpperCase()} ${round( box.w )}×${round( box.h )}` )
                 : '';
 
-            if( el.textContent !== labelText ){ el.textContent = labelText }
+            if( el.textContent !== labelText ){ setTxt( el, labelText ) }
 
             return;
         }
@@ -1169,24 +1194,17 @@ function createPlayerCore(
             {
                 const rawType  = low( box.inputType || 'text' );
                 const isCheck  = rawType === 'checkbox' || rawType === 'radio';
-                const safeType = /^(?:password|file|submit|image|reset|button|hidden)$/.test( rawType )
-                    || ( !isCheck && val.includes( '•' ))
+                const safeType = /^(?:password|file|submit|image|reset|button|hidden)$/.test( rawType ) || ( !isCheck && val.includes( '•' ))
                     ? 'text'
                     : rawType;
 
                 if( inputEl.type !== safeType )
                 {
-                    try
-                    {
-                        inputEl.type = safeType;
-                    }
-                    catch
-                    {
-                        inputEl.type = 'text';
-                    }
+                    try { inputEl.type = safeType }
+                    catch { inputEl.type = 'text' }
                 }
 
-                inputEl.checked = Boolean( box.checked );
+                inputEl.checked = !!box.checked;
                 inputEl.value   = val;
 
                 if( val && !isCheck && inputEl.value !== val )
@@ -1195,13 +1213,10 @@ function createPlayerCore(
                     inputEl.value = val;
                 }
             }
-            else
-            {
-                inputEl.value = val;
-            }
+            else { inputEl.value = val }
 
             inputEl.placeholder = box.placeholder ?? '';
-            inputEl.disabled    = Boolean( box.disabled );
+            inputEl.disabled    = !!box.disabled;
 
             return;
         }
@@ -1217,10 +1232,10 @@ function createPlayerCore(
             {
                 opt          = mkEl( 'option' );
                 opt.selected = true;
-                selectEl.replaceChildren( opt );
+                clrEl( selectEl, opt );
             }
 
-            if( opt.textContent !== label ){ opt.textContent = label }
+            if( opt.textContent !== label ){ setTxt( opt, label ) }
 
             return;
         }
@@ -1241,7 +1256,7 @@ function createPlayerCore(
             {
                 boxSvgCache.set( box.id, box.svg );
                 const cleanSvg = sanitizeSvgElement( box.svg, `replay-svg-${stageUid}-${box.id}-` );
-                syncChildSpan( el, ATTR_SVG, Boolean( cleanSvg ))?.replaceChildren( cleanSvg! );
+                syncChildSpan( el, ATTR_SVG, !!cleanSvg )?.replaceChildren( cleanSvg! );
             }
         }
         else
@@ -1258,7 +1273,7 @@ function createPlayerCore(
 
             const textSpan = spans[ 0 ] ?? ( box.text ? syncChildSpan( el, ATTR_TEXT, true ) : null );
 
-            if( textSpan && textSpan.textContent !== box.text ){ textSpan.textContent = box.text! }
+            if( textSpan && textSpan.textContent !== box.text ){ setTxt( textSpan, box.text! ) }
         }
     };
 
@@ -1285,7 +1300,7 @@ function createPlayerCore(
         else if( domTag === 'img' && resolvedImgSrc )
         {
             const loadEpoch = ingestEpoch;
-            el.addEventListener( 'error', () =>
+            onEv( el, 'error', () =>
             {
                 if( destroyed || loadEpoch !== ingestEpoch || boxElements.get( box.id ) !== el ){ return }
 
@@ -1318,24 +1333,13 @@ function createPlayerCore(
                 const waapiFrames: Keyframe[] = anim.keyframes.map(( kf ) =>
                 {
                     const frame: Keyframe = { offset : kf.offset };
-                    const op  = sanitizeStyleValue( kf.opacity );
-                    const tf  = sanitizeStyleValue( kf.transform );
-                    const bg  = sanitizeStyleValue( kf.bg );
-                    const col = sanitizeStyleValue( kf.color );
-                    const flt = sanitizeStyleValue( kf.filter );
-                    const shd = sanitizeStyleValue( kf.shadow );
 
-                    if( op ){ frame.opacity = op }
+                    for( let i = 0; i < 6; i++ )
+                    {
+                        const val = sanitizeStyleValue( kf[ ANIM_SRC_KEYS[ i ]! ]);
 
-                    if( tf ){ frame.transform = tf }
-
-                    if( bg ){ frame.backgroundColor = bg }
-
-                    if( col ){ frame.color = col }
-
-                    if( flt ){ frame.filter = flt }
-
-                    if( shd ){ frame.boxShadow = shd }
+                        if( val ){ frame[ ANIM_CSS_KEYS[ i ]! ] = val }
+                    }
 
                     return frame;
                 });
@@ -1408,26 +1412,23 @@ function createPlayerCore(
         const animsByTarget  = new Map<number, ReplayAnimationEvent[]>();
         const animKfMemo     = new Map<ReplayAnimationEvent, ReturnType<typeof interpolateAnimationKeyframeAt>>();
 
-        const getAnimKf = ( anim: ReplayAnimationEvent ): ReturnType<typeof interpolateAnimationKeyframeAt> =>
+        const memo = <K, V>( m: Map<K, V>, k: K, fn: () => V ): V =>
         {
-            let kf = animKfMemo.get( anim );
+            let v = m.get( k );
 
-            if( !kf )
+            if( v === undefined )
             {
-                kf = interpolateAnimationKeyframeAt( anim, targetTimeMs );
-                animKfMemo.set( anim, kf );
+                v = fn();
+                m.set( k, v );
             }
 
-            return kf;
+            return v;
         };
 
-        for( const anim of state.activeAnimations )
-        {
-            const list = animsByTarget.get( anim.targetId );
+        const getAnimKf = ( anim: ReplayAnimationEvent ): ReturnType<typeof interpolateAnimationKeyframeAt> =>
+            memo( animKfMemo, anim, () => interpolateAnimationKeyframeAt( anim, targetTimeMs ));
 
-            if( list ){ list.push( anim ) }
-            else { animsByTarget.set( anim.targetId, [ anim ]) }
-        }
+        for( const anim of state.activeAnimations ){ memo( animsByTarget, anim.targetId, () => []).push( anim ) }
 
         const walkAnc = ( startBox: VisualBox, stop: ( anc: VisualBox ) => boolean, maxDepth = Infinity ): boolean =>
         {
@@ -1456,78 +1457,66 @@ function createPlayerCore(
                 : getEffectiveStyle( box.styleId );
 
         const resolveLocalGeo = ( targetBox: VisualBox ): BoxRectTuple =>
-        {
-            const cached = localGeoMemo.get( targetBox.id );
-
-            if( cached !== undefined ){ return cached }
-
-            let bx = targetBox.x;
-            let by = targetBox.y;
-            let bw = targetBox.w;
-            let bh = targetBox.h;
-            let tf : string | undefined;
-
-            for( const anim of animsByTarget.get( targetBox.id ) ?? [])
+            memo( localGeoMemo, targetBox.id, () =>
             {
-                const kf = getAnimKf( anim );
-                bx       = kf.x ?? bx;
-                by       = kf.y ?? by;
-                bw       = kf.w ?? bw;
-                bh       = kf.h ?? bh;
-                tf       = kf.transform ?? tf;
-            }
+                let bx = targetBox.x;
+                let by = targetBox.y;
+                let bw = targetBox.w;
+                let bh = targetBox.h;
+                let tf : string | undefined;
 
-            const effTf = tf ?? resolveActiveStyle( targetBox ).transform;
+                for( const anim of animsByTarget.get( targetBox.id ) ?? [])
+                {
+                    const kf = getAnimKf( anim );
+                    bx       = kf.x ?? bx;
+                    by       = kf.y ?? by;
+                    bw       = kf.w ?? bw;
+                    bh       = kf.h ?? bh;
+                    tf       = kf.transform ?? tf;
+                }
 
-            if( effTf && isWarpingTransform( effTf )){ warpedIds.add( targetBox.id ) }
+                const effTf = tf ?? resolveActiveStyle( targetBox ).transform;
 
-            if( effTf )
-            {
-                const [ tx, ty ] = parseTransformTranslateOffsets( effTf, bw, bh );
-                bx              += tx;
-                by              += ty;
-            }
+                if( effTf && isWarpingTransform( effTf )){ warpedIds.add( targetBox.id ) }
 
-            const geo: BoxRectTuple = [ bx, by, bw, bh ];
-            localGeoMemo.set( targetBox.id, geo );
+                if( effTf )
+                {
+                    const [ tx, ty ] = parseTransformTranslateOffsets( effTf, bw, bh );
+                    bx              += tx;
+                    by              += ty;
+                }
 
-            return geo;
-        };
+                return [ bx, by, bw, bh ];
+            });
 
         const computeStageRect = ( box: VisualBox ): BoxRectTuple =>
-        {
-            const cached = rectMemo.get( box.id );
-
-            if( cached !== undefined ){ return cached }
-
-            const [ lx, ly, lw, lh ] = resolveLocalGeo( box );
-            let sx        = lx;
-            let sy        = ly;
-            let rootFixed = Boolean( box.fixed );
-
-            walkAnc( box, ( anc ) =>
+            memo( rectMemo, box.id, () =>
             {
-                const ancGeo = resolveLocalGeo( anc );
-                sx          += ancGeo[ 0 ] - ( anc.scrollLeft ?? 0 );
-                sy          += ancGeo[ 1 ] - ( anc.scrollTop ?? 0 );
-                rootFixed    = rootFixed || Boolean( anc.fixed );
+                const [ lx, ly, lw, lh ] = resolveLocalGeo( box );
+                let sx        = lx;
+                let sy        = ly;
+                let rootFixed = !!box.fixed;
 
-                if( warpedIds.has( anc.id )){ underWarpIds.add( box.id ) }
+                walkAnc( box, ( anc ) =>
+                {
+                    const ancGeo = resolveLocalGeo( anc );
+                    sx          += ancGeo[ 0 ] - ( anc.scrollLeft ?? 0 );
+                    sy          += ancGeo[ 1 ] - ( anc.scrollTop ?? 0 );
+                    rootFixed    = rootFixed || !!anc.fixed;
 
-                return false;
-            }, 64 );
+                    if( warpedIds.has( anc.id )){ underWarpIds.add( box.id ) }
 
-            if( !rootFixed )
-            {
-                sx -= state.scrollX;
-                sy -= state.scrollY;
-            }
+                    return false;
+                }, 64 );
 
-            const rect: BoxRectTuple = [ sx, sy, lw, lh ];
-            rectMemo.set( box.id, rect );
+                if( !rootFixed )
+                {
+                    sx -= state.scrollX;
+                    sy -= state.scrollY;
+                }
 
-            return rect;
-        };
+                return [ sx, sy, lw, lh ];
+            });
 
         const computeSelfHidden = ( box: VisualBox ): boolean =>
         {
@@ -1568,16 +1557,7 @@ function createPlayerCore(
         };
 
         const isSelfHidden = ( box: VisualBox ): boolean =>
-        {
-            const cached = selfHiddenMemo.get( box.id );
-
-            if( cached !== undefined ){ return cached }
-
-            const hidden = computeSelfHidden( box );
-            selfHiddenMemo.set( box.id, hidden );
-
-            return hidden;
-        };
+            memo( selfHiddenMemo, box.id, () => computeSelfHidden( box ));
 
         const isVisible = ( box: VisualBox ): boolean =>
         {
@@ -1628,7 +1608,7 @@ function createPlayerCore(
 
         const detachVisibleKids = ( host: HTMLElement ): void =>
         {
-            for( const c of Array.from( host.children ))
+            for( const c of toArr( host.children ))
             {
                 if( c instanceof HTMLElement && c.dataset.boxId !== undefined && visibleIds.has( Number( c.dataset.boxId )))
                 {
@@ -1637,7 +1617,7 @@ function createPlayerCore(
             }
         };
 
-        for( const [ existingId, existingEl ] of Array.from( boxElements ))
+        for( const [ existingId, existingEl ] of toArr( boxElements ))
         {
             if( !visibleIds.has( existingId ))
             {
@@ -1682,19 +1662,12 @@ function createPlayerCore(
             const desiredClass = styleSharedClasses.get( box.styleId ) ?? '';
             const prevRendered = renderedBoxCache.get( id );
 
-            if(
-                !prevRendered ||
-                prevRendered[ 0 ] !== el ||
-                prevRendered[ 1 ] !== box ||
-                prevRendered[ 2 ] !== placeholder ||
-                prevRendered[ 3 ] !== resolvedImgSrc ||
-                prevRendered[ 4 ] !== isHovered ||
-                prevRendered[ 5 ] !== desiredClass ||
-                ( animatedBoxIds.has( id ) && !animsByTarget.has( id ))
-            )
+            const nextRendered: RenderedBoxCacheTuple = [ el, box, placeholder, resolvedImgSrc, isHovered, desiredClass ];
+
+            if( !prevRendered || nextRendered.some(( v, i ) => prevRendered[ i ] !== v ) || ( animatedBoxIds.has( id ) && !animsByTarget.has( id )))
             {
                 applyBoxStateToElement( el, box, placeholder, resolvedImgSrc, hoveredSet );
-                renderedBoxCache.set( id, [ el, box, placeholder, resolvedImgSrc, isHovered, desiredClass ]);
+                renderedBoxCache.set( id, nextRendered );
                 appliedIds.add( id );
             }
         }
@@ -1753,7 +1726,11 @@ function createPlayerCore(
             const offsetChanged    = !prevOffset || prevOffset[ 0 ] !== dx || prevOffset[ 1 ] !== dy;
             const didApplyBox      = appliedIds.has( id );
 
+            const isSizedInline    = isInlineInParent && isSizedInlineBox( box );
+
             if( wasInline !== isInlineInParent ){ toggleAttr( el, ATTR_INLINE, isInlineInParent ) }
+
+            toggleAttr( el, ATTR_SIZED, isSizedInline );
 
             if( offsetChanged ){ boxCoordOffsets.set( id, [ dx, dy ]) }
 
@@ -1761,14 +1738,13 @@ function createPlayerCore(
             {
                 if( didApplyBox || wasInline !== isInlineInParent )
                 {
-                    el.style.left = el.style.top = el.style.width = el.style.height = '';
+                    el.style.left = el.style.top = '';
+
+                    if( isSizedInline ){ setBoxPos( el, undefined, undefined, box.w, box.h ) }
+                    else { el.style.width = el.style.height = '' }
                 }
 
-                let list = inlineParents.get( box.parentId! );
-
-                if( !list ){ inlineParents.set( box.parentId!, list = []) }
-
-                list.push([ box.order, el ]);
+                memo( inlineParents, box.parentId!, () => []).push([ box.order, el ]);
 
                 if( el.parentNode !== parentEl )
                 {
@@ -1896,7 +1872,7 @@ function createPlayerCore(
         }
 
         // Browsers reset scroll offsets across a re-inserted subtree, including boxes whose cache hit was taken before the move
-        for( const [ cachedId, [ cachedEl ]] of movedEls.size > 0 ? Array.from( boxScrollCache ) : [])
+        for( const [ cachedId, [ cachedEl ]] of movedEls.size > 0 ? toArr( boxScrollCache ) : [])
         {
             let node: Element | null = cachedEl;
 
@@ -1923,16 +1899,11 @@ function createPlayerCore(
 
             nextAnimatedIds.add( targetId );
 
-            let kx  : number | undefined;
-            let ky  : number | undefined;
-            let kw  : number | undefined;
-            let kh  : number | undefined;
-            let op  = '';
-            let tf  = '';
-            let bg  = '';
-            let col = '';
-            let flt = '';
-            let shd = '';
+            let kx : number | undefined;
+            let ky : number | undefined;
+            let kw : number | undefined;
+            let kh : number | undefined;
+            const styleVals = [ '', '', '', '', '', '' ];
 
             for( const anim of anims )
             {
@@ -1942,17 +1913,12 @@ function createPlayerCore(
                 kw       = kf.w ?? kw;
                 kh       = kf.h ?? kh;
 
-                if( kf.opacity !== undefined ){ op = sanitizeStyleValue( kf.opacity ) }
+                for( let i = 0; i < 6; i++ )
+                {
+                    const raw = kf[ ANIM_SRC_KEYS[ i ]! ];
 
-                if( kf.transform !== undefined ){ tf = sanitizeStyleValue( kf.transform ) }
-
-                if( kf.bg !== undefined ){ bg = sanitizeStyleValue( kf.bg ) }
-
-                if( kf.color !== undefined ){ col = sanitizeStyleValue( kf.color ) }
-
-                if( kf.filter !== undefined ){ flt = sanitizeStyleValue( kf.filter ) }
-
-                if( kf.shadow !== undefined ){ shd = sanitizeStyleValue( kf.shadow ) }
+                    if( raw !== undefined ){ styleVals[ i ] = sanitizeStyleValue( raw ) }
+                }
             }
 
             const coordOffset = boxCoordOffsets.get( targetId );
@@ -1963,7 +1929,7 @@ function createPlayerCore(
                 kw,
                 kh
             );
-            setAnimStyles( el, op, tf, bg, col, flt, shd );
+            setAnimStyles( el, styleVals );
 
             if( playing && typeof el.animate === 'function' )
             {
@@ -1972,7 +1938,7 @@ function createPlayerCore(
 
                 for( const anim of anims )
                 {
-                    const baseKey = `${anim.timestamp}:${anim.duration}:${anim.easing}:${anim.periodMs ?? 0}:${anim.phaseOffsetMs ?? 0}:${anim.alternate ? 1 : 0}:${anim.keyframes.map(( k ) => `${k.offset},${k.opacity ?? ''},${k.transform ?? ''},${k.bg ?? ''},${k.color ?? ''},${k.filter ?? ''},${k.shadow ?? ''}` ).join( ';' )}`;
+                    const baseKey = `${anim.timestamp}:${anim.duration}:${anim.easing}:${anim.periodMs ?? 0}:${anim.phaseOffsetMs ?? 0}:${+!!anim.alternate}:${anim.keyframes.map(( k ) => [ k.offset, ...ANIM_SRC_KEYS.map(( p ) => k[ p ] ?? '' ) ].join( ',' )).join( ';' )}`;
                     const dup     = keyCounts.get( baseKey ) ?? 0;
                     keyCounts.set( baseKey, dup + 1 );
                     const animKey = `${baseKey}#${dup}`;
@@ -1984,7 +1950,7 @@ function createPlayerCore(
 
                 if( handles )
                 {
-                    for( const [ key, handle ] of Array.from( handles ))
+                    for( const [ key, handle ] of toArr( handles ))
                     {
                         if( !activeKeys.has( key ))
                         {
@@ -2023,13 +1989,13 @@ function createPlayerCore(
         if( nextRingSignature !== lastFlawRingSignature )
         {
             lastFlawRingSignature = nextRingSignature;
-            flawRingsLayerEl.replaceChildren();
+            clrEl( flawRingsLayerEl );
 
             for( const flaw of state.activeFlaws )
             {
-                const ring = mkEl( 'div', { 'data-replay-flaw-ring' : flaw.priority });
+                const ring = mkDataDiv( 'flaw-ring', flaw.priority );
                 setBoxPos( ring, flaw.x, flaw.y );
-                flawRingsLayerEl.appendChild( ring );
+                addEl( flawRingsLayerEl, ring );
             }
         }
 
@@ -2038,22 +2004,22 @@ function createPlayerCore(
 
         if( !latestErr && !latestFlaw )
         {
-            errorBannerEl.style.display = 'none';
-            errorBannerEl.textContent   = '';
+            setDisp( errorBannerEl, false );
+            setTxt( errorBannerEl, '' );
         }
         else
         {
-            errorBannerEl.style.display = 'block';
+            setDisp( errorBannerEl, true );
 
             if( latestErr && ( !latestFlaw || latestErr.timestamp >= latestFlaw.timestamp ))
             {
-                errorBannerEl.className   = '';
-                errorBannerEl.textContent = `⚠ [${latestErr.source}] ${latestErr.message}`;
+                errorBannerEl.className = '';
+                setTxt( errorBannerEl, `⚠ [${latestErr.source}] ${latestErr.message}` );
             }
             else if( latestFlaw )
             {
-                errorBannerEl.className   = latestFlaw.priority === REPLAY_FLAW_PRIORITY.HIGH ? 't1' : 't2';
-                errorBannerEl.textContent = `⚡ ${latestFlaw.kind === REPLAY_FLAW_KIND.REPEATED_NON_CLICKABLE ? `${latestFlaw.clickCount}× click on ${latestFlaw.selector ?? 'element'}` : `Dead ${latestFlaw.selector ?? 'control'}`}`;
+                errorBannerEl.className = latestFlaw.priority === REPLAY_FLAW_PRIORITY.HIGH ? 't1' : 't2';
+                setTxt( errorBannerEl, `⚡ ${latestFlaw.kind === REPLAY_FLAW_KIND.REPEATED_NON_CLICKABLE ? `${latestFlaw.clickCount}× click on ${latestFlaw.selector ?? 'element'}` : `Dead ${latestFlaw.selector ?? 'control'}`}` );
             }
         }
 
@@ -2099,15 +2065,15 @@ function createPlayerCore(
             else if( ev.type === T_FLAW ){ callCb( onFlaw, ev ) }
             else if( forward && ev.type === T_CLICK )
             {
-                const ripple = mkEl( 'div', { 'data-replay-click-ripple' : '1' });
+                const ripple = mkDataDiv( 'click-ripple' );
                 setBoxPos( ripple, ev.x, ev.y );
-                viewportEl.appendChild( ripple );
+                addEl( viewportEl, ripple );
 
                 const raf = requestAnimationFrame(() =>
                 {
                     if( !destroyed && activeRipples.has( cleanup ))
                     {
-                        setAnimStyles( ripple, '0', 'scale(1.6)' );
+                        setAnimStyles( ripple, [ '0', 'scale(1.6)' ]);
                     }
                 });
                 const timer   = setTimeout(() => cleanup(), 400 );
@@ -2153,7 +2119,11 @@ function createPlayerCore(
         cancelAllWaapiHandles();
         clearClickRipples();
 
-        if( playing ){ lastFrameWall = nowMs() }
+        if( playing )
+        {
+            lastFrameWall = nowMs();
+            scheduleFrame();
+        }
 
         refreshView();
         emitTick();
@@ -2195,6 +2165,21 @@ function createPlayerCore(
                 ? ( fwd ? prevTime - 1 : prevTime + 1 )
                 : prevTime;
             includeStartEdge = false;
+
+            const wrapOrPause = ( canLoop: boolean, targetMs: number, exact = false ): boolean =>
+            {
+                if( !canLoop ){ pause(); return true }
+
+                const preWrapGen = playbackGen;
+                seek( targetMs );
+
+                if( stale( preWrapGen + 1 )){ scheduleFrame(); return true }
+
+                includeStartEdge = !exact || currentTimeMs === targetMs;
+                lastFrameWall    = nowMs();
+
+                return false;
+            };
 
             if( flawReel && flawWindows.length > 0 )
             {
@@ -2242,20 +2227,7 @@ function createPlayerCore(
 
                             if( stale()){ return scheduleFrame() }
 
-                            if( !loop || edgeFlawMs( false ) <= edgeFlawMs( true ))
-                            {
-                                pause();
-
-                                return;
-                            }
-
-                            const preWrapGen = playbackGen;
-                            seek( edgeFlawMs( fwd ));
-
-                            if( stale( preWrapGen + 1 )){ return scheduleFrame() }
-
-                            includeStartEdge = true;
-                            lastFrameWall    = nowMs();
+                            if( wrapOrPause( loop && edgeFlawMs( false ) > edgeFlawMs( true ), edgeFlawMs( fwd ))){ return }
                         }
                     }
                 }
@@ -2267,27 +2239,9 @@ function createPlayerCore(
 
                 if( stale()){ return scheduleFrame() }
 
-                if( fwd ? clampedNext >= durationMs : clampedNext <= 0 )
+                if(( fwd ? clampedNext >= durationMs : clampedNext <= 0 ) && wrapOrPause( loop && durationMs > 0, fwd ? 0 : durationMs, true ))
                 {
-                    if( !loop || durationMs <= 0 )
-                    {
-                        pause();
-
-                        return;
-                    }
-
-                    const preWrapGen = playbackGen;
-                    seek( fwd ? 0 : durationMs );
-
-                    if( destroyed || !playing || playbackGen !== preWrapGen + 1 )
-                    {
-                        scheduleFrame();
-
-                        return;
-                    }
-
-                    includeStartEdge = fwd ? currentTimeMs === 0 : currentTimeMs === durationMs;
-                    lastFrameWall    = nowMs();
+                    return;
                 }
             }
 
@@ -2365,7 +2319,7 @@ function createPlayerCore(
 
         ++playbackGen;
         flawReelTouched = true;
-        flawReel        = Boolean( enabled );
+        flawReel        = !!enabled;
 
         if( flawReel && flawWindows.length > 0 && !findContainingFlawWindow( currentTimeMs ))
         {
@@ -2412,8 +2366,6 @@ function createPlayerCore(
 
     const seekFromUserControl = ( ts: number ): void =>
     {
-        pause();
-
         if( flawReel && !findContainingFlawWindow( ts ))
         {
             flawReel        = false;
@@ -2527,7 +2479,7 @@ function createPlayerCore(
 
         if( timelinePinsHostEl )
         {
-            timelinePinsHostEl.replaceChildren();
+            clrEl( timelinePinsHostEl );
             const denom = max( 1, durationMs );
 
             for( const [ kind, tier, timestamp, title ] of pins )
@@ -2542,7 +2494,7 @@ function createPlayerCore(
                 marker.style.left   = `${clamp(( timestamp / denom ) * 100, 0, 100 )}%`;
                 marker.style.zIndex = String( tier );
                 setAttr( marker, 'data-pin-kind', kind );
-                timelinePinsHostEl.appendChild( marker );
+                addEl( timelinePinsHostEl, marker );
             }
         }
     };
@@ -2582,14 +2534,15 @@ function createPlayerCore(
 
         if( scopedSheetTail ){ lines.push( scopedSheetTail ) }
 
-        scopedStyleEl.textContent = lines.join( '\n' );
+        setTxt( scopedStyleEl, lines.join( '\n' ));
     };
 
     const rebuildScopedStyleSheet = (): void =>
     {
         const lines: string[] = [];
+        const hovAttr         = `[${ATTR_HOVER}="true"]`;
         const restRule        = ( sel: string ): string =>
-            `:where(${stageSel} ${sel}:not([data-hover-style-id][data-replay-hover="true"]))`;
+            `:where(${stageSel} ${sel}:not([data-hover-style-id]${hovAttr}))`;
         const pushRule        = ( sel: string, rec: VisualStyleRecord | undefined ): void =>
         {
             const decls = rec ? styleRecordToDeclarations( rec, assetBaseUrl, cssUrlOpts, scopedFontFamilies ) : '';
@@ -2641,7 +2594,7 @@ function createPlayerCore(
         {
             if( !sharedBaseIds.has( numId )){ pushRule( restRule( `[data-style-id="${numId}"]` ), record ) }
 
-            pushRule( `${stageSel} [data-hover-style-id="${numId}"][data-replay-hover="true"]`, getEffectiveStyle( numId ));
+            pushRule( `${stageSel} [data-hover-style-id="${numId}"]${hovAttr}`, getEffectiveStyle( numId ));
         }
 
         for( const entry of rootStyleTimeline )
@@ -2851,29 +2804,15 @@ function createPlayerCore(
 
         if(( tag === 'input' || tag === 'select' || tag === 'textarea' ) && !( isRange && isSpace )){ return }
 
-        if( isSpace && tag !== 'button' )
-        {
-            e.preventDefault();
+        const k = e.key;
 
-            if( playing ){ pause() }
-            else { play() }
-        }
-        else if( e.key === 'ArrowLeft' || e.key === 'ArrowRight' )
-        {
-            e.preventDefault();
-            const step = e.shiftKey ? 5000 : 1000;
-            seek( currentTimeMs + ( e.key === 'ArrowRight' ? step : -step ));
-        }
-        else if( low( e.key ) === 'f' )
-        {
-            e.preventDefault();
-            setFullscreen( !isFullscreen );
-        }
-        else if( e.key === 'Escape' && isFullscreen )
-        {
-            e.preventDefault();
-            setFullscreen( false );
-        }
+        if( isSpace && tag !== 'button' ){ playing ? pause() : play() }
+        else if( k === 'ArrowLeft' || k === 'ArrowRight' ){ seek( currentTimeMs + ( e.shiftKey ? 5000 : 1000 ) * ( k === 'ArrowRight' ? 1 : -1 )) }
+        else if( low( k ) === 'f' ){ setFullscreen( !isFullscreen ) }
+        else if( k === 'Escape' && isFullscreen ){ setFullscreen( false ) }
+        else { return }
+
+        e.preventDefault();
     };
 
     const destroy = (): void =>
@@ -2890,11 +2829,10 @@ function createPlayerCore(
         ++playbackGen;
 
         stopRaf();
-        cancelAllWaapiHandles();
-        clearClickRipples();
         mergedFontRules.clear();
         scopedFontFamilies.clear();
         syncHeadFonts();
+        clearStageBoxes();
 
         if( wasPlaying ){ callCb( onStateChange, false ) }
 
@@ -2905,14 +2843,13 @@ function createPlayerCore(
         resizeObserver?.disconnect();
         resizeObserver = null;
 
-        clearStageBoxes();
-        shadowRoot.replaceChildren();
+        clrEl( shadowRoot );
         hostEl.remove();
 
         if( didSetIgnore )
         {
-            if( prevIgnoreAttr === null ){ container.removeAttribute( 'data-replay-ignore' ) }
-            else { setAttr( container, 'data-replay-ignore', prevIgnoreAttr ) }
+            if( prevIgnoreAttr === null ){ container.removeAttribute( ATTR_IGNORE ) }
+            else { setAttr( container, ATTR_IGNORE, prevIgnoreAttr ) }
         }
     };
 
@@ -2996,7 +2933,7 @@ function createPlayerCore(
         {
             try
             {
-                applyResetFrames( parseSyncFrames( items ), Boolean( autoPlay ), initLoad );
+                applyResetFrames( parseSyncFrames( items ), !!autoPlay, initLoad );
                 readyPromise = Promise.resolve();
             }
             catch( err )
@@ -3019,7 +2956,7 @@ function createPlayerCore(
             pause();
         }
 
-        const p = enqueueBinaryOperation( items, epoch, true, Boolean( autoPlay ), initLoad );
+        const p = enqueueBinaryOperation( items, epoch, true, !!autoPlay, initLoad );
 
         if( !initLoad ){ return p }
     };
@@ -3058,7 +2995,7 @@ function createPlayerCore(
         return enqueueBinaryOperation( items, ingestEpoch, false, false, false );
     };
 
-    if( didSetIgnore ){ setAttr( container, 'data-replay-ignore', 'true' ) }
+    if( didSetIgnore ){ setAttr( container, ATTR_IGNORE, 'true' ) }
 
     const cursorSvg  = document.createElementNS( SVG_NS, 'svg' );
     const cursorPath = document.createElementNS( SVG_NS, 'path' );
@@ -3067,72 +3004,114 @@ function createPlayerCore(
     setAttr( cursorPath, 'fill', '#ef4444' );
     setAttr( cursorPath, 'stroke', '#fff' );
     setAttr( cursorPath, 'stroke-width', '2' );
-    cursorSvg.appendChild( cursorPath );
-    cursorEl.appendChild( cursorSvg );
+    addEl( cursorSvg, cursorPath );
+    addEl( cursorEl, cursorSvg );
 
     viewportEl.append( docCanvasEl, fixedCanvasEl, flawRingsLayerEl, cursorEl );
-    stageWrapEl.appendChild( viewportEl );
+    addEl( stageWrapEl, viewportEl );
     stageFrameEl.append( stageWrapEl, errorBannerEl );
     playerRootEl.append( scopedStyleEl, stageFrameEl );
 
     if( showControls )
     {
         const bar          = mkEl( 'footer' );
-        const timelineWrap = mkEl( 'div', { class : 'c5' });
+        const timelineWrap = mkDiv( 'c5' );
         scrubberEl         = mkEl( 'input', { type : 'range', min : '0', max : '1', value : '0', 'aria-label' : 'Seek timeline' });
-        scrubberEl.addEventListener( 'input', () => seekFromUserControl( Number( scrubberEl!.value )));
-        scrubberEl.addEventListener( 'change', () =>
+        onEv( scrubberEl, 'input', () => seekFromUserControl( Number( scrubberEl!.value )));
+        onEv( scrubberEl, 'change', () =>
         {
             const ts = Number( scrubberEl!.value );
 
             if( ts !== round( currentTimeMs ) || ( flawReel && !findContainingFlawWindow( ts ))){ seekFromUserControl( ts ) }
         });
 
-        timelinePinsHostEl = mkEl( 'div', { class : 'c1' });
-        timelineWrap.append( scrubberEl, timelinePinsHostEl );
+        timelinePinsHostEl = mkDiv( 'c1' );
+        const tooltipEl    = mkDataDiv( 'tooltip' );
+        const tipTimeEl    = mkEl( 'b' );
+        const tipTzEl      = tzList.length > 0 ? mkEl( 'span' ) : null;
+        setDisp( tooltipEl, false );
+        tooltipEl.append( tipTimeEl, ...( tipTzEl ? [ tipTzEl ] : [] ));
 
-        const bottomRow = mkEl( 'div', { class : 'c6 c7' });
-        const leftGroup = mkEl( 'div', { class : 'c6' });
-        playBtnEl       = mkBtn( '', () => ( playing ? pause() : play()), 'b1' );
-        timeLabelEl     = mkEl( 'span', { class : 'c8' });
-        prevFlawBtnEl   = mkBtn( '⏮ Prev', () =>
+        const updateTimelineTooltip = ( e: Event ): void =>
+        {
+            if( destroyed || !scrubberEl ){ return }
+
+            const rect    = scrubberEl.getBoundingClientRect();
+            const rw      = rect.width;
+            const ratio   = rw > 0 ? clamp((( e as MouseEvent ).clientX - rect.left ) / rw, 0, 1 ) : 0;
+            const hoverMs = ratio * durationMs;
+            const t       = round( hoverMs / 100 );
+            const s       = t / 10 | 0;
+            const m       = s / 60 | 0;
+            const h       = m / 60 | 0;
+            const p       = ( n: number ): string => `${n < 10 ? '0' : ''}${n}`;
+
+            setTxt( tipTimeEl, `${h ? `${p( h )}:` : ''}${p( m % 60 )}:${p( s % 60 )}.${t % 10}` );
+
+            if( tipTzEl && baseEpochMs !== null )
+            {
+                const d = new Date( baseEpochMs + hoverMs );
+                setTxt( tipTzEl, tzList.map(([ lbl, fmt ]) => lbl + fmt.format( d )).join( '\n' ));
+            }
+
+            setDisp( tooltipEl, true );
+
+            if( rw > 0 )
+            {
+                const hw = tooltipEl.offsetWidth / 2;
+                tooltipEl.style.left = `${hw > 0 ? clamp( ratio * rw, min( hw, rw / 2 ), max( hw, rw - hw )) : ratio * rw}px`;
+            }
+        };
+
+        const hideTimelineTooltip = (): void => setDisp( tooltipEl, false );
+
+        for( const p of [ 'pointer', 'mouse' ])
+        {
+            onEv( timelineWrap, `${p}move`, updateTimelineTooltip );
+            onEv( timelineWrap, `${p}leave`, hideTimelineTooltip );
+        }
+
+        timelineWrap.append( scrubberEl, timelinePinsHostEl, tooltipEl );
+
+        const bottomRow = mkDiv( 'c6 c7' );
+        const leftGroup = mkDiv( 'c6' );
+        const mkFlawBtn = ( label: string, fwd: boolean ): HTMLButtonElement => mkBtn( label, () =>
         {
             pause();
-            stepFlaw( false );
+            stepFlaw( fwd );
         });
-        flawReelBtnEl   = mkBtn( '', () => setFlawReel( !flawReel ), 'b2' );
-        nextFlawBtnEl   = mkBtn( 'Next ⏭', () =>
-        {
-            pause();
-            stepFlaw( true );
-        });
+        playBtnEl     = mkBtn( '', () => ( playing ? pause() : play()), 'b1' );
+        timeLabelEl   = mkEl( 'span', { class : 'c8' });
+        prevFlawBtnEl = mkFlawBtn( '⏮ Prev', false );
+        flawReelBtnEl = mkBtn( '', () => setFlawReel( !flawReel ), 'b2' );
+        nextFlawBtnEl = mkFlawBtn( 'Next ⏭', true );
         leftGroup.append( playBtnEl, timeLabelEl, prevFlawBtnEl, flawReelBtnEl, nextFlawBtnEl );
 
-        const rightGroup = mkEl( 'div', { class : 'c6' });
+        const rightGroup = mkDiv( 'c6' );
         scaleBtnEl       = mkBtn( '', () => setScaleMode( scaleMode === 'fit' ? 'actual' : 'fit' ));
         speedSelectEl    = mkEl( 'select', { 'aria-label' : 'Playback speed' });
 
         for( const rate of SPEED_OPTIONS )
         {
-            const opt       = mkEl( 'option', { value : String( rate ) });
-            opt.textContent = `${rate}x`;
+            const opt = mkEl( 'option', { value : String( rate ) });
+            setTxt( opt, `${rate}x` );
 
             if( rate === speed ){ opt.selected = true }
 
-            speedSelectEl.appendChild( opt );
+            addEl( speedSelectEl, opt );
         }
 
-        speedSelectEl.addEventListener( 'change', () => setSpeed( Number( speedSelectEl!.value )));
+        onEv( speedSelectEl, 'change', () => setSpeed( Number( speedSelectEl!.value )));
         fullscreenBtnEl = mkBtn( '', () => setFullscreen( !isFullscreen ), 'b3' );
 
         rightGroup.append( scaleBtnEl, speedSelectEl, fullscreenBtnEl );
         bottomRow.append( leftGroup, rightGroup );
         bar.append( timelineWrap, bottomRow );
-        playerRootEl.appendChild( bar );
+        addEl( playerRootEl, bar );
     }
 
-    shadowRoot.appendChild( playerRootEl );
-    container.appendChild( hostEl );
+    addEl( shadowRoot, playerRootEl );
+    addEl( container, hostEl );
 
     if( typeof ResizeObserver !== 'undefined' )
     {
@@ -3140,27 +3119,18 @@ function createPlayerCore(
         {
             if( destroyed ){ return }
 
-            const cr = entries[ 0 ]?.contentRect;
-
-            if( cr && cr.width > 0 && cr.height > 0 )
-            {
-                cachedFrameW = cr.width;
-                cachedFrameH = cr.height;
-            }
-            else
-            {
-                cachedFrameW = 0;
-                cachedFrameH = 0;
-            }
+            const cr     = entries[ 0 ]?.contentRect;
+            cachedFrameW = cr && cr.width > 0 && cr.height > 0 ? cr.width : 0;
+            cachedFrameH = cachedFrameW ? cr!.height : 0;
 
             updateScale();
         });
         resizeObserver.observe( stageFrameEl );
     }
 
-    playerRootEl.addEventListener( 'keydown', onPlayerKeyDown );
-    window.addEventListener( 'keydown', onKeyDown );
-    void runResetLoad( recording, Boolean( options.autoPlay ), true );
+    onEv( playerRootEl, 'keydown', onPlayerKeyDown as EventListener );
+    onEv( window, 'keydown', onKeyDown as EventListener );
+    void runResetLoad( recording, !!optAutoPlay, true );
 
     return [
         () => [ readyPromise, playing, isFullscreen, scaleMode, currentTimeMs, durationMs, speed, flawReel ],

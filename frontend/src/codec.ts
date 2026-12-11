@@ -26,7 +26,7 @@ export const STYLE_PROP_KEYS = /* @__PURE__ */ (
     'bg bgImage border borderColor borderTop borderRight borderBottom borderLeft radius shadow outline color '
     + 'font fontSize fontWeight fontFamily lineHeight textAlign letterSpacing textDecoration textTransform '
     + 'padding opacity overflow zIndex display alignItems justifyContent gap objectFit whiteSpace transform cursor '
-    + 'fontStyle textShadow textOverflow filter backdropFilter clipPath mixBlendMode backgroundSize backgroundPosition backgroundRepeat transformOrigin'
+    + 'fontStyle textShadow textOverflow filter backdropFilter clipPath mixBlendMode backgroundSize backgroundPosition backgroundRepeat transformOrigin bgClip'
 ).split( ' ' ) as ReadonlyArray<Exclude<keyof VisualStyleRecord, 'ext'>>;
 
 const BOX_BOOL_KEYS       = /* @__PURE__ */ 'interactive clip scrollable hidden disabled'.split( ' ' ) as ReadonlyArray<keyof VisualBox>;
@@ -867,10 +867,22 @@ export function decodeReplayFrame(
     decodeContext?: ReplayDecodeContext
 ): DecodedReplayFrame
 {
-    const frame       = parseReplayRecordingInput( input );
-    const validatedFn = validateFrameEnvelope( frame );
-    const baseStrings = decodeContext ? decodeContext.strings : [];
-    const baseStyles  = decodeContext ? decodeContext.styles : {};
+    const frame           = parseReplayRecordingInput( input );
+    const validatedFn     = validateFrameEnvelope( frame );
+    const existingStrings = decodeContext ? decodeContext.strings : [];
+    const isMidSessionDictReset = (
+        Boolean( decodeContext )
+        && existingStrings.length > 0
+        && validatedFn != null
+        && validatedFn > 1
+        && frame.sb === undefined
+        && frame.s !== undefined
+        && frame.e.length > 0
+        && isArr( frame.e[ 0 ])
+        && frame.e[ 0 ][ 0 ] === 0
+    );
+    const baseStrings = isMidSessionDictReset ? [] : existingStrings;
+    const baseStyles  = isMidSessionDictReset ? {} : ( decodeContext ? decodeContext.styles : {});
     const stringBase  = frame.sb !== undefined ? asInt( frame.sb, true ) : 0;
 
     if( stringBase > baseStrings.length ){ failDict( 'stringBase' ) }
@@ -1221,6 +1233,13 @@ export function decodeReplayFrame(
 
     if( decodeContext )
     {
+        if( isMidSessionDictReset )
+        {
+            decodeContext.strings.length = 0;
+            decodeContext.styles         = {};
+            decodeContext.rootStyle      = undefined;
+        }
+
         stagedStrings?.forEach(( s, i ) =>
         {
             decodeContext.strings[ stringBase + i ] = s;
@@ -1433,7 +1452,8 @@ export function ingestContiguousReplayFrame(
         for( let k = fn; k <= curFn; k++ ){ pending.delete( k ) }
     }
 
-    decodeContext.strings.push( ...workCtx.strings.slice( decodeContext.strings.length ));
+    decodeContext.strings.length = 0;
+    decodeContext.strings.push( ...workCtx.strings );
 
     decodeContext.styles                  = workCtx.styles;
     decodeContext.rootStyle               = workCtx.rootStyle;

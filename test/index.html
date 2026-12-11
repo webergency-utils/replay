@@ -677,12 +677,12 @@
 
             <label class="bar-field">
                 projectKey
-                <input id="cfg-project-key" class="bar-input" type="text" value="proj_test_local" style="width: 140px;" />
+                <input id="cfg-project-key" class="bar-input" type="text" value="ramp-web-sandbox" style="width: 140px;" />
             </label>
 
             <label class="bar-field">
                 endPoint
-                <input id="cfg-endpoint" class="bar-input" type="text" value="http://localhost:4000" style="width: 240px;" />
+                <input id="cfg-endpoint" class="bar-input" type="text" value="http://localhost:6091" style="width: 240px;" />
             </label>
 
             <label class="bar-field">
@@ -1468,7 +1468,9 @@
                 activePlayer = new ReplayPlayer(playerStageEl, binaryChunks, {
                     autoPlay: true,
                     controls: true,
-                    scaleMode: 'fit'
+                    scaleMode: 'fit',
+                    sessionStartedAt: session.startedAt,
+                    userTimeZone: session.browser?.timezone
                 });
 
                 await activePlayer.ready;

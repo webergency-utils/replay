@@ -128,7 +128,8 @@ function createFullPropStyle(): VisualStyleRecord
         backgroundSize     : 'cover',
         backgroundPosition : 'center center',
         backgroundRepeat   : 'no-repeat',
-        transformOrigin    : '0px 0px'
+        transformOrigin    : '0px 0px',
+        bgClip             : 'text'
     };
 }
 
@@ -191,7 +192,7 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
         vi.restoreAllMocks();
     });
 
-    describe( 'protocol v3 constants, lookahead budget defaults, 7 box string keys, and 44-property style table', () =>
+    describe( 'protocol v3 constants, lookahead budget defaults, 7 box string keys, and 45-property style table', () =>
     {
         it( 'appends filter and shadow keyframe keys (append-only) and round-trips them through the animation wire tuple without shifting legacy mask bits', () =>
         {
@@ -228,7 +229,7 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
             expect( anim.keyframes[ 0 ]!.filter ).toBe( 'blur(0px)' );
         });
 
-        it( 'exposes v3 protocol constants, budget defaults, 7 BOX_STR_KEYS, and all 44 VisualStyleRecord property keys', () =>
+        it( 'exposes v3 protocol constants, budget defaults, 7 BOX_STR_KEYS, and all 45 VisualStyleRecord property keys', () =>
         {
             // Arrange
             const fullStyle    = createFullPropStyle();
@@ -259,8 +260,38 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
                 'src',
                 'svg'
             ]);
-            expect( actualStyleKeys ).toHaveLength( 44 );
+            expect( actualStyleKeys ).toHaveLength( 45 );
             expect( actualStyleKeys ).toEqual( expectedKeys );
+            expect( actualStyleKeys[ 44 ]).toBe( 'bgClip' );
+        });
+
+        it( 'round-trips bgClip: text and transparent color at append-only style index 44 without shifting existing indices', () =>
+        {
+            // Arrange
+            const frame = createSampleDecodedFrame({
+                styles :
+                {
+                    1 : {
+                        bgImage : 'linear-gradient(90deg, #0ea5e9, #6366f1)',
+                        color   : 'transparent',
+                        bgClip  : 'text'
+                    }
+                }
+            });
+
+            // Act
+            const wire    = encodeReplayFrame( frame );
+            const decoded = decodeReplayFrame( wire );
+            const rawSy   = wire.sy?.[ 0 ];
+
+            // Assert
+            expect( rawSy ).toBeDefined();
+            expect( rawSy ).toContain( 44 );
+            expect( decoded.styles[ 1 ]).toEqual({
+                bgImage : 'linear-gradient(90deg, #0ea5e9, #6366f1)',
+                color   : 'transparent',
+                bgClip  : 'text'
+            });
         });
     });
 
@@ -2916,6 +2947,124 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
             expect( snap.boxes[ 1 ]?.interactive ).toBe( true );
             expect( snap.boxes[ 1 ]?.parentId ).toBe( 10 );
             expect( snap.boxes[ 1 ]?.text ).toBe( 'div#wrap' );
+        });
+
+        it( 'resets decodeContext dictionary cleanly on mid-session full-page-reload keyframe (fn > 1, sb === undefined, snapshot) while preserving explicit sb mismatch protection', () =>
+        {
+            // Arrange: Page 1 emits fn 1 + fn 2 using dict1
+            const dict1 = createSessionDictionaryState();
+            const p1Fn1 = encodeReplayFrame( createSampleDecodedFrame({
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-multipage',
+                frameNumber     : 1,
+                sessionOffsetMs : 0,
+                rootStyle       : { color : 'rgb(10, 20, 30)' },
+                styles          : { 1 : { bg : 'rgb(15, 23, 42)', color : 'rgb(255, 255, 255)' } },
+                events          : [
+                    {
+                        type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                        timestamp     : 0,
+                        viewportW     : 800,
+                        viewportH     : 600,
+                        scrollX       : 0,
+                        scrollY       : 0,
+                        background    : '#111111',
+                        totalDomNodes : 4,
+                        skippedNodes  : 0,
+                        boxes         : [ createBaseBox({ id : 1, styleId : 1, text : 'Page 1 Hero' }) ]
+                    }
+                ]
+            }), dict1 );
+
+            const p1Fn2 = encodeReplayFrame( createSampleDecodedFrame({
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-multipage',
+                frameNumber     : 2,
+                sessionOffsetMs : 1000,
+                styles          : { 1 : { bg : 'rgb(15, 23, 42)', color : 'rgb(255, 255, 255)' }, 2 : { bg : 'rgb(34, 197, 94)' } },
+                events          : [
+                    {
+                        type      : REPLAY_EVENT_TYPE.PATCH,
+                        timestamp : 200,
+                        upserts   : [ createBaseBox({ id : 2, styleId : 2, text : 'Page 1 Updated' }) ],
+                        moves     : [],
+                        removals  : []
+                    }
+                ]
+            }), dict1 );
+
+            // Page 2 starts a fresh ReplayRecorder with a brand-new dictionary (dict2) but continuous fn 3 + fn 4
+            const dict2 = createSessionDictionaryState();
+            const p2Fn3 = encodeReplayFrame( createSampleDecodedFrame({
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-multipage',
+                frameNumber     : 3,
+                sessionOffsetMs : 3000,
+                rootStyle       : { color : 'rgb(240, 240, 240)' },
+                styles          : { 1 : { bg : 'rgb(59, 130, 246)', color : 'rgb(255, 255, 255)' } },
+                events          : [
+                    {
+                        type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                        timestamp     : 0,
+                        viewportW     : 800,
+                        viewportH     : 600,
+                        scrollX       : 0,
+                        scrollY       : 0,
+                        background    : '#222222',
+                        totalDomNodes : 2,
+                        skippedNodes  : 0,
+                        boxes         : [ createBaseBox({ id : 10, styleId : 1, text : 'Page 2 Checkout' }) ]
+                    }
+                ]
+            }), dict2 );
+
+            const p2Fn4 = encodeReplayFrame( createSampleDecodedFrame({
+                mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                sessionId       : 'sess-multipage',
+                frameNumber     : 4,
+                sessionOffsetMs : 4000,
+                styles          : { 1 : { bg : 'rgb(59, 130, 246)', color : 'rgb(255, 255, 255)' }, 2 : { bg : 'rgb(239, 68, 68)' } },
+                events          : [
+                    {
+                        type      : REPLAY_EVENT_TYPE.PATCH,
+                        timestamp : 150,
+                        upserts   : [ createBaseBox({ id : 11, styleId : 2, text : 'Page 2 Receipt' }) ],
+                        moves     : [],
+                        removals  : []
+                    }
+                ]
+            }), dict2 );
+
+            // Act: ingest all 4 frames through ingestContiguousReplayFrame on one shared decodeContext
+            const ctx = createReplayDecodeContext();
+            const d1  = ingestContiguousReplayFrame( p1Fn1, ctx );
+            const d2  = ingestContiguousReplayFrame( p1Fn2, ctx );
+            const d3  = ingestContiguousReplayFrame( p2Fn3, ctx );
+            const d4  = ingestContiguousReplayFrame( p2Fn4, ctx );
+
+            // Explicit sb: 0 corruption on a snapshot frame MUST still throw
+            const explicitZeroSb: ReplayRecording = { ...p2Fn3, fn : 5, sb : 0 };
+
+            // Assert
+            expect( p2Fn3.sb ).toBeUndefined();
+            expect( p2Fn4.sb ).toBeGreaterThan( 0 );
+            expect( d1 ).toHaveLength( 1 );
+            expect( d2 ).toHaveLength( 1 );
+            expect( d3 ).toHaveLength( 1 );
+            expect( d4 ).toHaveLength( 1 );
+
+            const snap1  = d1[ 0 ]!.events[ 0 ] as ReplaySnapshotEvent;
+            const snap2  = d3[ 0 ]!.events[ 0 ] as ReplaySnapshotEvent;
+            const patch2 = d4[ 0 ]!.events[ 0 ] as ReplayPatchEvent;
+
+            expect( snap1.boxes[ 0 ]?.text ).toBe( 'Page 1 Hero' );
+            expect( snap2.background ).toBe( '#222222' );
+            expect( snap2.boxes[ 0 ]?.text ).toBe( 'Page 2 Checkout' );
+            expect( d3[ 0 ]!.styles[ 1 ]?.bg ).toBe( 'rgb(59, 130, 246)' );
+            expect( d3[ 0 ]!.rootStyle?.color ).toBe( 'rgb(240, 240, 240)' );
+            expect( patch2.upserts[ 0 ]?.text ).toBe( 'Page 2 Receipt' );
+            expect( d4[ 0 ]!.styles[ 2 ]?.bg ).toBe( 'rgb(239, 68, 68)' );
+            expect(() => decodeReplayFrame( explicitZeroSb, ctx )).toThrow( /stringBase/i );
         });
     });
 });

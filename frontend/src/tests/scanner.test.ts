@@ -3059,5 +3059,83 @@ describe( 'scanner module (v3 VisualBox, Incremental Dirty Slices, Micro-Checkpo
                 .toBe( 'rotate(360deg)' );
             expect( readCombinedTransform( null )).toBe( 'none' );
         });
+
+        it( 'captures bgClip: text with transparent color, inline flex <svg> icons without breaking ml-auto badges, <svg> currentColor, and fractional single-line text width safety', () =>
+        {
+            // Arrange
+            document.body.innerHTML = `
+                <div id="rf-root">
+                    <span id="grad-text" style="background-image: linear-gradient(90deg, #2563eb, #9333ea); color: rgba(0, 0, 0, 0);">82%</span>
+                    <a id="nav-item" style="display: flex; align-items: center; gap: 8px; color: rgb(15, 23, 42);">
+                        <svg id="nav-icon" style="display: block;" viewBox="0 0 16 16"><path d="M1 1L15 15" stroke="currentColor"></path></svg>
+                        Submissions
+                        <span id="nav-badge" style="display: inline-flex; margin-left: auto; background-color: rgb(224, 231, 255); color: rgb(55, 48, 163);">New</span>
+                    </a>
+                    <div id="icon-tile" style="background-color: rgb(37, 99, 235); color: rgb(255, 255, 255);">
+                        <svg id="white-icon" viewBox="0 0 24 24"><path d="M2 2L22 22" stroke="currentColor" fill="none"></path></svg>
+                    </div>
+                    <span id="just-now" style="font-size: 12px; line-height: 16px; color: rgb(100, 116, 139);">Just now</span>
+                </div>
+            `;
+
+            const root      = byId( 'rf-root' );
+            const gradText  = byId( 'grad-text' );
+            const navItem   = byId( 'nav-item' );
+            const navIcon   = byId( 'nav-icon' );
+            const navBadge  = byId( 'nav-badge' );
+            const iconTile  = byId( 'icon-tile' );
+            const whiteIcon = byId( 'white-icon' );
+            const justNow   = byId( 'just-now' );
+
+            mockElementLayout( root, { left : 0, top : 0, width : 800, height : 400 });
+            mockElementLayout( gradText, { left : 10, top : 10, width : 64, height : 36 });
+            mockElementLayout( navItem, { left : 10, top : 60, width : 220, height : 32 });
+            mockElementLayout( navIcon, { left : 18, top : 68, width : 16, height : 16 });
+            mockElementLayout( navBadge, { left : 180, top : 66, width : 36, height : 20 });
+            mockElementLayout( iconTile, { left : 10, top : 110, width : 40, height : 40 });
+            mockElementLayout( whiteIcon, { left : 20, top : 120, width : 20, height : 20 });
+            mockElementLayout( justNow, { left : 10, top : 170, width : 47.34, height : 16 });
+
+            const origGetStyle = window.getComputedStyle;
+            vi.spyOn( window, 'getComputedStyle' ).mockImplementation(( el, pseudo ) =>
+            {
+                const base = origGetStyle.call( window, el, pseudo );
+
+                if( el === gradText )
+                {
+                    return new Proxy( base, {
+                        get : ( t, p ) => p === 'webkitBackgroundClip' ? 'text' : Reflect.get( t, p )
+                    });
+                }
+
+                return base;
+            });
+
+            // Act
+            const styleRegistry = new StyleRegistry();
+            const scanned       = scanViewport( root, { styleRegistry });
+            const styles        = styleRegistry.exportStyles();
+            const gradBox       = findBoxForElement( scanned.boxes, scanned.elementById, gradText )!;
+            const navBox        = findBoxForElement( scanned.boxes, scanned.elementById, navItem )!;
+            const navIconBox    = findBoxForElement( scanned.boxes, scanned.elementById, navIcon )!;
+            const navBadgeBox   = findBoxForElement( scanned.boxes, scanned.elementById, navBadge )!;
+            const whiteIconBox  = findBoxForElement( scanned.boxes, scanned.elementById, whiteIcon )!;
+            const justNowBox    = findBoxForElement( scanned.boxes, scanned.elementById, justNow )!;
+
+            const gradStyle      = resolveEffectiveStyleRecord( gradBox.styleId, styles );
+            const whiteIconStyle = resolveEffectiveStyleRecord( whiteIconBox.styleId, styles );
+
+            // Assert
+            expect( gradStyle.bgClip ).toBe( 'text' );
+            expect( gradStyle.color ).toBe( 'rgba(0, 0, 0, 0)' );
+
+            expect( navIconBox.inline ).toBe( true );
+            expect( navBox.text ).toBe( '\uFFFC Submissions' );
+            expect( navBadgeBox.inline ).toBeUndefined();
+
+            expect( whiteIconStyle.color ).toBe( 'rgb(255, 255, 255)' );
+
+            expect( justNowBox.w ).toBeGreaterThanOrEqual( 48 );
+        });
     });
 });

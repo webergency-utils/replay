@@ -27,13 +27,14 @@ import
 import type { VisualBox, VisualStyleRecord } from './types';
 
 const { round, max, min, abs, ceil, floor, hypot, cos, sin, PI }                    = Math;
+const low  = ( s: string ): string => s.toLowerCase();
 const { entries : objEntries, keys : objKeys, assign : objAssign, fromEntries }     = Object;
 const fromIter                                                                      = Array.from;
 const csvSet               = ( s: string ): Set<string> => new Set<string>( s.split( ',' ));
 const SCROLLABLE_OVERFLOW  = /* @__PURE__ */ csvSet( 'scroll,auto,overlay' );
-const NON_VISIBLE_OVERFLOW = /* @__PURE__ */ csvSet( 'hidden,clip,scroll,auto,overlay' );
+const NON_VISIBLE_OVERFLOW = /* @__PURE__ */ new Set([ 'hidden', 'clip', ...SCROLLABLE_OVERFLOW ]);
 const MEDIA_LEAF_TAGS      = /* @__PURE__ */ csvSet( 'svg,img,canvas,video,iframe' );
-const SCAN_LEAF_TAGS       = /* @__PURE__ */ csvSet( 'svg,img,canvas,video,iframe,select' );
+const SCAN_LEAF_TAGS       = /* @__PURE__ */ new Set([ ...MEDIA_LEAF_TAGS, 'select' ]);
 const FORM_VALUE_TAGS      = /* @__PURE__ */ csvSet( 'input,textarea,select' );
 const ACTION_INPUT_TYPES   = /* @__PURE__ */ csvSet( 'submit,button,reset,image' );
 const SVG_PAINT_SHAPES     = /* @__PURE__ */ csvSet( 'path,circle,ellipse,rect,line,polygon,polyline,text,tspan' );
@@ -253,7 +254,7 @@ type SliceCaches
 type NonExtStyleKey
     = Exclude<keyof VisualStyleRecord, 'ext'>;
 
-function memo<K extends object, V>( map: Map<K, V> | WeakMap<K, V>, key: K, fn: () => V ): V
+function memo<K, V>( map: { has( k: K ): boolean, get( k: K ): V | undefined, set( k: K, v: V ): unknown }, key: K, fn: () => V ): V
 {
     if( map.has( key )){ return map.get( key ) as V }
 
@@ -265,7 +266,7 @@ function memo<K extends object, V>( map: Map<K, V> | WeakMap<K, V>, key: K, fn: 
 
 function tagOf( el: Element ): string
 {
-    return el.tagName.toLowerCase();
+    return low( el.tagName );
 }
 
 function readComputed( el: Element | null | undefined ): CSSStyleDeclaration | null
@@ -450,22 +451,19 @@ function resolveBaseHref( baseHref?: string | null ): string | null
     return baseHref ?? ( typeof document !== 'undefined' ? document.baseURI : null );
 }
 
-function ruleListHasPseudo( rules: CSSRuleList, depth = 0 ): boolean
+function walkCssRules( rules: CSSRuleList, maxDepth: number, onRule: ( rule: CSSStyleRule ) => boolean, depth = 0 ): boolean
 {
     for( const rule of fromIter( rules ))
     {
-        const sel = ( rule as CSSStyleRule ).selectorText;
-
-        if( sel )
+        if(( rule as CSSStyleRule ).selectorText )
         {
-            // Resets like `*, ::before, ::after { box-sizing }` match pseudo selectors but generate nothing without content
-            if( PSEUDO_SELECTOR_RE.test( sel ) && parsePseudoContent(( rule as CSSStyleRule ).style?.content )[ 0 ]){ return true }
+            if( onRule( rule as CSSStyleRule )){ return true }
         }
-        else if( depth < 8 )
+        else if( depth < maxDepth )
         {
             const nested = ( rule as CSSGroupingRule ).cssRules ?? ( rule as CSSImportRule ).styleSheet?.cssRules;
 
-            if( nested && ruleListHasPseudo( nested, depth + 1 )){ return true }
+            if( nested && walkCssRules( nested, maxDepth, onRule, depth + 1 )){ return true }
         }
     }
 
@@ -481,14 +479,14 @@ function sheetHasPseudo( sheet: CSSStyleSheet ): boolean
 
         if( cached && cached[ 0 ] === rules.length ){ return cached[ 1 ] }
 
-        const has = ruleListHasPseudo( rules );
+        // Resets like `*, ::before, ::after { box-sizing }` match pseudo selectors but generate nothing without content
+        const has = walkCssRules( rules, 8, ( r ) => PSEUDO_SELECTOR_RE.test( r.selectorText ) && parsePseudoContent( r.style?.content )[ 0 ]);
         PSEUDO_RULE_CACHE.set( sheet, [ rules.length, has ]);
 
         return has;
     }
     catch
     {
-        // Cross-origin stylesheets are opaque, assume they may generate pseudo-elements
         return true;
     }
 }
@@ -560,11 +558,7 @@ function getElementRect(
     const style = ( element as HTMLElement ).style;
     const px    = ( val?: string ): number =>
     {
-        const trimmed = val?.trim() ?? '';
-
-        if( !trimmed || trimmed === '0' ){ return 0 }
-
-        const m = /^([+-]?(?:\d+\.?\d*|\.\d+))px$/i.exec( trimmed );
+        const m = /^([+-]?(?:\d+\.?\d*|\.\d+))px$/i.exec( val?.trim() ?? '' );
 
         return m ? parseFloat( m[ 1 ]! ) : 0;
     };
@@ -637,22 +631,18 @@ function readCombinedTransform( computed: CSSStyleDeclaration | null | undefined
     const sc  = readStyleProp( computed, 'scale', 'scale' );
     const tf  = ( computed.transform || '' ).trim();
 
-    if( !isNonNone( tr ) && !isNonNone( rot ) && !isNonNone( sc ))
-    {
-        return tf || 'none';
-    }
+    if( !isNonNone( tr ) && !isNonNone( rot ) && !isNonNone( sc )){ return tf || 'none' }
 
     const parts: string[] = [];
-
-    if( isNonNone( tr ))
+    const fn3 = ( raw: string, one: string, two: string, three: string ): void =>
     {
-        const t = tr.split( /\s+/ );
-        parts.push(
-            t.length === 1
-                ? `translateX(${t[ 0 ]})`
-                : ( t.length === 2 ? `translate(${t[ 0 ]}, ${t[ 1 ]})` : `translate3d(${t[ 0 ]}, ${t[ 1 ]}, ${t[ 2 ]})` )
-        );
-    }
+        if( !isNonNone( raw )){ return }
+
+        const a = raw.split( /\s+/ );
+        parts.push( a.length === 1 ? `${one}(${a[ 0 ]})` : a.length === 2 ? `${two}(${a[ 0 ]}, ${a[ 1 ]})` : `${three}(${a[ 0 ]}, ${a[ 1 ]}, ${a[ 2 ]})` );
+    };
+
+    fn3( tr, 'translateX', 'translate', 'translate3d' );
 
     if( isNonNone( rot ))
     {
@@ -660,21 +650,13 @@ function readCombinedTransform( computed: CSSStyleDeclaration | null | undefined
         parts.push(
             r.length === 1
                 ? `rotate(${r[ 0 ]})`
-                : ( r.length === 2 && /^[xyz]$/i.test( r[ 0 ]! )
+                : r.length === 2 && /^[xyz]$/i.test( r[ 0 ]! )
                     ? `rotate${r[ 0 ]!.toUpperCase()}(${r[ 1 ]})`
-                    : ( r.length >= 4 ? `rotate3d(${r[ 0 ]}, ${r[ 1 ]}, ${r[ 2 ]}, ${r[ 3 ]})` : `rotate(${rot})` ))
+                    : r.length >= 4 ? `rotate3d(${r.slice( 0, 4 ).join( ', ' )})` : `rotate(${rot})`
         );
     }
 
-    if( isNonNone( sc ))
-    {
-        const s = sc.split( /\s+/ );
-        parts.push(
-            s.length === 1
-                ? `scale(${s[ 0 ]})`
-                : ( s.length === 2 ? `scale(${s[ 0 ]}, ${s[ 1 ]})` : `scale3d(${s[ 0 ]}, ${s[ 1 ]}, ${s[ 2 ]})` )
-        );
-    }
+    fn3( sc, 'scale', 'scale', 'scale3d' );
 
     if( isNonNone( tf )){ parts.push( tf ) }
 
@@ -683,27 +665,15 @@ function readCombinedTransform( computed: CSSStyleDeclaration | null | undefined
 
 function createsFixedContainingBlock( ancStyle: CSSStyleDeclaration ): boolean
 {
-    if(
-        isNonNone( readCombinedTransform( ancStyle )) ||
-        isNonNone( readStyleProp( ancStyle, 'filter', 'filter' )) ||
-        isNonNone( readStyleProp( ancStyle, 'backdropFilter', 'backdrop-filter' ) || ancStyle.getPropertyValue?.( '-webkit-backdrop-filter' )) ||
-        isNonNone( readStyleProp( ancStyle, 'perspective', 'perspective' ))
-    )
-    {
-        return true;
-    }
+    const prop = ( c: string, k = c ): string => readStyleProp( ancStyle, c, k );
 
-    const contain = readStyleProp( ancStyle, 'contain', 'contain' );
-
-    if( contain && /\b(?:paint|layout|strict|content)\b/i.test( contain )){ return true }
-
-    const containerType = readStyleProp( ancStyle, 'containerType', 'container-type' );
-
-    if( containerType && /\b(?:size|inline-size)\b/i.test( containerType )){ return true }
-
-    const willChange = readStyleProp( ancStyle, 'willChange', 'will-change' );
-
-    return Boolean( willChange && /\b(?:transform|translate|rotate|scale|filter|backdrop-filter|perspective)\b/i.test( willChange ));
+    return isNonNone( readCombinedTransform( ancStyle ))
+        || isNonNone( prop( 'filter' ))
+        || isNonNone( prop( 'backdropFilter', 'backdrop-filter' ) || ancStyle.getPropertyValue?.( '-webkit-backdrop-filter' ))
+        || isNonNone( prop( 'perspective' ))
+        || /\b(?:paint|layout|strict|content)\b/i.test( prop( 'contain' ))
+        || /\b(?:size|inline-size)\b/i.test( prop( 'containerType', 'container-type' ))
+        || /\b(?:transform|translate|rotate|scale|filter|backdrop-filter|perspective)\b/i.test( prop( 'willChange', 'will-change' ));
 }
 
 function establishesPositionedContainingBlock( computed: CSSStyleDeclaration ): boolean
@@ -893,10 +863,11 @@ function isInlineFlowChild(
     getStyle?: ( el: Element ) => CSSStyleDeclaration | null
 ): boolean
 {
+    const read   = getStyle ?? readComputed;
     const parent = element.parentElement;
     const style  = parent && !isNonDirectTextTag( tagOf( parent )) && hasDirectNonWhitespaceText( parent )
         && !isIgnoredNode( element, opts?.ignoreSelector ) && !isFoldedInlineChild( element, opts, getStyle )
-        ? ( getStyle ?? readComputed )( element )
+        ? read( element )
         : null;
 
     if( !style ){ return false }
@@ -906,9 +877,17 @@ function isInlineFlowChild(
     const disp = style.display;
     const tag  = tagOf( element );
 
-    return !( pos && pos !== 'static' && pos !== 'relative' )
-        && !( flt && flt !== 'none' )
-        && ( disp ? disp.startsWith( 'inline' ) : ( INLINE_PHRASING_TAGS.has( tag ) || DEFAULT_INLINE_TAGS.has( tag )))
+    if(( pos && pos !== 'static' && pos !== 'relative' ) || ( flt && flt !== 'none' )){ return false }
+
+    const pStyle = read( parent! );
+    const isFlex = /flex$/.test( pStyle?.display ?? '' );
+    const bigM   = ( m: string ): boolean => m === 'auto' || parseFloat( m ) > 16;
+
+    if( isFlex && (( pStyle?.flexDirection ?? '' ).startsWith( 'column' ) || bigM( style.marginLeft ) || bigM( style.marginRight ))){ return false }
+
+    const inlineTag = INLINE_PHRASING_TAGS.has( tag ) || DEFAULT_INLINE_TAGS.has( tag );
+
+    return ( disp ? ( disp.startsWith( 'inline' ) || ( isFlex && inlineTag )) : inlineTag )
         && shouldRetainElement( element, style, opts, getStyle );
 }
 
@@ -1140,7 +1119,16 @@ function extractVisualStyle(
         }
     }
 
+    if( tag === 'svg' && computed.color ){ record.color = computed.color }
+
     if( tag === 'img' ){ setProp( 'objectFit', computed.objectFit, 'fill' ) }
+
+    if(( computed.backgroundClip || ( computed as unknown as Record<string, string> ).webkitBackgroundClip ) === 'text' )
+    {
+        record.bgClip = 'text';
+
+        if( computed.color && isTransparentColor( computed.color )){ record.color = computed.color }
+    }
 
     setProp(
         'backdropFilter',
@@ -1220,17 +1208,12 @@ function shouldMaskElement( element: Element, options?: MaskCheckOptions ): bool
     if( isEverPw( options )){ return true }
 
     const tag = tagOf( element );
+    const ac  = element.getAttribute( 'autocomplete' ) || ( element as HTMLInputElement ).autocomplete;
 
-    if( tag === 'input' && ( readInputType( element ) === 'password' || ( element as HTMLInputElement ).type === 'password' ))
-    {
-        if( options?.nodeId !== undefined ){ options.everPasswordNodeIds?.add( options.nodeId ) }
-
-        return true;
-    }
-
-    const ac = element.getAttribute( 'autocomplete' ) || ( element as HTMLInputElement ).autocomplete;
-
-    if( ac && ac.trim().toLowerCase().split( /\s+/ ).some(( tok ) => SENSITIVE_AUTOCOMPLETE_TOKENS.has( tok )))
+    if(
+        ( tag === 'input' && ( readInputType( element ) === 'password' || ( element as HTMLInputElement ).type === 'password' )) ||
+        ( ac && low( ac.trim()).split( /\s+/ ).some(( tok ) => SENSITIVE_AUTOCOMPLETE_TOKENS.has( tok )))
+    )
     {
         if( options?.nodeId !== undefined ){ options.everPasswordNodeIds?.add( options.nodeId ) }
 
@@ -1239,23 +1222,17 @@ function shouldMaskElement( element: Element, options?: MaskCheckOptions ): bool
 
     if(
         options?.maskAllInputs && !isActionControl( element, tag ) && (
-            FORM_VALUE_TAGS.has( tag ) ||
-            tag === 'option' ||
-            tag === 'optgroup' ||
+            FORM_VALUE_TAGS.has( tag ) || tag === 'option' || tag === 'optgroup' ||
             ( element as HTMLElement ).isContentEditable === true ||
             element.ownerDocument?.designMode === 'on' ||
-            safeClosest( element, 'select' ) !== null ||
-            safeClosest( element, '[contenteditable]:not([contenteditable="false"])' ) !== null
+            safeClosest( element, 'select,[contenteditable]:not([contenteditable="false"])' ) !== null
         )
     )
     {
         return true;
     }
 
-    return Boolean(
-        safeClosest( element, '[data-replay-mask]' ) ||
-        safeClosest( element, options?.maskSelector ?? '' )
-    );
+    return Boolean( safeClosest( element, '[data-replay-mask]' ) || safeClosest( element, options?.maskSelector ?? '' ));
 }
 
 function skipQuoted( input: string, idx: number ): number
@@ -1263,6 +1240,57 @@ function skipQuoted( input: string, idx: number ): number
     for( const q = input[ idx++ ]; idx < input.length && input[ idx ] !== q; idx += input[ idx ] === '\\' ? 2 : 1 ){}
 
     return idx + 1;
+}
+
+function replaceCssFnCalls(
+    input: string,
+    re: RegExp,
+    replace: ( raw: string, inner: string, comma: number, closed: boolean ) => string
+): string
+{
+    let out = '';
+
+    for( let i = 0; i < input.length; )
+    {
+        const ch = input[ i ]!;
+
+        if( ch === '"' || ch === '\'' )
+        {
+            const end = skipQuoted( input, i );
+            out += input.slice( i, end );
+            i    = end;
+            continue;
+        }
+
+        const m = !( i && /[\w-]/.test( input[ i - 1 ]! )) ? re.exec( input.slice( i )) : null;
+
+        if( !m )
+        {
+            out += ch;
+            i++;
+            continue;
+        }
+
+        let j        = i + m[ 0 ].length;
+        const open   = j;
+        let depth    = 1;
+        let commaIdx = -1;
+
+        for( ; j < input.length && depth; j++ )
+        {
+            const c = input[ j ]!;
+
+            if( c === '"' || c === '\'' ){ j = skipQuoted( input, j ) - 1 }
+            else if( c === '(' ){ depth++ }
+            else if( c === ')' ){ depth-- }
+            else if( c === ',' && depth === 1 && commaIdx < 0 ){ commaIdx = j }
+        }
+
+        out += replace( input.slice( i, j ), input.slice( open, j - 1 ), commaIdx < 0 ? -1 : commaIdx - open, !depth );
+        i    = j;
+    }
+
+    return out;
 }
 
 function resolveCssVarTokens(
@@ -1273,108 +1301,20 @@ function resolveCssVarTokens(
 {
     if( depth > 8 || !/var\s*\(/i.test( input )){ return input }
 
-    let out = '';
-
-    for( let i = 0; i < input.length; )
+    return replaceCssFnCalls( input, /^var\s*\(/i, ( raw, inner, comma, closed ) =>
     {
-        const ch = input[ i ]!;
+        const prop   = closed ? ( comma < 0 ? inner : inner.slice( 0, comma )).trim() : '';
+        const target = prop.startsWith( '--' )
+            ? ( lookupVar( prop ) || ( comma < 0 ? undefined : inner.slice( comma + 1 ).trim()))
+            : undefined;
 
-        if( ch === '"' || ch === '\'' )
-        {
-            const endIdx = skipQuoted( input, i );
-            out += input.slice( i, endIdx );
-            i    = endIdx;
-        }
-        else
-        {
-            const varMatch = i && /[\w-]/.test( input[ i - 1 ]! ) ? null : /^var\s*\(/i.exec( input.slice( i ));
-
-            if( !varMatch )
-            {
-                out += ch;
-                i++;
-            }
-            else
-            {
-                let j        = i + varMatch[ 0 ].length;
-                const open   = j;
-                let depthCnt = 1;
-                let commaIdx = -1;
-
-                for( ; j < input.length && depthCnt; j++ )
-                {
-                    const jc = input[ j ]!;
-
-                    if( jc === '"' || jc === '\'' ){ j = skipQuoted( input, j ) - 1 }
-                    else if( jc === '(' ){ depthCnt++ }
-                    else if( jc === ')' ){ depthCnt-- }
-                    else if( jc === ',' && depthCnt === 1 && commaIdx < 0 ){ commaIdx = j }
-                }
-
-                const prop   = !depthCnt ? input.slice( open, commaIdx < 0 ? j - 1 : commaIdx ).trim() : '';
-                const target = prop.startsWith( '--' )
-                    ? ( lookupVar( prop ) || ( commaIdx < 0 ? undefined : input.slice( commaIdx + 1, j - 1 ).trim()))
-                    : undefined;
-                out += target !== undefined ? resolveCssVarTokens( target, lookupVar, depth + 1 ) : input.slice( i, j );
-                i    = j;
-            }
-        }
-    }
-
-    return out;
+        return target !== undefined ? resolveCssVarTokens( target, lookupVar, depth + 1 ) : raw;
+    });
 }
 
 function stripCssUrlTokens( cssText: string ): string
 {
-    let out = '';
-
-    for( let i = 0; i < cssText.length; )
-    {
-        const ch = cssText[ i ]!;
-
-        if( ch === '"' || ch === '\'' )
-        {
-            const endIdx = skipQuoted( cssText, i );
-            out += cssText.slice( i, endIdx );
-            i    = endIdx;
-
-            continue;
-        }
-
-        const fnMatch = !( i && /[\w-]/.test( cssText[ i - 1 ]! ))
-            ? /^(?:url|(?:-webkit-)?image-set)\s*\(/i.exec( cssText.slice( i ))
-            : null;
-
-        if( !fnMatch )
-        {
-            out += ch;
-            i++;
-
-            continue;
-        }
-
-        let j     = i + fnMatch[ 0 ].length;
-        let depth = 1;
-
-        while( j < cssText.length && depth > 0 )
-        {
-            const c = cssText[ j ]!;
-
-            if( c === '"' || c === '\'' ){ j = skipQuoted( cssText, j ) }
-            else
-            {
-                if( c === '(' ){ depth++ }
-                else if( c === ')' ){ depth-- }
-
-                j++;
-            }
-        }
-
-        out += 'none';
-        i    = j;
-    }
-
-    return out;
+    return replaceCssFnCalls( cssText, /^(?:url|(?:-webkit-)?image-set)\s*\(/i, () => 'none' );
 }
 
 export function serializeSanitizedSvg(
@@ -1419,36 +1359,33 @@ export function serializeSanitizedSvg(
 
             const val = readPaint( liveEl, prop );
 
-            if( !val || ( prop === 'fill' && /^(?:rgb\(0,\s*0,\s*0\)|#000(?:000)?|black)$/i.test( val ))){ continue }
-
-            if( prop === 'stroke' && val === 'none' ){ continue }
+            if( !val || ( prop === 'fill' && /^(?:rgb\(0,\s*0,\s*0\)|#000(?:000)?|black)$/i.test( val )) || ( prop === 'stroke' && val === 'none' )){ continue }
 
             if( /url\(/i.test( val ) && ( elMasked || !/^url\(\s*['"]?#/i.test( val ))){ continue }
 
             cloneEl.setAttribute( prop, val );
 
-            if( prop !== 'stroke' ){ continue }
-
-            for( const [ detail, def ] of SVG_STROKE_DETAIL )
+            if( prop === 'stroke' )
             {
-                const dval = readPaint( liveEl, detail );
+                for( const [ detail, def ] of SVG_STROKE_DETAIL )
+                {
+                    const dval = readPaint( liveEl, detail );
 
-                if( dval && dval !== def && !cloneEl.hasAttribute( detail )){ cloneEl.setAttribute( detail, dval ) }
+                    if( dval && dval !== def && !cloneEl.hasAttribute( detail )){ cloneEl.setAttribute( detail, dval ) }
+                }
             }
         }
     };
 
     const sanitizeNode = ( liveEl: Element, cloneEl: Element, elMasked: boolean, painted = false ): void =>
     {
-        const selfPainted = painted ||
-            cloneEl.hasAttribute( 'fill' ) ||
-            cloneEl.hasAttribute( 'stroke' ) ||
+        const selfPainted = painted || cloneEl.hasAttribute( 'fill' ) || cloneEl.hasAttribute( 'stroke' ) ||
             /(?:^|[;\s])(?:fill|stroke)\s*:/i.test( cloneEl.getAttribute( 'style' ) ?? '' );
 
         if( !selfPainted && SVG_PAINT_SHAPES.has( tagOf( cloneEl ))){ bakePaint( liveEl, cloneEl, elMasked ) }
 
         const animAttrTarget = /^(?:animate|set|animatemotion|animatetransform)$/i.test( tagOf( cloneEl ))
-            ? ( cloneEl.getAttribute( 'attributeName' ) ?? '' ).trim().toLowerCase()
+            ? low(( cloneEl.getAttribute( 'attributeName' ) ?? '' ).trim())
             : '';
 
         if( animAttrTarget && ( animAttrTarget.startsWith( 'on' ) || SVG_URL_ATTRS.has( animAttrTarget )))
@@ -1460,33 +1397,23 @@ export function serializeSanitizedSvg(
 
         for( const { name, value } of fromIter( cloneEl.attributes ))
         {
-            const low = name.toLowerCase();
-            let val   = /var\s*\(/i.test( value )
-                ? resolveCssVarTokens( value, ( prop ) => lookupVar( liveEl, prop ))
-                : value;
-
+            const lc         = low( name );
+            let val          = /var\s*\(/i.test( value ) ? resolveCssVarTokens( value, ( prop ) => lookupVar( liveEl, prop )) : value;
             const compactVal = val.replace( /[\u0000-\u0020\s]+/g, '' );
 
             if(
-                low.startsWith( 'on' ) ||
-                ( elMasked && ( low === 'id' || low === 'class' || low.startsWith( 'data-' ) || MASKED_URL_ATTRS.has( low ))) ||
-                (
-                    SVG_URL_ATTRS.has( low ) &&
-                    /^(?:javascript:|vbscript:|data:(?!image\/(?:png|jpeg|gif|webp);base64,))/i.test( compactVal )
-                ) ||
-                (
-                    SVG_PAINT_URL_ATTRS.has( low ) &&
-                    /url\(/i.test( compactVal ) &&
-                    ( elMasked || !/^url\(['"]?#/i.test( compactVal ))
-                )
+                lc.startsWith( 'on' ) ||
+                ( elMasked && ( lc === 'id' || lc === 'class' || lc.startsWith( 'data-' ) || MASKED_URL_ATTRS.has( lc ))) ||
+                ( SVG_URL_ATTRS.has( lc ) && /^(?:javascript:|vbscript:|data:(?!image\/(?:png|jpeg|gif|webp);base64,))/i.test( compactVal )) ||
+                ( SVG_PAINT_URL_ATTRS.has( lc ) && /url\(/i.test( compactVal ) && ( elMasked || !/^url\(['"]?#/i.test( compactVal )))
             )
             {
                 cloneEl.removeAttribute( name );
             }
             else
             {
-                if( elMasked && MASKED_TEXT_ATTRS.has( low )){ val = maskText( val ) }
-                else if( low === 'style' ){ val = elMasked ? stripCssUrlTokens( val ) : rewriteCssUrls( val ) }
+                if( elMasked && MASKED_TEXT_ATTRS.has( lc )){ val = maskText( val ) }
+                else if( lc === 'style' ){ val = elMasked ? stripCssUrlTokens( val ) : rewriteCssUrls( val ) }
 
                 if( val !== value ){ cloneEl.setAttribute( name, val ) }
             }
@@ -1842,67 +1769,42 @@ const FIXED_RULE_READ_CAP = 32;
 // Class and id rules that set position:fixed (or position:absolute when probing static clips). Bare tags are skipped so a gallery of plain divs is not style-read.
 function fixedPositionSelectors( includeAbsolute = false ): string[]
 {
-    if( typeof document === 'undefined' ){ return [] }
-
     const out: string[] = [];
-    const visit = ( rules: CSSRuleList, depth: number ): void =>
-    {
-        if( depth > 6 || out.length >= FIXED_SELECTOR_CAP ){ return }
-
-        for( const rule of fromIter( rules ))
-        {
-            if( out.length >= FIXED_SELECTOR_CAP ){ return }
-
-            const style = ( rule as CSSStyleRule ).style;
-            const sel   = ( rule as CSSStyleRule ).selectorText;
-            const pos   = style ? ( style.position || style.getPropertyValue?.( 'position' )) : '';
-
-            if( sel && ( pos === 'fixed' || ( includeAbsolute && pos === 'absolute' )) && /[.#[]/.test( sel ))
-            {
-                out.push( sel );
-            }
-            else if( !sel && depth < 6 )
-            {
-                const nested = ( rule as CSSGroupingRule ).cssRules ?? ( rule as CSSImportRule ).styleSheet?.cssRules;
-
-                if( nested ){ visit( nested, depth + 1 ) }
-            }
-        }
-    };
-
-    let sheets: StyleSheetList;
 
     try
     {
-        sheets = document.styleSheets;
-    }
-    catch
-    {
-        return out;
-    }
-
-    for( const sheet of fromIter( sheets ))
-    {
-        if( out.length >= FIXED_SELECTOR_CAP ){ break }
-
-        try
+        for( const sheet of fromIter( document.styleSheets ))
         {
-            const rules = ( sheet as CSSStyleSheet ).cssRules;
+            if( out.length >= FIXED_SELECTOR_CAP ){ break }
 
-            if( rules ){ visit( rules, 0 ) }
-        }
-        catch
-        {
-            // Cross-origin stylesheets throw on cssRules
+            try
+            {
+                const rules = ( sheet as CSSStyleSheet ).cssRules;
+
+                if( rules )
+                {
+                    walkCssRules( rules, 6, ({ style, selectorText : sel }) =>
+                    {
+                        const pos = style ? ( style.position || style.getPropertyValue?.( 'position' )) : '';
+
+                        if(( pos === 'fixed' || ( includeAbsolute && pos === 'absolute' )) && /[.#[]/.test( sel ))
+                        {
+                            out.push( sel );
+                        }
+
+                        return out.length >= FIXED_SELECTOR_CAP;
+                    });
+                }
+            }
+            catch{}
         }
     }
+    catch{}
 
     return out;
 }
 
 // overflow does not clip viewport-fixed descendants, so they stay on screen while a clipping ancestor is offscreen or collapsed
-// Breadth stays at 64 so an offscreen gallery is not style-read in full. The first-child chain still
-// descends, an inline position:fixed is visited wherever it sits, and a class or id rule is matched without reading the gallery.
 function probeRootFixed(
     rootEl: Element,
     ignoreSelector: string | undefined,
@@ -1911,8 +1813,8 @@ function probeRootFixed(
     includeAbsolute = false
 ): void
 {
-    const seen       = new Set<Element>();
-    let reads        = 0;
+    const seen = new Set<Element>();
+    let reads  = 0;
     const escapesClip = ( ch: Element, st: CSSStyleDeclaration ): boolean =>
     {
         if( isTrueRootFixed( ch, st, getStyle )){ return true }
@@ -1940,9 +1842,9 @@ function probeRootFixed(
 
             if( siblings >= 64 || ( reads >= 64 && siblings > 0 )){ break }
 
-            siblings += 1;
-            reads    += 1;
-            const st  = getStyle( ch );
+            siblings++;
+            reads++;
+            const st = getStyle( ch );
 
             if( !st || st.display === 'none' ){ continue }
 
@@ -1965,30 +1867,18 @@ function probeRootFixed(
         {
             if( isIgnoredNode( ch, ignoreSelector )){ continue }
 
-            const inlineStyle = 'style' in ch ? ( ch as HTMLElement ).style : null;
+            const inlineStyle = ( ch as HTMLElement ).style;
 
             if( inlineStyle?.display === 'none' ){ continue }
 
             const inline      = inlineStyle?.position ?? '';
             const isInlineEsc = inline === 'fixed' || ( includeAbsolute && inline === 'absolute' );
-            let byRule        = false;
-
-            if( !isInlineEsc && hinted < FIXED_RULE_READ_CAP && !seen.has( ch ) && selectors.length > 0 )
-            {
-                for( const sel of selectors )
-                {
-                    if( safeMatches( ch, sel ))
-                    {
-                        byRule = true;
-
-                        break;
-                    }
-                }
-            }
+            const byRule      = !isInlineEsc && hinted < FIXED_RULE_READ_CAP && !seen.has( ch )
+                && selectors.some(( sel ) => safeMatches( ch, sel ));
 
             if(( isInlineEsc || byRule ) && !seen.has( ch ))
             {
-                if( byRule ){ hinted += 1 }
+                if( byRule ){ hinted++ }
 
                 const st = getStyle( ch );
 
@@ -2052,7 +1942,8 @@ function makePopulatedBox(
     options: ScanViewportOptions,
     getNodeId: (( node: Node ) => number ) | undefined,
     env: ScanEnv,
-    fixedOverride?: boolean
+    fixedOverride?: boolean,
+    rawWidth?: number
 ): [ VisualBox, boolean ]
 {
     const tag            = tagOf( element );
@@ -2096,7 +1987,19 @@ function makePopulatedBox(
 
     if( elScrollT ){ box.scrollTop = elScrollT }
 
-    if( directText ){ box.text = maybeMask( directText ) }
+    if( directText )
+    {
+        box.text = maybeMask( directText );
+
+        if(
+            !box.inline && !element.firstElementChild && !directText.includes( '\n' ) &&
+            !computed.whiteSpace?.startsWith( 'pre' ) && rawWidth && ( rawWidth % 1 ) > 1e-3 &&
+            box.h <= ( parseFloat( computed.lineHeight ) || ( parseFloat( computed.fontSize ) || 16 ) * 1.2 ) * 1.45
+        )
+        {
+            box.w++;
+        }
+    }
 
     if( FORM_VALUE_TAGS.has( tag ))
     {
@@ -2135,55 +2038,33 @@ function makePopulatedBox(
             {
                 const imgEl   = element as HTMLImageElement;
                 const inlined = options.inlineSmallAssets && imgEl.complete && imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0
-                    ? captureCanvasPngDataUrl(
-                        objAssign( document.createElement( 'canvas' ), {
-                            width  : imgEl.naturalWidth,
-                            height : imgEl.naturalHeight
-                        }),
-                        env[ 5 ],
-                        imgEl
-                    )
+                    ? captureCanvasPngDataUrl( objAssign( document.createElement( 'canvas' ), { width : imgEl.naturalWidth, height : imgEl.naturalHeight }), env[ 5 ], imgEl )
                     : undefined;
+                const pic     = imgEl.parentElement;
+                const srcEl   = pic && tagOf( pic ) === 'picture' ? fromIter( pic.children ).find(( c ) => tagOf( c ) === 'source' && c.hasAttribute( 'srcset' )) : undefined;
+                const raw     = imgEl.currentSrc || imgEl.getAttribute( 'src' ) || imgEl.src || (( srcEl?.getAttribute( 'srcset' ) || imgEl.getAttribute( 'srcset' ))?.split( ',' )[ 0 ]?.trim().split( /\s+/ )[ 0 ] ?? '' );
+                const final   = inlined ?? ( raw ? resolveAssetUrl( raw, resolveBaseHref( options.baseHref )) : '' );
 
-                const pic   = imgEl.parentElement;
-                const srcEl = pic && tagOf( pic ) === 'picture'
-                    ? fromIter( pic.children ).find(( c ) => tagOf( c ) === 'source' && c.hasAttribute( 'srcset' ))
-                    : undefined;
-                const srcset = srcEl?.getAttribute( 'srcset' ) || imgEl.getAttribute( 'srcset' );
-                const raw    = imgEl.currentSrc ||
-                    imgEl.getAttribute( 'src' ) ||
-                    imgEl.src ||
-                    ( srcset?.split( ',' )[ 0 ]?.trim().split( /\s+/ )[ 0 ] ?? '' );
-                const finalSrc = inlined ?? ( raw ? resolveAssetUrl( raw, resolveBaseHref( options.baseHref )) : '' );
-
-                if( finalSrc ){ box.src = finalSrc }
+                if( final ){ box.src = final }
             }
             else if( tag === 'canvas' && options.captureCanvas )
             {
-                const canvasEl = element as HTMLCanvasElement;
-                const byId     = options.canvasDataUrlByNodeId;
-                const lastAt   = options.canvasLastCaptureByNodeId?.get( id );
-                let url        : string | undefined;
+                const cEl    = element as HTMLCanvasElement;
+                const byId   = options.canvasDataUrlByNodeId;
+                const lastAt = options.canvasLastCaptureByNodeId?.get( id );
+                let url      : string | undefined;
 
                 if( lastAt !== undefined && env[ 7 ] - lastAt < env[ 6 ])
                 {
-                    url = byId?.get( id ) ?? DEFAULT_CANVAS_DATA_CACHE.get( canvasEl );
+                    url = byId?.get( id ) ?? DEFAULT_CANVAS_DATA_CACHE.get( cEl );
                 }
                 else
                 {
                     options.canvasLastCaptureByNodeId?.set( id, env[ 7 ]);
-                    url = captureCanvasPngDataUrl( canvasEl, env[ 5 ]);
+                    url = captureCanvasPngDataUrl( cEl, env[ 5 ]);
 
-                    if( url )
-                    {
-                        byId?.set( id, url );
-                        DEFAULT_CANVAS_DATA_CACHE.set( canvasEl, url );
-                    }
-                    else
-                    {
-                        byId?.delete( id );
-                        DEFAULT_CANVAS_DATA_CACHE.delete( canvasEl );
-                    }
+                    if( url ){ byId?.set( id, url ); DEFAULT_CANVAS_DATA_CACHE.set( cEl, url ) }
+                    else { byId?.delete( id ); DEFAULT_CANVAS_DATA_CACHE.delete( cEl ) }
                 }
 
                 if( url ){ box.src = url }
@@ -2247,17 +2128,19 @@ function readPseudoBoxes(
 
     if( SCAN_LEAF_TAGS.has( tag ) || FORM_VALUE_TAGS.has( tag ) || tag === 'br' ){ return out }
 
-    const len     = ( v: string | undefined ): number => parseLengthOrPercent( v, 0, 0 );
-    const hostBL  = parseBorderPixels( hostComputed.borderLeftWidth, hostComputed.borderLeft, hostComputed.border );
-    const hostBR  = parseBorderPixels( hostComputed.borderRightWidth, hostComputed.borderRight, hostComputed.border );
-    const hostBT  = parseBorderPixels( hostComputed.borderTopWidth, hostComputed.borderTop, hostComputed.border );
-    const hostBB  = parseBorderPixels( hostComputed.borderBottomWidth, hostComputed.borderBottom, hostComputed.border );
-    const hostPL  = len( hostComputed.paddingLeft );
-    const hostPR  = len( hostComputed.paddingRight );
-    const hostPT  = len( hostComputed.paddingTop );
-    const hostPB  = len( hostComputed.paddingBottom );
-    const areaW   = max( 0, hostBox.w - hostBL - hostBR );
-    const areaH   = max( 0, hostBox.h - hostBT - hostBB );
+    const isNan = Number.isNaN;
+    const len   = ( v: string | undefined ): number => parseLengthOrPercent( v, 0, 0 );
+    const sides = ( cs: CSSStyleDeclaration, p: string ): [ number, number, number, number ] =>
+        BORDER_SIDE_NAMES.map(( s ) => len(( cs as unknown as Record<string, string> )[ p + s ])) as [ number, number, number, number ];
+    const bpx   = ( cs: CSSStyleDeclaration, s: string ): number =>
+    {
+        const r = cs as unknown as Record<string, string>;
+
+        return parseBorderPixels( r[ `border${s}Width` ]!, r[ `border${s}` ]!, cs.border );
+    };
+    const [ hostPT, hostPR, hostPB, hostPL ] = sides( hostComputed, 'padding' );
+    const areaW  = max( 0, hostBox.w - bpx( hostComputed, 'Left' ) - bpx( hostComputed, 'Right' ));
+    const areaH  = max( 0, hostBox.h - bpx( hostComputed, 'Top' ) - bpx( hostComputed, 'Bottom' ));
 
     for( const which of PSEUDO_KINDS )
     {
@@ -2277,74 +2160,33 @@ function readPseudoBoxes(
         const fontSize  = parseFloat( pc.fontSize ) || 16;
         const lineH     = parseFloat( pc.lineHeight ) || fontSize * 1.2;
         const lines     = text.split( '\n' );
-        const padL      = len( pc.paddingLeft );
-        const padR      = len( pc.paddingRight );
-        const padT      = len( pc.paddingTop );
-        const padB      = len( pc.paddingBottom );
-        const extraW    = padL + padR + parseBorderPixels( pc.borderLeftWidth, pc.borderLeft, pc.border )
-            + parseBorderPixels( pc.borderRightWidth, pc.borderRight, pc.border );
-        const extraH    = padT + padB + parseBorderPixels( pc.borderTopWidth, pc.borderTop, pc.border )
-            + parseBorderPixels( pc.borderBottomWidth, pc.borderBottom, pc.border );
-        const mL        = len( pc.marginLeft );
-        const mR        = len( pc.marginRight );
-        const mT        = len( pc.marginTop );
-        const mB        = len( pc.marginBottom );
+        const [ pT, pR, pB, pL ] = sides( pc, 'padding' );
+        const [ mT, mR, mB, mL ] = sides( pc, 'margin' );
+        const extraW    = pL + pR + bpx( pc, 'Left' ) + bpx( pc, 'Right' );
+        const extraH    = pT + pB + bpx( pc, 'Top' ) + bpx( pc, 'Bottom' );
         const abs       = pc.position === 'absolute' || pc.position === 'fixed';
         const block     = abs || PSEUDO_BLOCK_DISPLAY.has( pc.display );
-        const rawW      = parseLengthOrPercent( pc.width, areaW, NaN );
-        const rawH      = parseLengthOrPercent( pc.height, areaH, NaN );
-        let w           = rawW;
-        let h           = rawH;
+        let w           = parseLengthOrPercent( pc.width, areaW, NaN );
+        let h           = parseLengthOrPercent( pc.height, areaH, NaN );
 
-        if( Number.isNaN( w ))
-        {
-            w = hasText ? max( ...lines.map(( l ) => l.length )) * fontSize * 0.55 + extraW : ( block && !abs ? max( 0, areaW - mL - mR ) : extraW );
-        }
-        else if( !borderBox ){ w += extraW }
-
-        if( Number.isNaN( h ))
-        {
-            h = hasText ? lines.length * lineH + extraH : extraH;
-        }
-        else if( !borderBox ){ h += extraH }
-
-        w = max( 0, w );
-        h = max( 0, h );
+        w = max( 0, isNan( w ) ? ( hasText ? max( ...lines.map(( l ) => l.length )) * fontSize * 0.55 + extraW : ( block && !abs ? max( 0, areaW - mL - mR ) : extraW )) : ( borderBox ? w : w + extraW ));
+        h = max( 0, isNan( h ) ? ( hasText ? lines.length * lineH + extraH : extraH ) : ( borderBox ? h : h + extraH ));
 
         if( !( w > 0 && h > 0 ) || !( hasText || hasVisualSurface( pc ) || hasUrl )){ continue }
 
-        const left   = parseLengthOrPercent( pc.left, areaW, NaN );
-        const right  = parseLengthOrPercent( pc.right, areaW, NaN );
-        const top    = parseLengthOrPercent( pc.top, areaH, NaN );
-        const bottom = parseLengthOrPercent( pc.bottom, areaH, NaN );
-        let x        : number;
-        let y        : number;
-
-        if( which === 'marker' )
-        {
-            x = -w;
-            y = hostPT + mT;
-        }
-        else if( abs )
-        {
-            x = !Number.isNaN( left ) ? left + mL : ( !Number.isNaN( right ) ? areaW - right - mR - w : hostPL + mL );
-            y = !Number.isNaN( top ) ? top + mT : ( !Number.isNaN( bottom ) ? areaH - bottom - mB - h : hostPT + mT );
-        }
-        else if( which === 'after' && block )
-        {
-            x = hostPL + mL;
-            y = max( hostPT, areaH - hostPB - h - mB );
-        }
-        else if( which === 'after' )
-        {
-            x = max( hostPL + mL, areaW - hostPR - w - mR );
-            y = hostPT + mT;
-        }
-        else
-        {
-            x = hostPL + mL;
-            y = hostPT + mT;
-        }
+        const [ top, right, bottom, left ] = BORDER_SIDE_NAMES.map(( s, i ) =>
+            parseLengthOrPercent(( pc as unknown as Record<string, string> )[ low( s ) ], i & 1 ? areaW : areaH, NaN )
+        ) as [ number, number, number, number ];
+        const x      = which === 'marker'
+            ? -w
+            : abs
+                ? ( !isNan( left ) ? left + mL : !isNan( right ) ? areaW - right - mR - w : hostPL + mL )
+                : ( which === 'after' && !block ? max( hostPL + mL, areaW - hostPR - w - mR ) : hostPL + mL );
+        const y      = which === 'marker'
+            ? hostPT + mT
+            : abs
+                ? ( !isNan( top ) ? top + mT : !isNan( bottom ) ? areaH - bottom - mB - h : hostPT + mT )
+                : ( which === 'after' && block ? max( hostPT, areaH - hostPB - h - mB ) : hostPT + mT );
 
         const box: VisualBox =
         {
@@ -2472,46 +2314,29 @@ export function projectUntransformedBoxGeometry(
 
     const projected: VisualBox = { ...fallback, id : 0, tag : '', w : untf.width, h : untf.height, styleId : 0, order : 0 };
 
-    if( refBox.parentId !== undefined )
+    let parentCtx: RetainedParentTuple | null = null;
+
+    if( refBox.parentId !== undefined && parentElement )
     {
-        if( parentElement )
+        let ancSx = 1;
+        let ancSy = 1;
+
+        for( let anc = parentElement.parentElement; anc && anc !== parentElement.ownerDocument.body; anc = anc.parentElement )
         {
-            let ancSx = 1;
-            let ancSy = 1;
-
-            for( let anc = parentElement.parentElement; anc && anc !== parentElement.ownerDocument.body; anc = anc.parentElement )
-            {
-                const [ a, b, c, d ] = parseTransformMatrix( readCombinedTransform( getStyle( anc )), 0, 0 );
-                ancSx               *= hypot( a, b ) || 1;
-                ancSy               *= hypot( c, d ) || 1;
-            }
-
-            const pComp     = getStyle( parentElement );
-            const pDomRect  = parentElement.getBoundingClientRect();
-            const parentCtx = buildParentContextFromMetrics(
-                refBox.parentId,
-                parentElement,
-                pComp,
-                pDomRect,
-                toUntf( parentElement, pComp, pDomRect ),
-                ancSx,
-                ancSy
-            );
-            applyProjectedBoxCoords( projected, element, computed, untf, parentCtx, [ 0, 0, 0, 0, 0, 0, 0, 0, getStyle, false, 0, new Map() ]);
+            const [ a, b, c, d ] = parseTransformMatrix( readCombinedTransform( getStyle( anc )), 0, 0 );
+            ancSx               *= hypot( a, b ) || 1;
+            ancSy               *= hypot( c, d ) || 1;
         }
+
+        const pComp    = getStyle( parentElement );
+        const pDomRect = parentElement.getBoundingClientRect();
+        parentCtx      = buildParentContextFromMetrics( refBox.parentId, parentElement, pComp, pDomRect, toUntf( parentElement, pComp, pDomRect ), ancSx, ancSy );
     }
-    else
+
+    if( refBox.parentId === undefined || parentCtx )
     {
-        const sc = !refBox.fixed && hasBcr ? readWindowScroll() : { scrollX : 0, scrollY : 0 };
-        applyProjectedBoxCoords(
-            projected,
-            element,
-            computed,
-            untf,
-            null,
-            [ 0, 0, sc.scrollX, sc.scrollY, 0, 0, 0, 0, getStyle, false, 0, new Map() ],
-            Boolean( refBox.fixed )
-        );
+        const sc = refBox.parentId === undefined && !refBox.fixed && hasBcr ? readWindowScroll() : { scrollX : 0, scrollY : 0 };
+        applyProjectedBoxCoords( projected, element, computed, untf, parentCtx, [ 0, 0, sc.scrollX, sc.scrollY, 0, 0, 0, 0, getStyle, false, 0, new Map() ], refBox.parentId === undefined ? Boolean( refBox.fixed ) : undefined );
     }
 
     return { x : projected.x, y : projected.y, w : projected.w, h : projected.h };
@@ -2628,15 +2453,7 @@ export function createIncrementalScanContext(
 
         unlinkParent( id, prevKey );
         parentById.set( id, nextParentId );
-        let nextSet = retainedChildIdsByParentId.get( nextParentId );
-
-        if( !nextSet )
-        {
-            nextSet = new Set<number>();
-            retainedChildIdsByParentId.set( nextParentId, nextSet );
-        }
-
-        nextSet.add( id );
+        memo( retainedChildIdsByParentId, nextParentId, () => new Set<number>()).add( id );
     };
 
     objAssign( boxById, {
@@ -2719,21 +2536,18 @@ export function createIncrementalScanContext(
         getNodeId                  : ( node: Node ): number =>
         {
             const el = node.nodeType === 1 ? ( node as Element ) : null;
-            let id   = el ? context.idByElement.get( el ) : undefined;
+            let id   = el ? idByElement.get( el ) : undefined;
 
             if( id === undefined )
             {
-                const rawGetId = context.options.getNodeId;
+                const rawGetId = options.getNodeId;
                 id             = rawGetId ? rawGetId( node ) : context.nextLocalId++;
 
-                while( !rawGetId && ( context.elementById.has( id ) || context.boxById.has( id )))
-                {
-                    id = context.nextLocalId++;
-                }
+                while( !rawGetId && ( elementById.has( id ) || boxById.has( id ))){ id = context.nextLocalId++ }
 
                 if( el )
                 {
-                    context.idByElement.set( el, id );
+                    idByElement.set( el, id );
                     context.nextLocalId = max( context.nextLocalId, id + 1 );
                 }
             }
@@ -3068,14 +2882,9 @@ function sweepSubtreeBoxes( subtreeRoot: Element, context: IncrementalScanContex
         if( fEl && subtreeRoot.contains( fEl )){ removeSubtreeById( fid ) }
     }
 
-    for( const el of hiddenSubtreeElements )
+    for( const set of [ hiddenSubtreeElements, pendingExpandElements ])
     {
-        if( subtreeRoot.contains( el )){ hiddenSubtreeElements.delete( el ) }
-    }
-
-    for( const el of pendingExpandElements )
-    {
-        if( subtreeRoot.contains( el )){ pendingExpandElements.delete( el ) }
+        for( const el of set ){ if( subtreeRoot.contains( el )){ set.delete( el ) } }
     }
 
     const unboxed = ( elementById as TrackedElementMap ).u;
@@ -3498,7 +3307,9 @@ function evaluateIncrementalElement(
         parentCtx,
         options,
         getNodeId,
-        env
+        env,
+        undefined,
+        domRect.width
     );
 
     if( existingBox?.hoverStyleId !== undefined ){ box.hoverStyleId = existingBox.hoverStyleId }
@@ -3553,43 +3364,25 @@ export function eachRunningTransitionKeyframes(
     }
 }
 
-const HOVER_BOX_FOUR_GROUPS: ReadonlyArray<readonly [ string, readonly [ string, string, string, string ] ]> =
+const HOVER_SHORTHANDS: ReadonlyArray<readonly [ string, readonly string[], string ]> =
 [
-    [ 'borderRadius', [ 'borderTopLeftRadius', 'borderTopRightRadius', 'borderBottomRightRadius', 'borderBottomLeftRadius' ] ],
-    [ 'padding', [ 'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft' ] ]
+    [ 'borderRadius', [ 'TopLeft', 'TopRight', 'BottomRight', 'BottomLeft' ].map(( s ) => `border${s}Radius` ), '0px' ],
+    [ 'padding', BORDER_SIDE_NAMES.map(( s ) => `padding${s}` ), '0px' ],
+    [ 'backgroundPosition', [ 'backgroundPositionX', 'backgroundPositionY' ], '0%' ]
 ];
 
 function synthesizeHoverShorthands( computed: CSSStyleDeclaration, overrides: Record<string, unknown> ): void
 {
     const base = computed as unknown as Record<string, string | undefined>;
-    const pick = ( k: string ): string =>
-    {
-        const ov = overrides[ k ];
+    const str  = ( v: unknown ): string => ( typeof v === 'string' && v ? v : '' );
 
-        return typeof ov === 'string' && ov ? ov : ( base[ k ] ?? '0px' );
-    };
-
-    for( const [ shorthand, keys ] of HOVER_BOX_FOUR_GROUPS )
+    for( const [ shorthand, keys, def ] of HOVER_SHORTHANDS )
     {
-        if( typeof overrides[ shorthand ] !== 'string' && keys.some(( k ) => typeof overrides[ k ] === 'string' && Boolean( overrides[ k ])))
+        if( typeof overrides[ shorthand ] !== 'string' && keys.some(( k ) => typeof overrides[ k ] === 'string' && ( keys.length === 2 || Boolean( overrides[ k ]))))
         {
-            const vals            = keys.map( pick );
-            overrides[ shorthand ] = vals.every(( v ) => v === vals[ 0 ]) ? vals[ 0 ]! : vals.join( ' ' );
+            const vals = keys.map(( k ) => str( overrides[ k ]) || base[ k ] || def );
+            overrides[ shorthand ] = keys.length > 2 && vals.every(( v ) => v === vals[ 0 ]) ? vals[ 0 ]! : vals.join( ' ' );
         }
-    }
-
-    if(
-        typeof overrides.backgroundPosition !== 'string' &&
-        ( typeof overrides.backgroundPositionX === 'string' || typeof overrides.backgroundPositionY === 'string' )
-    )
-    {
-        const px = typeof overrides.backgroundPositionX === 'string' && overrides.backgroundPositionX
-            ? overrides.backgroundPositionX
-            : ( base.backgroundPositionX || '0%' );
-        const py = typeof overrides.backgroundPositionY === 'string' && overrides.backgroundPositionY
-            ? overrides.backgroundPositionY
-            : ( base.backgroundPositionY || '0%' );
-        overrides.backgroundPosition = `${px} ${py}`;
     }
 }
 
@@ -3748,9 +3541,7 @@ export function scanMicroCheckpoint(
             queuedProcessed++;
             processedInCall.add( el );
             evaluateIncrementalElement(
-                el,
-                context,
-                caches,
+                el, context, caches,
                 ( child ) =>
                 {
                     if( !queued.has( child ))
@@ -3759,26 +3550,13 @@ export function scanMicroCheckpoint(
                         queued.add( child );
                     }
                 },
-                () =>
-                {
-                    if( processedNodes >= maxNodes ){ return false }
-
-                    processedNodes++;
-
-                    return true;
-                },
+                () => processedNodes < maxNodes ? Boolean( ++processedNodes ) : false,
                 ( child ) =>
                 {
                     overflowSet.add( child );
 
-                    if( !queued.has( child ) || processedInCall.has( child ))
-                    {
-                        deferredExtraCount++;
-                    }
-                    else
-                    {
-                        parentOfQueued.delete( child );
-                    }
+                    if( !queued.has( child ) || processedInCall.has( child )){ deferredExtraCount++ }
+                    else { parentOfQueued.delete( child ) }
                 }
             );
         }
@@ -3786,15 +3564,9 @@ export function scanMicroCheckpoint(
         {
             const parentEl = parentOfQueued.get( el );
 
-            if( parentEl )
-            {
-                pendingExpandElements.add( parentEl );
-                overflowSet.add( parentEl );
-            }
-            else
-            {
-                overflowSet.add( el );
-            }
+            if( parentEl ){ pendingExpandElements.add( parentEl ) }
+
+            overflowSet.add( parentEl ?? el );
         }
     }
 
@@ -3831,32 +3603,10 @@ export function scanDirtySlice(
         processedInCall.add( el );
         processedNodes++;
         evaluateIncrementalElement(
-            el,
-            context,
-            caches,
-            ( child ) =>
-            {
-                if( !processedInCall.has( child )){ dirtyQueue.add( child ) }
-            },
-            () =>
-            {
-                if( budgetExhausted ){ return false }
-
-                if(( nowFn() - startMs ) >= budgetMs )
-                {
-                    budgetExhausted = true;
-
-                    return false;
-                }
-
-                processedNodes++;
-
-                return true;
-            },
-            ( child ) =>
-            {
-                deferredReparent.push( child );
-            }
+            el, context, caches,
+            ( child ) => { if( !processedInCall.has( child )){ dirtyQueue.add( child ) } },
+            () => ( budgetExhausted || ( nowFn() - startMs ) >= budgetMs ) ? !( budgetExhausted = true ) : Boolean( ++processedNodes ),
+            ( child ) => { deferredReparent.push( child ) }
         );
     }
 
@@ -4029,7 +3779,7 @@ export function scanViewport(
         }
 
         const id              = getNodeId( element );
-        const [ box, masked ] = makePopulatedBox( id, 0, element, computed, untransformed, retainedParent, options, getNodeId, env );
+        const [ box, masked ] = makePopulatedBox( id, 0, element, computed, untransformed, retainedParent, options, getNodeId, env, undefined, domRect.width );
         const insertIdx       = boxes.length;
         const pseudos         = directRetain && env[ 9 ]
             ? readPseudoBoxes( element, box, computed, masked, ( which ) => allocPseudoBoxId( ctx, id, which ))
@@ -4161,15 +3911,7 @@ export function scanViewport(
 
         if( box.parentId !== undefined )
         {
-            let siblings = childrenByParentId.get( box.parentId );
-
-            if( !siblings )
-            {
-                siblings = [];
-                childrenByParentId.set( box.parentId, siblings );
-            }
-
-            siblings.push([ isText, desired ]);
+            memo( childrenByParentId, box.parentId, () => []).push([ isText, desired ]);
         }
     }
 
@@ -4256,27 +3998,19 @@ export function buildVisualBox(
 
     if( !computed || !isVisuallyActive( element, computed )){ return null }
 
-    const rect = getElementRect( element );
+    const domRect = element.getBoundingClientRect();
+    const rect    = getElementRect( element, domRect );
 
     if( rect.width <= 0 || rect.height <= 0 ){ return null }
 
     let fixed = false;
 
-    for(
-        let curr: Element | null = element;
-        curr && curr !== document.body && curr !== document.documentElement;
-        curr = curr.parentElement
-    )
+    for( let curr: Element | null = element; curr && curr !== document.body && curr !== document.documentElement; curr = curr.parentElement )
     {
-        if( isFixedPos( readComputed( curr )))
-        {
-            fixed = true;
-
-            break;
-        }
+        if( isFixedPos( readComputed( curr ))){ fixed = true; break }
     }
 
-    const [ box, masked ] = makePopulatedBox( id, order, element, computed, rect, null, opts, undefined, resolveScanEnv( opts ), fixed );
+    const [ box, masked ] = makePopulatedBox( id, order, element, computed, rect, null, opts, undefined, resolveScanEnv( opts ), fixed, domRect.width );
 
     assignBoxStyleAndInherited( box, element, computed, masked, {}, opts );
 

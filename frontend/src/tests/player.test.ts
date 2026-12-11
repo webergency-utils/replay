@@ -6412,4 +6412,418 @@ describe( 'ReplayPlayer (U6 Protocol v3 Video Stage & Scrubber Pins)', () =>
         expect( writesAfterSetSpeed ).toEqual([ 500, 596, 596 ]);
         expect( writesAfterSeek ).toEqual([ 500, 596, 596, 900 ]);
     });
+
+    it( 'decodes and renders a multi-page persisted session [page1_fn1, page1_fn2, page2_fn3_reset, page2_fn4] smoothly in one timeline', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const dictPage1 = createSessionDictionaryState();
+        const p1Fn1     = encodeReplayFrame({
+            version         : REPLAY_PROTOCOL_VERSION,
+            createdAt       : 1000,
+            duration        : 1000,
+            mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+            sessionId       : 'sess-persist-player',
+            frameNumber     : 1,
+            sessionOffsetMs : 0,
+            styles          : { 1 : { bg : 'rgb(30, 41, 59)', color : 'rgb(255, 255, 255)' } },
+            events          : [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, tag : 'div', styleId : 1, text : 'Page 1 Landing' }) ]
+                }
+            ],
+            stats : { totalDomNodes : 4, capturedBoxes : 1, skippedNodes : 0, uniqueStyles : 1, eventCount : 1, errorCount : 0, estimatedBytes : 0 }
+        }, dictPage1 );
+
+        const p1Fn2 = encodeReplayFrame({
+            version         : REPLAY_PROTOCOL_VERSION,
+            createdAt       : 2000,
+            duration        : 1000,
+            mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+            sessionId       : 'sess-persist-player',
+            frameNumber     : 2,
+            sessionOffsetMs : 1000,
+            styles          : { 1 : { bg : 'rgb(30, 41, 59)', color : 'rgb(255, 255, 255)' }, 2 : { bg : 'rgb(16, 185, 129)' } },
+            events          : [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 250,
+                    upserts   : [ createBox({ id : 2, tag : 'button', y : 100, styleId : 2, text : 'Go To Checkout' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            stats : { totalDomNodes : 5, capturedBoxes : 2, skippedNodes : 0, uniqueStyles : 2, eventCount : 1, errorCount : 0, estimatedBytes : 0 }
+        }, dictPage1 );
+
+        const dictPage2 = createSessionDictionaryState();
+        const p2Fn3     = encodeReplayFrame({
+            version         : REPLAY_PROTOCOL_VERSION,
+            createdAt       : 4000,
+            duration        : 1000,
+            mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+            sessionId       : 'sess-persist-player',
+            frameNumber     : 3,
+            sessionOffsetMs : 3000,
+            styles          : { 1 : { bg : 'rgb(37, 99, 235)', color : 'rgb(255, 255, 255)' } },
+            events          : [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#1e1b4b',
+                    totalDomNodes : 3,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 10, tag : 'h1', styleId : 1, text : 'Page 2 Checkout' }) ]
+                }
+            ],
+            stats : { totalDomNodes : 3, capturedBoxes : 1, skippedNodes : 0, uniqueStyles : 1, eventCount : 1, errorCount : 0, estimatedBytes : 0 }
+        }, dictPage2 );
+
+        const p2Fn4 = encodeReplayFrame({
+            version         : REPLAY_PROTOCOL_VERSION,
+            createdAt       : 5000,
+            duration        : 1000,
+            mode            : REPLAY_CAPTURE_MODE.CONTINUOUS,
+            sessionId       : 'sess-persist-player',
+            frameNumber     : 4,
+            sessionOffsetMs : 4000,
+            styles          : { 1 : { bg : 'rgb(37, 99, 235)', color : 'rgb(255, 255, 255)' }, 2 : { bg : 'rgb(22, 163, 74)' } },
+            events          : [
+                {
+                    type      : REPLAY_EVENT_TYPE.PATCH,
+                    timestamp : 300,
+                    upserts   : [ createBox({ id : 11, tag : 'div', y : 120, styleId : 2, text : 'Order Confirmed' }) ],
+                    moves     : [],
+                    removals  : []
+                }
+            ],
+            stats : { totalDomNodes : 4, capturedBoxes : 2, skippedNodes : 0, uniqueStyles : 2, eventCount : 1, errorCount : 0, estimatedBytes : 0 }
+        }, dictPage2 );
+
+        // Act
+        const player = createPlayer( host, [ p1Fn1, p1Fn2, p2Fn3, p2Fn4 ]);
+        activePlayers.push( player );
+
+        player.seek( 1500 );
+        const p1Box1 = player.shadowRoot.querySelector( '[data-box-id="1"]' )?.textContent;
+        const p1Box2 = player.shadowRoot.querySelector( '[data-box-id="2"]' )?.textContent;
+        const p2AtP1 = player.shadowRoot.querySelector( '[data-box-id="10"]' );
+
+        player.seek( 4500 );
+        const p1AtP2  = player.shadowRoot.querySelector( '[data-box-id="1"]' );
+        const p2Box10 = player.shadowRoot.querySelector( '[data-box-id="10"]' )?.textContent;
+        const p2Box11 = player.shadowRoot.querySelector( '[data-box-id="11"]' )?.textContent;
+
+        // Assert
+        expect( player.duration ).toBeGreaterThanOrEqual( 5000 );
+        expect( p1Box1 ).toContain( 'Page 1 Landing' );
+        expect( p1Box2 ).toContain( 'Go To Checkout' );
+        expect( p2AtP1 ).toBeNull();
+
+        expect( p1AtP2 ).toBeNull();
+        expect( p2Box10 ).toContain( 'Page 2 Checkout' );
+        expect( p2Box11 ).toContain( 'Order Confirmed' );
+    });
+
+    it( 'preserves playing state when scrubbing or clicking timeline pins, and advances smoothly from the sought timestamp without a time jump', () =>
+    {
+        // Arrange
+        const rafQueue: FrameRequestCallback[] = [];
+        let fakeNow = 1000;
+        vi.spyOn( performance, 'now' ).mockImplementation(() => fakeNow );
+        vi.spyOn( window, 'requestAnimationFrame' ).mockImplementation(( cb: FrameRequestCallback ) =>
+        {
+            rafQueue.push( cb );
+
+            return rafQueue.length;
+        });
+        vi.spyOn( window, 'cancelAnimationFrame' ).mockImplementation(() => {});
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, tag : 'button', text : 'Click me', interactive : true }) ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.CLICK,
+                    timestamp : 4000,
+                    x         : 30,
+                    y         : 20,
+                    targetId  : 1,
+                    selector  : 'button'
+                }
+            ],
+            { duration : 10000 }
+        );
+
+        const stateChanges: boolean[] = [];
+        const player = createPlayer( host, recording, {
+            autoPlay      : true,
+            controls      : true,
+            onStateChange : ( playing ) => stateChanges.push( playing )
+        });
+        activePlayers.push( player );
+
+        const scrubber = player.shadowRoot.querySelector( 'input[type="range"]' ) as HTMLInputElement;
+        const clickPin = player.shadowRoot.querySelector( '[data-pin-kind="click"]' ) as HTMLButtonElement;
+
+        // Act: advance wall clock before scrubbing so a stale lastFrameWall would cause a jump
+        fakeNow        = 3500;
+        scrubber.value = '2000';
+        scrubber.dispatchEvent( new Event( 'input' ));
+        const playingAfterInput = player.isPlaying;
+        const timeAfterInput    = player.currentTime;
+
+        scrubber.value = '2500';
+        scrubber.dispatchEvent( new Event( 'change' ));
+        const playingAfterChange = player.isPlaying;
+        const timeAfterChange    = player.currentTime;
+
+        // Next rAF 100ms after the scrub should advance by 100ms (to 2600), not by 2600ms
+        fakeNow = 3600;
+        const nextCb = rafQueue.shift()!;
+        nextCb( fakeNow );
+        const timeAfterRaf = player.currentTime;
+
+        // Clicking a timeline pin while playing also preserves playing state
+        fakeNow = 5000;
+        clickPin.click();
+        const playingAfterPin = player.isPlaying;
+        const timeAfterPin    = player.currentTime;
+
+        // Assert
+        expect( playingAfterInput ).toBe( true );
+        expect( timeAfterInput ).toBe( 2000 );
+        expect( playingAfterChange ).toBe( true );
+        expect( timeAfterChange ).toBe( 2500 );
+        expect( timeAfterRaf ).toBe( 2600 );
+        expect( playingAfterPin ).toBe( true );
+        expect( timeAfterPin ).toBe( 4000 );
+        expect( stateChanges ).toEqual([ true ]);
+    });
+
+    it( 'stays paused when scrubbing or clicking timeline pins while paused', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 4,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, tag : 'button', text : 'Submit', interactive : true }) ]
+                },
+                {
+                    type      : REPLAY_EVENT_TYPE.CLICK,
+                    timestamp : 3000,
+                    x         : 25,
+                    y         : 25,
+                    targetId  : 1,
+                    selector  : 'button'
+                }
+            ],
+            { duration : 8000 }
+        );
+
+        const player = createPlayer( host, recording, { autoPlay : false, controls : true });
+        activePlayers.push( player );
+
+        const scrubber = player.shadowRoot.querySelector( 'input[type="range"]' ) as HTMLInputElement;
+        const clickPin = player.shadowRoot.querySelector( '[data-pin-kind="click"]' ) as HTMLButtonElement;
+
+        // Act
+        scrubber.value = '1500';
+        scrubber.dispatchEvent( new Event( 'input' ));
+        const playingAfterScrub = player.isPlaying;
+        const timeAfterScrub    = player.currentTime;
+
+        clickPin.click();
+        const playingAfterPin = player.isPlaying;
+        const timeAfterPin    = player.currentTime;
+
+        // Assert
+        expect( playingAfterScrub ).toBe( false );
+        expect( timeAfterScrub ).toBe( 1500 );
+        expect( playingAfterPin ).toBe( false );
+        expect( timeAfterPin ).toBe( 3000 );
+    });
+
+    it( 'renders a timeline hover tooltip with relative video time, user timezone time, and local viewer timezone time, and hides on pointerleave', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        // 2026-01-15T15:00:00.000Z => America/New_York (EST, UTC-5) is 10:00:00
+        const sessionStartedAt = '2026-01-15T15:00:00.000Z';
+        const durationMs       = 20000;
+        const recording        = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#0f172a',
+                    totalDomNodes : 2,
+                    skippedNodes  : 0,
+                    boxes         : [ createBox({ id : 1, text : 'Stage' }) ]
+                }
+            ],
+            { duration : durationMs }
+        );
+
+        const player = createPlayer( host, recording, {
+            controls         : true,
+            sessionStartedAt : sessionStartedAt,
+            userTimeZone     : 'America/New_York'
+        });
+        activePlayers.push( player );
+
+        const scrubber     = player.shadowRoot.querySelector( 'input[type="range"]' ) as HTMLInputElement;
+        const timelineWrap = scrubber.parentElement as HTMLElement;
+        const tooltip      = player.shadowRoot.querySelector( '[data-replay-tooltip="1"]' ) as HTMLElement;
+
+        mockElementLayout( scrubber, { left : 100, top : 0, width : 200, height : 22 });
+
+        // Act: hover at 71% across the track => 14200ms => 00:14.2, NY time 10:00:14
+        const initialDisplay = tooltip.style.display;
+        timelineWrap.dispatchEvent( new MouseEvent( 'pointermove', { clientX : 242, bubbles : true }));
+        const visibleDisplay = tooltip.style.display;
+        const visibleText    = tooltip.textContent ?? '';
+        const visibleLeft    = tooltip.style.left;
+
+        timelineWrap.dispatchEvent( new MouseEvent( 'pointerleave', { bubbles : true }));
+        const hiddenDisplay = tooltip.style.display;
+
+        const localFmt = new Intl.DateTimeFormat( 'en-GB', { hour : '2-digit', minute : '2-digit', second : '2-digit', hourCycle : 'h23' });
+        const localTz  = localFmt.resolvedOptions().timeZone || 'Local';
+        const expectedLocalTime = localFmt.format( new Date( Date.parse( sessionStartedAt ) + 14200 ));
+
+        // Assert
+        expect( initialDisplay ).toBe( 'none' );
+        expect( visibleDisplay ).toBe( 'block' );
+        expect( visibleLeft ).toBe( '142px' );
+        expect( visibleText ).toContain( '00:14.2' );
+        expect( visibleText ).toContain( 'User (America/New_York): 10:00:14' );
+        expect( visibleText ).toContain( `Local (${localTz}): ${expectedLocalTime}` );
+        expect( hiddenDisplay ).toBe( 'none' );
+    });
+
+    it( 'emits -webkit-background-clip:text & background-clip:text, resets list-style on ul/ol/li, and preserves explicit width/height on inline <svg> boxes while leaving inline text auto-sized', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 6,
+                    skippedNodes  : 0,
+                    boxes         : [
+                        createBox({ id : 1, tag : 'span', x : 10, y : 10, w : 64, h : 36, styleId : 1, order : 0, text : '82%' }),
+                        createBox({ id : 2, tag : 'a', x : 10, y : 60, w : 200, h : 32, styleId : 2, order : 1, text : '\uFFFC Submissions' }),
+                        createBox({
+                            id       : 3,
+                            parentId : 2,
+                            tag      : 'svg',
+                            x        : 8,
+                            y        : 8,
+                            w        : 16,
+                            h        : 16,
+                            styleId  : 3,
+                            order    : 2,
+                            inline   : true,
+                            svg      : '<svg viewBox="0 0 16 16"><path d="M1 1L15 15" stroke="currentColor"/></svg>'
+                        }),
+                        createBox({ id : 4, tag : 'p', x : 10, y : 110, w : 300, h : 24, styleId : 0, order : 3, text : 'Run \uFFFC now' }),
+                        createBox({ id : 5, parentId : 4, tag : 'code', x : 30, y : 2, w : 40, h : 18, styleId : 0, order : 4, inline : true, text : 'npm' }),
+                        createBox({ id : 6, tag : 'li', x : 10, y : 150, w : 200, h : 24, styleId : 0, order : 5, text : 'Finance Controller' })
+                    ]
+                }
+            ],
+            {
+                duration : 1000,
+                styles   :
+                {
+                    1 : { bgImage : 'linear-gradient(90deg, #2563eb, #9333ea)', color : 'transparent', bgClip : 'text' },
+                    2 : { display : 'flex', alignItems : 'center', gap : '8px' },
+                    3 : { color : 'rgb(255, 255, 255)' }
+                }
+            }
+        );
+
+        // Act
+        const player = createPlayer( host, recording, { controls : false });
+        activePlayers.push( player );
+
+        const styleText = player.shadowRoot.querySelector( 'style[data-replay-scoped-styles="1"]' )?.textContent ?? '';
+        const stageEl   = player.shadowRoot.querySelector( '[data-replay-stage]' ) as HTMLElement;
+        const stageUid  = stageEl.getAttribute( 'data-replay-stage' )!;
+        const svgBoxEl  = player.shadowRoot.querySelector( '[data-box-id="3"]' ) as HTMLElement;
+        const codeBoxEl = player.shadowRoot.querySelector( '[data-box-id="5"]' ) as HTMLElement;
+
+        // Assert
+        expect( styleText ).toContain( '-webkit-background-clip:text;background-clip:text' );
+        expect( styleText ).toContain( `:where([data-replay-stage="${stageUid}"] ul,[data-replay-stage="${stageUid}"] ol,[data-replay-stage="${stageUid}"] li){list-style:none}` );
+        expect( styleText ).toContain( 'color:rgb(255, 255, 255)' );
+
+        expect( svgBoxEl.getAttribute( 'data-replay-inline' )).toBe( '1' );
+        expect( svgBoxEl.getAttribute( 'data-replay-s' )).toBe( '1' );
+        expect( svgBoxEl.style.left ).toBe( '' );
+        expect( svgBoxEl.style.top ).toBe( '' );
+        expect( svgBoxEl.style.width ).toBe( '16px' );
+        expect( svgBoxEl.style.height ).toBe( '16px' );
+
+        expect( codeBoxEl.getAttribute( 'data-replay-inline' )).toBe( '1' );
+        expect( codeBoxEl.getAttribute( 'data-replay-s' )).toBeNull();
+        expect( codeBoxEl.style.width ).toBe( '' );
+        expect( codeBoxEl.style.height ).toBe( '' );
+    });
 });

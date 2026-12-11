@@ -46,6 +46,7 @@ export type VisualStyleRecord
             backgroundPosition? : string
             backgroundRepeat  ? : string
             transformOrigin   ? : string
+            bgClip            ? : string
         };
 
 export type VisualBox
@@ -533,6 +534,10 @@ export type ReplayPlayerOptions
             viewportMarginPx  ? : number
             /** Base URL used to resolve relative asset URLs in untrusted recordings; when omitted, relative URLs are blocked. */
             assetBaseUrl      ? : string
+            /** UTC timestamp of session start used to compute wall-clock times in timeline tooltips. */
+            sessionStartedAt  ? : number | string | Date
+            /** IANA timezone of the recorded user (e.g. 'America/New_York') shown in timeline tooltips. */
+            userTimeZone      ? : string
             onTick            ? : ( currentTimeMs: number, durationMs: number ) => void
             onError           ? : ( errorEvent: ReplayErrorEvent ) => void
             onFlaw            ? : ( flaw: ReplayFlawEvent ) => void
