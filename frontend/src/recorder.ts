@@ -70,8 +70,10 @@ import
     hasActiveAnimation,
     isIgnoredNode,
     isInScrollableAncestorLead,
+    isNonVisibleOverflow,
     isTransparentColor,
     isVisibleComputed,
+    isZeroOpacity,
     maskText,
     maskValue,
     projectUntransformedBoxGeometry,
@@ -1825,8 +1827,7 @@ function initRecorder(
 
         if( !isInc ){ visibleIds.delete( prevId ) }
 
-        if( inFlightMotion.has( prevId )){ return }
-
+        const prevBox        = knownBoxes.get( prevId );
         let state: 0 | 1 | 2 = 0;
 
         try
@@ -1838,18 +1839,29 @@ function initRecorder(
                 if( hid === undefined )
                 {
                     const c = getComp( cur );
-                    hid     = Boolean( c && !isVisibleComputed( c ));
+                    hid     = Boolean( c && (
+                        !isVisibleComputed( c )
+                        || isZeroOpacity( c )
+                        || ( isNonVisibleOverflow( c ) && (( r ) => r.width <= 0 || r.height <= 0 )( getElementRect( cur )))
+                    ));
                     hidCache.set( cur, hid );
                 }
 
                 if( hid )
                 {
-                    if( cur !== el && knownBoxes.has( nodeToId.get( cur ) ?? -1 ))
-                    {
-                        state = 2;
+                    const curId = cur !== el ? nodeToId.get( cur ) : undefined;
 
-                        break;
+                    for( let pid = curId !== undefined && knownBoxes.has( curId ) ? prevBox?.parentId : undefined; pid !== undefined; pid = knownBoxes.get( pid )?.parentId )
+                    {
+                        if( pid === curId )
+                        {
+                            state = 2;
+
+                            break;
+                        }
                     }
+
+                    if( state === 2 ){ break }
 
                     state = 1;
                 }
@@ -1864,6 +1876,8 @@ function initRecorder(
 
         if( state !== 0 )
         {
+            if( inFlightMotion.has( prevId )){ finalizeMotionBeforeRemoval( prevId, nowTs, el ) }
+
             if( isInc && ( hiddenIds.has( prevId ) || ancHiddenIds.has( prevId ))){ return }
 
             visibleIds.delete( prevId );
@@ -1885,6 +1899,8 @@ function initRecorder(
 
             return;
         }
+
+        if( inFlightMotion.has( prevId )){ return }
 
         if( isInc && preRect )
         {
@@ -2310,6 +2326,13 @@ function initRecorder(
                 const comp = getComp( target );
 
                 if( !comp ){ continue }
+
+                if( isElOrAncHidden( target, comp ))
+                {
+                    dirtyEls.add( target );
+
+                    continue;
+                }
 
                 const st         = ( target as HTMLElement ).style;
                 const css        = ( c: 'transitionDuration' | 'transitionDelay' | 'transitionTimingFunction' | 'transition', k: string ): string =>
@@ -3447,6 +3470,7 @@ function initRecorder(
         if( pageMutationObserver && pageMutationObserver.takeRecords().length > 0 )
         {
             rootStyleDirty = true;
+            markStylesheetInvalidated();
         }
 
         if( mutationObserver )
@@ -4094,6 +4118,20 @@ function initRecorder(
         return parts.join( '' ).replace( /\s+/g, ' ' ).trim();
     };
 
+    const isElOrAncHidden = ( el: Element, comp: CSSStyleDeclaration ): boolean =>
+    {
+        if( !isVisibleComputed( comp )){ return true }
+
+        for( let cur = el.parentElement; cur && cur !== root && cur !== document.documentElement; cur = cur.parentElement )
+        {
+            const c = getComp( cur );
+
+            if( c && ( c.display === 'none' || ( isZeroOpacity( c ) && !knownBoxes.has( nodeToId.get( cur ) ?? -1 )))){ return true }
+        }
+
+        return false;
+    };
+
     const syncRestingBoxState = ( targetId: number, nowTs: number, restingTs?: number ): boolean =>
     {
         deleteFromCols([ inFlightMotion, activeTransitions, motionMutations ], targetId );
@@ -4126,7 +4164,7 @@ function initRecorder(
         // Inline style show/hide bursts settle here instead of the incremental scan: visibility must still be explicit
         const wasHid = hiddenIds.has( targetId );
 
-        if( !isVisibleComputed( comp ))
+        if( isElOrAncHidden( el, comp ))
         {
             if( !wasHid )
             {
@@ -6318,6 +6356,7 @@ function initRecorder(
                     pageMutationObserver = new MutationObserver(() =>
                     {
                         rootStyleDirty = true;
+                        markStylesheetInvalidated();
                         scheduleIdleWork();
                     });
 

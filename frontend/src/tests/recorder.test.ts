@@ -8867,5 +8867,158 @@ describe( 'ReplayRecorder orchestration (U6)', () =>
                 expect( foldedMid.activeAnimations.some(( a ) => a.targetId === tid )).toBe( true );
             }
         });
+
+        it( 'hides cookie dialogs dismissed via retained wrapper display:none (with fixed child), unretained wrapper opacity:0, native <dialog> open removal, and <html> class toggle', async () =>
+        {
+            // Arrange
+            vi.useFakeTimers();
+            const workerMock = installMockWorker( 'instant' );
+            cleanups.push(() => workerMock.restore());
+            const idleMock = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+            document.documentElement.classList.add( 'show--consent' );
+            cleanups.push(() => document.documentElement.classList.remove( 'show--consent' ));
+            document.body.innerHTML = `
+                <style>
+                    html:not(.show--consent) #html-cookie { display: none; }
+                </style>
+                <div id="cookie-backdrop" style="background-color: rgba(0, 0, 0, 0.5);">
+                    <div id="fixed-cookie" style="position: fixed; left: 40px; top: 500px; width: 360px; height: 120px; background-color: rgb(255, 255, 255);">
+                        <button id="fixed-reject" style="background-color: rgb(15, 23, 42); color: rgb(255, 255, 255);">Reject Fixed</button>
+                    </div>
+                </div>
+                <div id="opacity-wrap">
+                    <div id="opacity-cookie" style="background-color: rgb(255, 255, 255);">Reject Opacity</div>
+                </div>
+                <dialog id="native-cookie" open style="background-color: rgb(255, 255, 255);">
+                    <button id="native-reject" style="background-color: rgb(15, 23, 42); color: rgb(255, 255, 255);">Reject Dialog</button>
+                </dialog>
+                <div id="html-cookie" style="background-color: rgb(255, 255, 255);">Reject HtmlClass</div>
+            `;
+
+            const backdrop      = document.getElementById( 'cookie-backdrop' )!;
+            const fixedCookie   = document.getElementById( 'fixed-cookie' )!;
+            const fixedReject   = document.getElementById( 'fixed-reject' )!;
+            const opacityWrap   = document.getElementById( 'opacity-wrap' )!;
+            const opacityCookie = document.getElementById( 'opacity-cookie' )!;
+            const nativeCookie  = document.getElementById( 'native-cookie' )!;
+            const nativeReject  = document.getElementById( 'native-reject' )!;
+            const htmlCookie    = document.getElementById( 'html-cookie' )!;
+
+            mockElementLayout( backdrop, { left : 0, top : 0, width : 1280, height : 800 });
+            mockElementLayout( fixedCookie, { left : 40, top : 500, width : 360, height : 120 });
+            mockElementLayout( fixedReject, { left : 260, top : 560, width : 120, height : 36 });
+            mockElementLayout( opacityWrap, { left : 0, top : 100, width : 400, height : 80 });
+            mockElementLayout( opacityCookie, { left : 0, top : 100, width : 400, height : 80 });
+            mockElementLayout( nativeCookie, { left : 420, top : 100, width : 360, height : 100 });
+            mockElementLayout( nativeReject, { left : 560, top : 140, width : 120, height : 36 });
+            mockElementLayout( htmlCookie, { left : 0, top : 240, width : 400, height : 80 });
+
+            const recorder = new ReplayRecorder({ root : document.body });
+            activeRecorder = recorder;
+            recorder.start();
+            await flushMicrotasks();
+
+            const snap      = decodeReplayFrame( recorder.exportRecording()).events[ 0 ] as ReplaySnapshotEvent;
+            const fixedBox  = snap.boxes.find(( b ) => b.fixed && b.w === 360 && b.h === 120 )!;
+            const opBox     = snap.boxes.find(( b ) => b.text === 'Reject Opacity' )!;
+            const dlgBtnBox = snap.boxes.find(( b ) => b.text === 'Reject Dialog' )!;
+            const dlgBox    = snap.boxes.find(( b ) => b.id === dlgBtnBox.parentId )!;
+            const htmlBox   = snap.boxes.find(( b ) => b.text === 'Reject HtmlClass' )!;
+
+            expect( fixedBox ).toBeDefined();
+            expect( fixedBox.parentId ).toBeUndefined();
+            expect( opBox ).toBeDefined();
+            expect( dlgBox ).toBeDefined();
+            expect( htmlBox ).toBeDefined();
+
+            // Act: dismiss all 4 dialogs
+            vi.advanceTimersByTime( 50 );
+            backdrop.style.display    = 'none';
+            opacityWrap.style.opacity = '0';
+            nativeCookie.removeAttribute( 'open' );
+            document.documentElement.classList.remove( 'show--consent' );
+
+            await flushMicrotasks();
+            idleMock.flushAll({ timeRemainingMs : 50 });
+
+            const decoded = decodeReplayFrame( recorder.stop());
+            activeRecorder = null;
+            const folded  = foldEventsToState( null, decoded.events, 500 );
+
+            // Assert: every dismissed dialog is hidden in the replay state
+            expect( folded.boxes.get( fixedBox.id )?.hidden ).toBe( true );
+            expect( folded.boxes.get( opBox.id )?.hidden ).toBe( true );
+            expect( folded.boxes.get( dlgBox.id )?.hidden ).toBe( true );
+            expect( folded.boxes.get( htmlBox.id )?.hidden ).toBe( true );
+        });
+
+        it( 'evicts or hides a position:fixed cookie dialog when removed or set display:none mid-transition', async () =>
+        {
+            // Arrange
+            vi.useFakeTimers();
+            const workerMock = installMockWorker( 'instant' );
+            cleanups.push(() => workerMock.restore());
+            const idleMock = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+            document.body.innerHTML = `
+                <div id="fade-remove" style="position: fixed; left: 40px; top: 500px; width: 320px; height: 100px; opacity: 1; transition: opacity 250ms ease; background-color: rgb(255, 255, 255);">
+                    <button id="fade-remove-btn" style="background-color: rgb(15, 23, 42); color: rgb(255, 255, 255);">Reject Remove</button>
+                </div>
+                <div id="fade-hide" style="position: fixed; left: 420px; top: 500px; width: 320px; height: 100px; opacity: 1; transition: opacity 250ms ease; background-color: rgb(255, 255, 255);">
+                    <button id="fade-hide-btn" style="background-color: rgb(15, 23, 42); color: rgb(255, 255, 255);">Reject Hide</button>
+                </div>
+            `;
+
+            const fadeRemove    = document.getElementById( 'fade-remove' )!;
+            const fadeRemoveBtn = document.getElementById( 'fade-remove-btn' )!;
+            const fadeHide      = document.getElementById( 'fade-hide' )!;
+            const fadeHideBtn   = document.getElementById( 'fade-hide-btn' )!;
+
+            mockElementLayout( fadeRemove, { left : 40, top : 500, width : 320, height : 100 });
+            mockElementLayout( fadeRemoveBtn, { left : 200, top : 540, width : 120, height : 36 });
+            mockElementLayout( fadeHide, { left : 420, top : 500, width : 320, height : 100 });
+            mockElementLayout( fadeHideBtn, { left : 580, top : 540, width : 120, height : 36 });
+
+            const recorder = new ReplayRecorder({ root : document.body });
+            activeRecorder = recorder;
+            recorder.start();
+            await flushMicrotasks();
+
+            const snap         = decodeReplayFrame( recorder.exportRecording()).events[ 0 ] as ReplaySnapshotEvent;
+            const removeBtnBox = snap.boxes.find(( b ) => b.text === 'Reject Remove' )!;
+            const removeBoxId  = removeBtnBox.parentId!;
+            const hideBtnBox   = snap.boxes.find(( b ) => b.text === 'Reject Hide' )!;
+            const hideBoxId    = hideBtnBox.parentId!;
+
+            // Start opacity: 1 -> 0 transitions on both dialogs (putting both into inFlightMotion)
+            vi.advanceTimersByTime( 50 );
+            fadeRemove.style.opacity = '0';
+            fadeHide.style.opacity   = '0';
+            fadeRemove.dispatchEvent( Object.assign( new Event( 'transitionrun', { bubbles : true }), { propertyName : 'opacity' }));
+            fadeRemove.dispatchEvent( Object.assign( new Event( 'transitionstart', { bubbles : true }), { propertyName : 'opacity' }));
+            fadeHide.dispatchEvent( Object.assign( new Event( 'transitionrun', { bubbles : true }), { propertyName : 'opacity' }));
+            fadeHide.dispatchEvent( Object.assign( new Event( 'transitionstart', { bubbles : true }), { propertyName : 'opacity' }));
+            await flushMicrotasks();
+            idleMock.flushAll({ timeRemainingMs : 50 });
+
+            // Mid-transition: remove first dialog from DOM, hide second dialog with display:none (no transitionend)
+            vi.advanceTimersByTime( 80 );
+            fadeRemove.remove();
+            fadeHide.style.display = 'none';
+            await flushMicrotasks();
+            idleMock.flushAll({ timeRemainingMs : 50 });
+
+            const decoded = decodeReplayFrame( recorder.stop());
+            activeRecorder = null;
+            const folded  = foldEventsToState( null, decoded.events, 500 );
+            const patches = decoded.events.filter(( ev ) => ev.type === REPLAY_EVENT_TYPE.PATCH );
+
+            // Assert: removed dialog emitted removals and is completely gone; display:none dialog is hidden despite inFlightMotion
+            expect( patches.some(( p ) => p.removals.includes( removeBoxId ) && p.removals.includes( removeBtnBox.id ))).toBe( true );
+            expect( folded.boxes.has( removeBoxId )).toBe( false );
+            expect( folded.boxes.has( removeBtnBox.id )).toBe( false );
+            expect( folded.boxes.get( hideBoxId )?.hidden ).toBe( true );
+        });
     });
 });

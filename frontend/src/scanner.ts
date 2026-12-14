@@ -292,12 +292,15 @@ function isStickyPos( computed?: CSSStyleDeclaration | null ): boolean
 function hasDisplayNoneAncestor(
     element: Element,
     getStyle: ( el: Element ) => CSSStyleDeclaration | null = readComputed,
-    stopEl?: Element | null
+    stopEl?: Element | null,
+    hiddenSet?: ReadonlySet<Element>
 ): boolean
 {
     for( let anc = element.parentElement; anc && anc !== stopEl; anc = anc.parentElement )
     {
-        if( getStyle( anc )?.display === 'none' ){ return true }
+        const st = getStyle( anc );
+
+        if( st?.display === 'none' || ( hiddenSet?.has( anc ) && isZeroOpacity( st ))){ return true }
     }
 
     return false;
@@ -605,6 +608,11 @@ function isVisibleComputed( computed: CSSStyleDeclaration | null | undefined ): 
     );
 }
 
+function isZeroOpacity( computed: CSSStyleDeclaration | null | undefined ): boolean
+{
+    return Boolean( computed?.opacity && parseFloat( computed.opacity ) === 0 );
+}
+
 function isInteractiveElement( element: Element, computed: CSSStyleDeclaration ): boolean
 {
     return INTERACTIVE_TAGS.has( tagOf( element )) ||
@@ -856,7 +864,7 @@ function isFoldedInlineChild(
 
     const childStyle = ( getStyle ?? readComputed )( element );
 
-    if( !isVisibleComputed( childStyle ) || ( childStyle.opacity !== '' && parseFloat( childStyle.opacity ) === 0 ))
+    if( !isVisibleComputed( childStyle ) || isZeroOpacity( childStyle ))
     {
         return false;
     }
@@ -3134,7 +3142,7 @@ function evaluateIncrementalElement(
 
     const computed = getStyle( element );
 
-    if( !computed || computed.display === 'none' || hasDisplayNoneAncestor( element, getStyle ))
+    if( !computed || computed.display === 'none' || hasDisplayNoneAncestor( element, getStyle, root, hiddenSubtreeElements ))
     {
         options.onStickyElement?.( element, false );
         sweepSubtreeBoxes( element, context, caches );
@@ -3279,11 +3287,8 @@ function evaluateIncrementalElement(
 
         const clips = isNonVisibleOverflow( computed );
 
-        if( boxById.has( id ))
-        {
-            if( clips ){ sweepSubtreeBoxes( element, context, caches, true ) }
-            else { unretainCurrent() }
-        }
+        if( clips ){ sweepSubtreeBoxes( element, context, caches, true ) }
+        else if( boxById.has( id )){ unretainCurrent() }
 
         if( clips )
         {
@@ -3306,6 +3311,14 @@ function evaluateIncrementalElement(
     const existingBox = boxById.get( id );
     let retain        = shouldRetainElement( element, computed, options, getStyle )
         || Boolean( existingBox && existingBox.hoverStyleId !== undefined && safeMatches( element, ':hover' ));
+
+    if( !retain && isZeroOpacity( computed ))
+    {
+        sweepSubtreeBoxes( element, context, caches );
+        hiddenSubtreeElements.add( element );
+
+        return;
+    }
 
     if( !retain && (( !retainedParentEl && isFixedPos( computed )) || isStickyPos( computed )) && element.firstElementChild )
     {
@@ -3806,6 +3819,14 @@ export function scanViewport(
         }
 
         const directRetain = shouldRetainElement( element, computed, options, getStyle );
+
+        if( !directRetain && isZeroOpacity( computed ))
+        {
+            ctx.hiddenSubtreeElements.add( element );
+
+            return;
+        }
+
         const probeWrapper = !directRetain && Boolean( element.firstElementChild )
             && (( !retainedParent && isFixedPos( computed )) || isStickyPos( computed ));
 
@@ -4065,9 +4086,11 @@ export
     hasActiveAnimation,
     invertTransformRect,
     isIgnoredNode,
+    isNonVisibleOverflow,
     isTransparentColor,
     isVisibleComputed,
     isVisuallyActive,
+    isZeroOpacity,
     maskText,
     maskValue,
     readCombinedTransform,

@@ -2584,10 +2584,12 @@ describe( 'scanner module (v3 VisualBox, Incremental Dirty Slices, Micro-Checkpo
             );
             const geoOf = ( b: VisualBox ): number[] | undefined => geo( context.boxById.get( b.id ));
 
-            thumb.style.opacity = '0';
+            thumb.style.visibility = 'hidden';
+            slide.style.visibility = 'visible';
             scanDirtySlice( new Set<Element>([ thumb ]), context, 1000 );
             const [ slideAtRoot, titleAtRoot ] = [ geoOf( slideBox ), geoOf( titleBox ) ];
-            thumb.style.opacity = '1';
+            thumb.style.visibility = '';
+            slide.style.visibility = '';
             scanDirtySlice( new Set<Element>([ thumb ]), context, 1000 );
 
             // Assert
@@ -3233,6 +3235,131 @@ describe( 'scanner module (v3 VisualBox, Incremental Dirty Slices, Micro-Checkpo
             expect( logoBoxes[ 1 ]!.x + logoBoxes[ 1 ]!.w ).toBe( logoBoxes[ 2 ]!.x - 1 );
             expect( logoBoxes[ 2 ]!.x + logoBoxes[ 2 ]!.w ).toBe( logoBoxes[ 3 ]!.x - 1 );
             expect( animBox ).toBeDefined();
+        });
+
+        it( 'evicts retained cookie-dialog descendants when an unretained wrapper is hidden via display:none, [hidden], visibility:hidden, opacity:0, or zero-height overflow:hidden', () =>
+        {
+            // Arrange
+            document.body.innerHTML = `
+                <div id="root">
+                    <div id="cookie-wrap">
+                        <div id="cookie-card" style="background-color: rgb(255, 255, 255);">
+                            <button id="reject-btn" style="background-color: rgb(30, 41, 59); color: rgb(255, 255, 255);">Reject</button>
+                        </div>
+                    </div>
+                </div>
+            `;
+
+            const root = byId( 'root' );
+            const wrap = byId( 'cookie-wrap' );
+            const card = byId( 'cookie-card' );
+            const btn  = byId( 'reject-btn' );
+
+            mockElementLayout( root, { left : 0, top : 0, width : 1280, height : 800 });
+            mockElementLayout( wrap, { left : 0, top : 600, width : 1280, height : 120 });
+            mockElementLayout( card, { left : 20, top : 610, width : 400, height : 100 });
+            mockElementLayout( btn, { left : 300, top : 640, width : 90, height : 36 });
+
+            const options = { styleRegistry : new StyleRegistry() };
+            const context = createIncrementalScanContext( root, options );
+            const full    = scanViewport( root, options, context );
+            const cardId  = findBoxForElement( full.boxes, full.elementById, card )!.id;
+            const btnId   = findBoxForElement( full.boxes, full.elementById, btn )!.id;
+            const slice   = ( el: Element ): ReturnType<typeof scanDirtySlice> => scanDirtySlice( new Set<Element>([ el ]), context, 1000 );
+
+            // Sanity: wrapper itself is unretained while its descendants are retained
+            expect( findBoxForElement( full.boxes, full.elementById, wrap )).toBeUndefined();
+            expect( context.boxById.has( cardId )).toBe( true );
+            expect( context.boxById.has( btnId )).toBe( true );
+
+            // 1. display: none (e.g. Vue v-show)
+            wrap.style.display = 'none';
+            const rDisplay = slice( wrap );
+            expect( rDisplay.removedIds ).toEqual( expect.arrayContaining([ cardId, btnId ]));
+            expect( context.boxById.has( cardId )).toBe( false );
+            expect( context.boxById.has( btnId )).toBe( false );
+
+            wrap.style.display = '';
+            slice( wrap );
+            expect( context.boxById.has( cardId )).toBe( true );
+            expect( context.boxById.has( btnId )).toBe( true );
+
+            // 2. [hidden] attribute
+            wrap.hidden = true;
+            const rHidden = slice( wrap );
+            expect( rHidden.removedIds ).toEqual( expect.arrayContaining([ cardId, btnId ]));
+            expect( context.boxById.has( cardId )).toBe( false );
+
+            wrap.hidden = false;
+            slice( wrap );
+            expect( context.boxById.has( cardId )).toBe( true );
+
+            // 3. visibility: hidden
+            wrap.style.visibility = 'hidden';
+            const rVis = slice( wrap );
+            expect( rVis.removedIds ).toEqual( expect.arrayContaining([ cardId, btnId ]));
+            expect( context.boxById.has( cardId )).toBe( false );
+
+            wrap.style.visibility = '';
+            slice( wrap );
+            expect( context.boxById.has( cardId )).toBe( true );
+
+            // 4. opacity: 0 (no transition) on unretained wrapper
+            wrap.style.opacity = '0';
+            const rOpacity = slice( wrap );
+            expect( rOpacity.removedIds ).toEqual( expect.arrayContaining([ cardId, btnId ]));
+            expect( context.boxById.has( cardId )).toBe( false );
+            expect( context.boxById.has( btnId )).toBe( false );
+
+            // Full scan must also omit children of an unretained opacity: 0 wrapper
+            const fullZeroOp = scanViewport( root, { styleRegistry : new StyleRegistry() });
+            expect( findBoxForElement( fullZeroOp.boxes, fullZeroOp.elementById, card )).toBeUndefined();
+
+            wrap.style.opacity = '1';
+            slice( wrap );
+            expect( context.boxById.has( cardId )).toBe( true );
+
+            // 5. zero-height overflow: hidden collapse on unretained wrapper
+            wrap.style.overflow = 'hidden';
+            mockElementLayout( wrap, { left : 0, top : 600, width : 1280, height : 0 });
+            const rClip = slice( wrap );
+            expect( rClip.removedIds ).toEqual( expect.arrayContaining([ cardId, btnId ]));
+            expect( context.boxById.has( cardId )).toBe( false );
+        });
+
+        it( 'evicts retained boxes when a native <dialog open> loses its open attribute', () =>
+        {
+            // Arrange
+            document.body.innerHTML = `
+                <div id="root">
+                    <dialog id="cookie-dialog" open style="background-color: rgb(255, 255, 255);">
+                        <button id="dlg-reject" style="background-color: rgb(30, 41, 59); color: rgb(255, 255, 255);">Reject</button>
+                    </dialog>
+                </div>
+            `;
+
+            const root = byId( 'root' );
+            const dlg  = byId( 'cookie-dialog' );
+            const btn  = byId( 'dlg-reject' );
+
+            mockElementLayout( root, { left : 0, top : 0, width : 1280, height : 800 });
+            mockElementLayout( dlg, { left : 200, top : 200, width : 400, height : 180 });
+            mockElementLayout( btn, { left : 480, top : 320, width : 90, height : 36 });
+
+            const options = { styleRegistry : new StyleRegistry() };
+            const context = createIncrementalScanContext( root, options );
+            const full    = scanViewport( root, options, context );
+            const dlgId   = findBoxForElement( full.boxes, full.elementById, dlg )!.id;
+            const btnId   = findBoxForElement( full.boxes, full.elementById, btn )!.id;
+
+            // Act
+            dlg.removeAttribute( 'open' );
+            const closed = scanDirtySlice( new Set<Element>([ dlg ]), context, 1000 );
+
+            // Assert
+            expect( closed.removedIds ).toEqual( expect.arrayContaining([ dlgId, btnId ]));
+            expect( context.boxById.has( dlgId )).toBe( false );
+            expect( context.boxById.has( btnId )).toBe( false );
         });
     });
 });
