@@ -18,6 +18,13 @@ export interface SessionEndRouteDeps
     chunks   : ChunkModel
 }
 
+function resolveChunkFrameNumber( chunk: Record<string, unknown>, explicit?: number ): number
+{
+    if( explicit !== undefined ){ return explicit }
+
+    return typeof chunk.fn === 'number' && Number.isInteger( chunk.fn ) ? chunk.fn : 0;
+}
+
 export async function handleSessionEnd( req: ServerRequest, deps: SessionEndRouteDeps )
 {
     const raw     = await parseRequestBody( req, deps.config.maxChunkBytes );
@@ -27,52 +34,91 @@ export async function handleSessionEnd( req: ServerRequest, deps: SessionEndRout
 
     const requests    = payload.requests ?? [];
     const consoleLogs = payload.consoleLogs ?? [];
+    const endUrl      = payload.url ?? '';
+    const viewport    = payload.viewport ?? { w : 0, h : 0 };
+    const dpr         = payload.dpr ?? 1;
     let chunkSaved    = false;
+    let attachedMeta  = false;
+
+    const chunkEntries: Array<{ frameNumber : number, chunk : Record<string, unknown> }> = [];
 
     if( payload.chunk )
     {
-        const fallbackFn = typeof payload.chunk.fn === 'number' && Number.isInteger( payload.chunk.fn )
-            ? payload.chunk.fn
-            : 0;
-        const frameNumber = payload.frameNumber ?? fallbackFn;
+        chunkEntries.push({
+            frameNumber : resolveChunkFrameNumber( payload.chunk, payload.frameNumber ),
+            chunk       : payload.chunk
+        });
+    }
 
+    if( payload.chunks )
+    {
+        for( let i = 0; i < payload.chunks.length; i++ )
+        {
+            const extraChunk = payload.chunks[ i ]!;
+
+            chunkEntries.push({
+                frameNumber : resolveChunkFrameNumber( extraChunk ),
+                chunk       : extraChunk
+            });
+        }
+    }
+
+    for( let i = 0; i < chunkEntries.length; i++ )
+    {
+        const entry        = chunkEntries[ i ]!;
+        const entryReqs    = attachedMeta ? [] : requests;
+        const entryLogs    = attachedMeta ? [] : consoleLogs;
         const insertResult = await deps.chunks.insertIdempotent({
             projectKey  : payload.projectKey,
             sessionId   : payload.sessionId,
-            frameNumber : frameNumber,
-            url         : '',
-            viewport    : payload.viewport ?? { w : 0, h : 0 },
-            dpr         : payload.dpr ?? 1,
-            chunk       : payload.chunk,
-            requests    : requests,
-            consoleLogs : consoleLogs
+            frameNumber : entry.frameNumber,
+            url         : endUrl,
+            viewport    : viewport,
+            dpr         : dpr,
+            chunk       : entry.chunk,
+            requests    : entryReqs,
+            consoleLogs : entryLogs
         });
-
-        chunkSaved = insertResult.inserted;
 
         if( insertResult.inserted )
         {
-            const signals = countChunkSignals( payload.chunk );
+            chunkSaved   = true;
+            attachedMeta = true;
+            const signals = countChunkSignals( entry.chunk );
 
             await deps.sessions.recordChunkStats({
                 projectKey  : payload.projectKey,
                 sessionId   : payload.sessionId,
                 seenAt      : payload.endedAt,
+                ...( payload.url !== undefined ? { url : payload.url } : {}),
                 viewport    : payload.viewport,
                 chunkInc    : 1,
-                requestInc  : requests.length,
-                consoleLogs : consoleLogs,
+                requestInc  : entryReqs.length,
+                consoleLogs : entryLogs,
                 errorInc    : signals.errorCount,
                 flawInc     : signals.flawCount
             });
         }
     }
-    else if( requests.length > 0 || consoleLogs.length > 0 )
+
+    if( !attachedMeta && ( requests.length > 0 || consoleLogs.length > 0 ))
     {
+        await deps.chunks.appendOrInsertResidual({
+            projectKey  : payload.projectKey,
+            sessionId   : payload.sessionId,
+            seenAt      : payload.endedAt,
+            url         : endUrl,
+            viewport    : viewport,
+            dpr         : dpr,
+            requests    : requests,
+            consoleLogs : consoleLogs
+        });
+
         await deps.sessions.recordChunkStats({
             projectKey  : payload.projectKey,
             sessionId   : payload.sessionId,
             seenAt      : payload.endedAt,
+            ...( payload.url !== undefined ? { url : payload.url } : {}),
             viewport    : payload.viewport,
             chunkInc    : 0,
             requestInc  : requests.length,
@@ -88,6 +134,7 @@ export async function handleSessionEnd( req: ServerRequest, deps: SessionEndRout
         endedAt    : payload.endedAt,
         durationMs : payload.durationMs,
         reason     : payload.reason,
+        ...( payload.url !== undefined ? { url : payload.url } : {}),
         viewport   : payload.viewport
     });
 

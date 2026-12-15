@@ -88,6 +88,18 @@ export interface ChunkInsertResult
     compressedBytes : number
 }
 
+export interface ResidualInsertInput
+{
+    projectKey    : string
+    sessionId     : string
+    seenAt        : number
+    url           : string
+    viewport      : SessionViewportInfo
+    dpr           : number
+    requests      : RecordedNetworkRequest[]
+    consoleLogs ? : RecordedConsoleEntry[]
+}
+
 const CHUNK_COLLECTION_NAME = 'replay_chunks';
 const SECONDS_PER_DAY       = 86400;
 const MONGO_DUPLICATE_KEY   = 11000;
@@ -234,5 +246,62 @@ export class ChunkModel extends AbstractModel<ReplayChunkDBE, ReplayChunkDTO, Ch
             .toArray();
 
         return docs.map(( dbe ) => toChunkDTO( dbe, decode ));
+    }
+
+    async appendOrInsertResidual( input: ResidualInsertInput ): Promise<void>
+    {
+        const requests    = input.requests ?? [];
+        const consoleLogs = input.consoleLogs ?? [];
+
+        if( requests.length === 0 && consoleLogs.length === 0 ){ return }
+
+        const pushResidual = async (): Promise<boolean> =>
+        {
+            const latest = await this.collection.findOne(
+                { projectKey : input.projectKey, sessionId : input.sessionId },
+                { sort : { frameNumber : -1 }, projection : { _id : 1 } }
+            );
+
+            if( !latest ){ return false }
+
+            const pushDoc: Record<string, unknown> = {};
+
+            if( requests.length > 0 ){ pushDoc.requests = { $each : requests } }
+
+            if( consoleLogs.length > 0 ){ pushDoc.consoleLogs = { $each : consoleLogs } }
+
+            await this.collection.updateOne({ _id : latest._id }, { $push : pushDoc });
+
+            return true;
+        };
+
+        if( await pushResidual()){ return }
+
+        const emptyChunk =
+        {
+            v  : 3,
+            ts : input.seenAt,
+            d  : 0,
+            st : [ 0, 0, 0, 0, 0, 0, 0 ],
+            e  : []
+        };
+
+        const res = await this.insertIdempotent({
+            projectKey  : input.projectKey,
+            sessionId   : input.sessionId,
+            frameNumber : 0,
+            url         : input.url,
+            viewport    : input.viewport,
+            dpr         : input.dpr,
+            chunk       : emptyChunk,
+            requests    : requests,
+            consoleLogs : consoleLogs,
+            createdAt   : new Date( input.seenAt )
+        });
+
+        if( !res.inserted )
+        {
+            await pushResidual();
+        }
     }
 }

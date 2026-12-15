@@ -165,6 +165,7 @@ export interface SessionEndInput
     endedAt    : number
     durationMs : number
     reason     : string
+    url      ? : string
     viewport ? : SessionViewportInfo
 }
 
@@ -525,9 +526,40 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
             durationMs : input.durationMs
         };
 
+        if( input.url !== undefined && input.url !== '' )
+        {
+            setFields.url = input.url;
+        }
+
         if( input.viewport !== undefined )
         {
             setFields.viewport = input.viewport;
+        }
+
+        const setOnInsert: Record<string, unknown> =
+        {
+            _id             : await this.id(),
+            projectKey      : input.projectKey,
+            sessionId       : input.sessionId,
+            userId          : null,
+            metadata        : {},
+            referrer        : '',
+            title           : '',
+            browser         : null,
+            device          : null,
+            screen          : null,
+            pages           : [],
+            startedAt       : Math.max( 0, input.endedAt - input.durationMs ),
+            chunkCount      : 0,
+            requestCount    : 0,
+            consoleLogCount : 0,
+            errorCount      : 0,
+            flawCount       : 0
+        };
+
+        if( setFields.url === undefined )
+        {
+            setOnInsert.url = '';
         }
 
         await this.collection.updateOne(
@@ -538,27 +570,7 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
                 {
                     lastSeenAt : input.endedAt
                 },
-                $setOnInsert :
-                {
-                    _id             : await this.id(),
-                    projectKey      : input.projectKey,
-                    sessionId       : input.sessionId,
-                    userId          : null,
-                    metadata        : {},
-                    url             : '',
-                    referrer        : '',
-                    title           : '',
-                    browser         : null,
-                    device          : null,
-                    screen          : null,
-                    pages           : [],
-                    startedAt       : Math.max( 0, input.endedAt - input.durationMs ),
-                    chunkCount      : 0,
-                    requestCount    : 0,
-                    consoleLogCount : 0,
-                    errorCount      : 0,
-                    flawCount       : 0
-                }
+                $setOnInsert : setOnInsert
             },
             { upsert : true }
         );

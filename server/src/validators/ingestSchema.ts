@@ -79,10 +79,12 @@ export interface SessionEndPayload
     endedAt       : number
     durationMs    : number
     reason        : string
+    url         ? : string
     viewport    ? : SessionViewportInfo
     dpr         ? : number
     frameNumber ? : number
     chunk       ? : Record<string, unknown>
+    chunks      ? : Array<Record<string, unknown>>
     requests    ? : RecordedNetworkRequest[]
     consoleLogs ? : RecordedConsoleEntry[]
 }
@@ -323,10 +325,12 @@ const SESSION_END_SCHEMA: JsonSchema =
         endedAt     : { type : 'number', minimum : 0 },
         durationMs  : { type : 'number', minimum : 0 },
         reason      : { type : 'string', minLength : 1, maxLength : 64 },
+        url         : { type : 'string' },
         viewport    : VIEWPORT_SCHEMA,
         dpr         : { type : 'number', minimum : 0 },
         frameNumber : { type : 'integer', minimum : 0 },
         chunk       : CHUNK_OBJECT_SCHEMA,
+        chunks      : { type : 'array', items : CHUNK_OBJECT_SCHEMA },
         requests    : { type : 'array', items : NETWORK_REQUEST_SCHEMA },
         consoleLogs : { type : 'array', items : CONSOLE_ENTRY_SCHEMA }
     },
