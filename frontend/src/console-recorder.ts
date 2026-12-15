@@ -1,3 +1,11 @@
+import
+{
+    formatBoundedErrorStack,
+    isErrorLike,
+    truncateText
+}
+    from './internal/error-format';
+
 export type ConsoleLogLevel
     = 'log' | 'info' | 'warn' | 'error' | 'debug';
 
@@ -29,6 +37,9 @@ const DEFAULT_MAX_ENTRIES = 200;
 const MAX_ARGS            = 10;
 const MAX_ARG_LENGTH      = 1000;
 const MAX_MESSAGE_LENGTH  = 2000;
+const MAX_SERIALIZE_DEPTH = 3;
+const MAX_SERIALIZE_KEYS  = 30;
+const MAX_ERROR_FRAMES    = 4;
 
 export function resolveConsoleLevels( config?: RecordConsoleConfig ): ConsoleLogLevel[]
 {
@@ -63,24 +74,350 @@ export function resolveConsoleLevels( config?: RecordConsoleConfig ): ConsoleLog
     return out;
 }
 
-function truncateText( text: string, maxLen: number ): string
+function formatDomNode( node: { nodeType : number, nodeName : string, id? : unknown, className? : unknown } ): string
 {
-    return text.length > maxLen ? text.slice( 0, maxLen ) : text;
+    if( node.nodeType === 1 )
+    {
+        const tag = String( node.nodeName || 'element' ).toLowerCase();
+        const id  = typeof node.id === 'string' && node.id ? `#${ node.id }` : '';
+        const cls = typeof node.className === 'string' && node.className.trim()
+            ? `.${ node.className.trim().split( /\s+/ ).slice( 0, 2 ).join( '.' ) }`
+            : '';
+
+        return `<${ tag }${ id }${ cls }>`;
+    }
+
+    return `[Node ${ node.nodeName || node.nodeType }]`;
 }
 
-function formatError( err: Error ): string
+function isDomNode( val: object ): val is { nodeType : number, nodeName : string, id? : unknown, className? : unknown }
 {
-    const name = err.name || 'Error';
+    if( typeof Node !== 'undefined' && val instanceof Node ){ return true }
 
-    return err.message ? `${ name }: ${ err.message }` : name;
+    const rec = val as { nodeType? : unknown, nodeName? : unknown };
+
+    return typeof rec.nodeType === 'number' && typeof rec.nodeName === 'string';
+}
+
+function isRegExpLike( val: object ): val is RegExp
+{
+    return val instanceof RegExp || Object.prototype.toString.call( val ) === '[object RegExp]';
+}
+
+function isDateLike( val: object ): val is Date
+{
+    return val instanceof Date || Object.prototype.toString.call( val ) === '[object Date]';
+}
+
+type SerializeState
+    =
+        {
+            buf : string
+        };
+
+function appendBounded( state: SerializeState, chunk: string ): boolean
+{
+    if( state.buf.length >= MAX_ARG_LENGTH ){ return false }
+
+    const rem = MAX_ARG_LENGTH - state.buf.length;
+    state.buf += chunk.length > rem ? chunk.slice( 0, rem ) : chunk;
+
+    return state.buf.length < MAX_ARG_LENGTH;
+}
+
+function serializeBoundedValue( val: unknown, depth: number, seen: WeakSet<object>, state: SerializeState ): void
+{
+    if( state.buf.length >= MAX_ARG_LENGTH ){ return }
+
+    if( val === null )
+    {
+        appendBounded( state, 'null' );
+
+        return;
+    }
+
+    if( val === undefined )
+    {
+        appendBounded( state, 'undefined' );
+
+        return;
+    }
+
+    const t = typeof val;
+
+    if( t === 'string' )
+    {
+        appendBounded( state, JSON.stringify( truncateText( val as string, MAX_ARG_LENGTH )));
+
+        return;
+    }
+
+    if( t === 'number' )
+    {
+        appendBounded( state, Number.isFinite( val as number ) ? String( val ) : 'null' );
+
+        return;
+    }
+
+    if( t === 'boolean' )
+    {
+        appendBounded( state, val ? 'true' : 'false' );
+
+        return;
+    }
+
+    if( t === 'bigint' || t === 'symbol' )
+    {
+        appendBounded( state, JSON.stringify( truncateText( String( val ), MAX_ARG_LENGTH )));
+
+        return;
+    }
+
+    if( t === 'function' )
+    {
+        const fn = val as ( ...args: unknown[] ) => unknown;
+        appendBounded( state, JSON.stringify( fn.name ? `[Function: ${ fn.name }]` : '[Function]' ));
+
+        return;
+    }
+
+    if( t !== 'object' )
+    {
+        appendBounded( state, JSON.stringify( String( val )));
+
+        return;
+    }
+
+    const obj = val as object;
+
+    if( isErrorLike( obj ))
+    {
+        appendBounded( state, JSON.stringify( truncateText( formatBoundedErrorStack( obj, MAX_ERROR_FRAMES ), MAX_ARG_LENGTH )));
+
+        return;
+    }
+
+    if( isDateLike( obj ))
+    {
+        const ms = obj.getTime();
+        appendBounded( state, Number.isNaN( ms ) ? '"Invalid Date"' : JSON.stringify( obj.toISOString()));
+
+        return;
+    }
+
+    if( isRegExpLike( obj ))
+    {
+        appendBounded( state, JSON.stringify( String( obj )));
+
+        return;
+    }
+
+    if( isDomNode( obj ))
+    {
+        appendBounded( state, JSON.stringify( formatDomNode( obj )));
+
+        return;
+    }
+
+    if( seen.has( obj ))
+    {
+        appendBounded( state, '"[Circular]"' );
+
+        return;
+    }
+
+    const toJson = ( obj as { toJSON? : unknown }).toJSON;
+
+    if( typeof toJson === 'function' )
+    {
+        seen.add( obj );
+
+        try
+        {
+            const converted = ( toJson as ( this: object ) => unknown ).call( obj );
+            serializeBoundedValue( converted, depth, seen, state );
+        }
+        catch
+        {
+            appendBounded( state, '"[Unserializable]"' );
+        }
+        finally
+        {
+            seen.delete( obj );
+        }
+
+        return;
+    }
+
+    if( obj instanceof Map )
+    {
+        if( depth >= MAX_SERIALIZE_DEPTH )
+        {
+            appendBounded( state, `"[Map(${ obj.size })]"` );
+
+            return;
+        }
+
+        seen.add( obj );
+
+        try
+        {
+            appendBounded( state, `Map(${ obj.size }){` );
+            let count = 0;
+
+            for( const [ k, v ] of obj.entries())
+            {
+                if( state.buf.length >= MAX_ARG_LENGTH ){ break }
+
+                if( count >= MAX_SERIALIZE_KEYS )
+                {
+                    appendBounded( state, ',...' );
+                    break;
+                }
+
+                if( count > 0 ){ appendBounded( state, ',' ) }
+
+                serializeBoundedValue( k, depth + 1, seen, state );
+                appendBounded( state, '=>' );
+                serializeBoundedValue( v, depth + 1, seen, state );
+                count += 1;
+            }
+
+            appendBounded( state, '}' );
+        }
+        finally
+        {
+            seen.delete( obj );
+        }
+
+        return;
+    }
+
+    if( obj instanceof Set )
+    {
+        if( depth >= MAX_SERIALIZE_DEPTH )
+        {
+            appendBounded( state, `"[Set(${ obj.size })]"` );
+
+            return;
+        }
+
+        seen.add( obj );
+
+        try
+        {
+            appendBounded( state, `Set(${ obj.size })[` );
+            let count = 0;
+
+            for( const item of obj.values())
+            {
+                if( state.buf.length >= MAX_ARG_LENGTH ){ break }
+
+                if( count >= MAX_SERIALIZE_KEYS )
+                {
+                    appendBounded( state, ',...' );
+                    break;
+                }
+
+                if( count > 0 ){ appendBounded( state, ',' ) }
+
+                serializeBoundedValue( item, depth + 1, seen, state );
+                count += 1;
+            }
+
+            appendBounded( state, ']' );
+        }
+        finally
+        {
+            seen.delete( obj );
+        }
+
+        return;
+    }
+
+    if( Array.isArray( obj ))
+    {
+        if( depth >= MAX_SERIALIZE_DEPTH )
+        {
+            appendBounded( state, `"[Array(${ obj.length })]"` );
+
+            return;
+        }
+
+        seen.add( obj );
+
+        try
+        {
+            appendBounded( state, '[' );
+            const limit = Math.min( obj.length, MAX_SERIALIZE_KEYS );
+
+            for( let i = 0; i < limit && state.buf.length < MAX_ARG_LENGTH; i++ )
+            {
+                if( i > 0 ){ appendBounded( state, ',' ) }
+
+                const item = obj[ i ];
+                serializeBoundedValue( item === undefined ? null : item, depth + 1, seen, state );
+            }
+
+            if( obj.length > limit ){ appendBounded( state, ',...' ) }
+
+            appendBounded( state, ']' );
+        }
+        finally
+        {
+            seen.delete( obj );
+        }
+
+        return;
+    }
+
+    if( depth >= MAX_SERIALIZE_DEPTH )
+    {
+        appendBounded( state, '"[Object]"' );
+
+        return;
+    }
+
+    seen.add( obj );
+
+    try
+    {
+        appendBounded( state, '{' );
+        const keys  = Object.keys( obj );
+        const limit = Math.min( keys.length, MAX_SERIALIZE_KEYS );
+        let wrote   = 0;
+
+        for( let i = 0; i < limit && state.buf.length < MAX_ARG_LENGTH; i++ )
+        {
+            const k = keys[ i ]!;
+            let v: unknown;
+
+            try { v = ( obj as Record<string, unknown> )[ k ] }
+            catch { v = '[Thrown]' }
+
+            if( v === undefined || typeof v === 'function' || typeof v === 'symbol' ){ continue }
+
+            if( wrote > 0 ){ appendBounded( state, ',' ) }
+
+            appendBounded( state, JSON.stringify( k ));
+            appendBounded( state, ':' );
+            serializeBoundedValue( v, depth + 1, seen, state );
+            wrote += 1;
+        }
+
+        if( keys.length > limit ){ appendBounded( state, `${ wrote > 0 ? ',' : '' }...` ) }
+
+        appendBounded( state, '}' );
+    }
+    finally
+    {
+        seen.delete( obj );
+    }
 }
 
 function serializeConsoleArg( arg: unknown ): string
 {
-    if( typeof arg === 'string' )
-    {
-        return truncateText( arg, MAX_ARG_LENGTH );
-    }
+    if( typeof arg === 'string' ){ return truncateText( arg, MAX_ARG_LENGTH ) }
 
     if( arg === null ){ return 'null' }
 
@@ -96,50 +433,25 @@ function serializeConsoleArg( arg: unknown ): string
         return arg.name ? `[Function: ${ arg.name }]` : '[Function]';
     }
 
-    if( arg instanceof Error )
+    if( isErrorLike( arg ))
     {
-        return truncateText( formatError( arg ), MAX_ARG_LENGTH );
+        return truncateText( formatBoundedErrorStack( arg, MAX_ERROR_FRAMES ), MAX_ARG_LENGTH );
     }
 
     if( typeof arg === 'object' )
     {
-        try
-        {
-            const fast = JSON.stringify( arg );
+        const obj = arg as object;
 
-            if( fast !== undefined )
-            {
-                return truncateText( fast, MAX_ARG_LENGTH );
-            }
-        }
-        catch
-        {
-            // Fall through to circular-safe serialization
-        }
+        if( isRegExpLike( obj )){ return truncateText( String( obj ), MAX_ARG_LENGTH ) }
+
+        if( isDomNode( obj )){ return truncateText( formatDomNode( obj ), MAX_ARG_LENGTH ) }
 
         try
         {
-            const seen = new WeakSet<object>();
-            const safe = JSON.stringify( arg, ( _key: string, val: unknown ): unknown =>
-            {
-                if( typeof val === 'bigint' ){ return String( val ) }
+            const state: SerializeState = { buf : '' };
+            serializeBoundedValue( obj, 0, new WeakSet<object>(), state );
 
-                if( val instanceof Error ){ return formatError( val ) }
-
-                if( val && typeof val === 'object' )
-                {
-                    if( seen.has( val )){ return '[Circular]' }
-
-                    seen.add( val );
-                }
-
-                return val;
-            });
-
-            if( safe !== undefined )
-            {
-                return truncateText( safe, MAX_ARG_LENGTH );
-            }
+            if( state.buf ){ return truncateText( state.buf, MAX_ARG_LENGTH ) }
         }
         catch
         {
@@ -166,6 +478,7 @@ export class ConsoleRecorder
     #active     = false;
     #inCapture  = false;
     #originals  : Partial<{ [ K in ConsoleLogLevel ] : ConsoleMethod }> = {};
+    #patched    : Partial<{ [ K in ConsoleLogLevel ] : ConsoleMethod }> = {};
 
     constructor( options: ConsoleRecorderOptions = {})
     {
@@ -196,9 +509,7 @@ export class ConsoleRecorder
 
             if( typeof orig !== 'function' ){ continue }
 
-            this.#originals[ level ] = orig as ConsoleMethod;
-
-            console[ level ] = function patchedConsole( ...args: unknown[] ): void
+            const patched: ConsoleMethod = function patchedConsole( ...args: unknown[] ): void
             {
                 if( self.#active && !self.#inCapture )
                 {
@@ -220,6 +531,17 @@ export class ConsoleRecorder
 
                 orig.apply( console, args );
             };
+
+            try
+            {
+                console[ level ]         = patched;
+                this.#originals[ level ] = orig as ConsoleMethod;
+                this.#patched[ level ]   = patched;
+            }
+            catch
+            {
+                // Ignore non-writable console properties
+            }
         }
     }
 
@@ -233,16 +555,25 @@ export class ConsoleRecorder
         {
             for( const level of this.#levels )
             {
-                const orig = this.#originals[ level ];
+                const orig    = this.#originals[ level ];
+                const patched = this.#patched[ level ];
 
-                if( orig )
+                if( orig && patched && console[ level ] === patched )
                 {
-                    console[ level ] = orig;
+                    try
+                    {
+                        console[ level ] = orig;
+                    }
+                    catch
+                    {
+                        // Ignore non-writable console properties
+                    }
                 }
             }
         }
 
         this.#originals = {};
+        this.#patched   = {};
     }
 
     drain(): RecordedConsoleEntry[]

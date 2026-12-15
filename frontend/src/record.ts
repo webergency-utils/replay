@@ -14,6 +14,9 @@ export type RecordInputMode
 export type RecordPageTrigger
     = 'pushState' | 'replaceState' | 'popstate' | 'hashchange' | 'navigation';
 
+export type RecordStartStrategy
+    = 'idle' | 'after-load' | 'immediate';
+
 export type RecordViewportInfo
     =
         {
@@ -55,20 +58,22 @@ export type RecordDeviceInfo
 export type RecordInitConfig
     =
         {
-            projectKey       : string
-            endPoint         : string
-            inputMode      ? : RecordInputMode
-            recordRequests ? : boolean
-            recordConsole  ? : RecordConsoleConfig
-            autoStart      ? : boolean
+            projectKey      : string
+            endPoint        : string
+            inputMode     ? : RecordInputMode
+            recordRequests? : boolean
+            recordConsole ? : RecordConsoleConfig
+            autoStart     ? : boolean
+            startStrategy ? : RecordStartStrategy
             chunkIntervalMs? : number
-            mode           ? : ReplayCaptureMode
-            ignoreSelector ? : string
-            maskSelector   ? : string
-            headers        ? : { [ key: string ] : string }
-            persistSession ? : boolean
+            mode          ? : ReplayCaptureMode
+            ignoreSelector? : string
+            maskSelector  ? : string
+            noAnimSelector? : string
+            headers       ? : { [ key: string ] : string }
+            persistSession? : boolean
             sessionTimeoutMs? : number
-            onError        ? : ( error: unknown ) => void
+            onError       ? : ( error: unknown ) => void
         };
 
 type NormalizedConfig
@@ -80,10 +85,12 @@ type NormalizedConfig
             recordRequests   : boolean
             recordConsole    : ConsoleLogLevel[]
             autoStart        : boolean
+            startStrategy    : RecordStartStrategy
             chunkIntervalMs  : number
             mode             : ReplayCaptureMode
             ignoreSelector ? : string
             maskSelector   ? : string
+            noAnimSelector ? : string
             headers          : { [ key: string ] : string }
             persistSession   : boolean
             sessionTimeoutMs : number
@@ -111,6 +118,9 @@ type PendingChunkCapture
 
 const DEFAULT_CHUNK_INTERVAL_MS  = 5000;
 const DEFAULT_SESSION_TIMEOUT_MS = 30 * 60 * 1000;
+const SAVE_DEBOUNCE_MS           = 500;
+const MAX_KEEPALIVE_BYTES        = 65536;
+const MAX_END_URL_CHARS          = 2048;
 const SESSION_STORAGE_PREFIX     = '__webergency_replay_session__:';
 const JSON_MIME                  = 'application/json';
 const BEACON_MIME                = 'text/plain;charset=UTF-8';
@@ -369,26 +379,37 @@ function getFetchFn(): typeof fetch | null
 
 export class Record
 {
-    #cfg      : NormalizedConfig | null = null;
-    #rec      : ReplayRecorder | null = null;
-    #net      : NetworkRecorder | null = null;
-    #con      : ConsoleRecorder | null = null;
-    #sid      : string | null = null;
-    #uid      : string | null = null;
-    #meta     : { [ key: string ] : unknown } = {};
-    #on       = false;
-    #ending   = false;
-    #ended    = false;
-    #t0       = 0;
-    #p0       = 0;
-    #url      = '';
-    #seq      = 0;
-    #off      = 0;
-    #from     : string | null = null;
-    #unloaded = false;
-    #uChunk   : PendingChunkCapture | null = null;
-    #sChunk   : PendingChunkCapture | null = null;
-    #offs     : Array<() => void> = [];
+    #cfg         : NormalizedConfig | null = null;
+    #rec         : ReplayRecorder | null = null;
+    #net         : NetworkRecorder | null = null;
+    #con         : ConsoleRecorder | null = null;
+    #sid         : string | null = null;
+    #recSid      : string | null = null;
+    #uid         : string | null = null;
+    #meta        : { [ key: string ] : unknown } = {};
+    #on          = false;
+    #recStarted  = false;
+    #stopping    = false;
+    #stopPromise : Promise<void> | null = null;
+    #ending      = false;
+    #ended       = false;
+    #t0          = 0;
+    #p0          = 0;
+    #url         = '';
+    #seq         = 0;
+    #off         = 0;
+    #from        : string | null = null;
+    #unloaded    = false;
+    #pageHidden  = false;
+    #uChunks     : PendingChunkCapture[] = [];
+    #sChunks     : PendingChunkCapture[] = [];
+    #inFlight    = new Set<Promise<void>>();
+    #saveTimer   : ReturnType<typeof setTimeout> | null = null;
+    #savedFn     : number | undefined = undefined;
+    #cancelBoot  : (() => void ) | null = null;
+    #offs        : Array<() => void> = [];
+    #unloadOffs  : Array<() => void> = [];
+    #recFirst    = false;
 
     init( config: RecordInitConfig ): this
     {
@@ -402,18 +423,58 @@ export class Record
             throw new Error( 'Record.init requires a non-empty endPoint' );
         }
 
+        const prevCfg = this.#cfg;
+        const wasOn   = this.#on;
+
+        this.#cancelPendingBoot();
+        this.#clearSaveTimer();
+
         if( this.#on )
         {
             this.#unbind();
             this.#net?.stop();
-            this.#con?.stop();
-            this.#rec?.stop();
-            this.#on = false;
+
+            if( this.#recFirst || !this.#recStarted ){ this.#con?.stop() }
+
+            if( this.#recStarted )
+            {
+                this.#rec?.stop();
+
+                if( !this.#recFirst ){ this.#con?.stop() }
+            }
+
+            this.#on         = false;
+            this.#recStarted = false;
         }
+
+        if( prevCfg !== null )
+        {
+            if( wasOn ){ storeOp( prevCfg.projectKey ) }
+
+            this.#sid    = null;
+            this.#uid    = null;
+            this.#meta   = {};
+            this.#ending = false;
+            this.#ended  = false;
+        }
+        else if( this.#ended )
+        {
+            this.#sid   = null;
+            this.#ended = false;
+        }
+
+        this.#recSid     = null;
+        this.#unloaded   = false;
+        this.#pageHidden = false;
+        this.#recFirst   = false;
+        this.#uChunks    = [];
+        this.#sChunks    = [];
+        this.#savedFn    = undefined;
 
         const projectKey       = config.projectKey.trim();
         const endPoint         = normalizeEndPoint( config.endPoint );
         const inputMode        = config.inputMode ?? 'mask';
+        const startStrategy    = config.startStrategy ?? 'idle';
         const consoleLevels    = resolveConsoleLevels( config.recordConsole );
         const persistSession   = config.persistSession !== false;
         const sessionTimeoutMs = typeof config.sessionTimeoutMs === 'number' && Number.isFinite( config.sessionTimeoutMs ) && config.sessionTimeoutMs >= 0
@@ -428,29 +489,25 @@ export class Record
             recordRequests   : Boolean( config.recordRequests ),
             recordConsole    : consoleLevels,
             autoStart        : Boolean( config.autoStart ),
+            startStrategy    : startStrategy,
             chunkIntervalMs  : config.chunkIntervalMs ?? DEFAULT_CHUNK_INTERVAL_MS,
             mode             : config.mode ?? 'continuous',
             ignoreSelector   : config.ignoreSelector,
             maskSelector     : config.maskSelector,
+            noAnimSelector   : config.noAnimSelector,
             headers          : config.headers ? { ...config.headers } : {},
             persistSession   : persistSession,
             sessionTimeoutMs : sessionTimeoutMs,
             onError          : config.onError
         };
 
-        if( this.#ended )
-        {
-            this.#sid   = null;
-            this.#ended = false;
-        }
-
         const stored = persistSession ? readPersisted( projectKey ) : null;
 
         if( stored && ( Date.now() - stored.lastActivityAt ) <= sessionTimeoutMs )
         {
-            this.#sid = stored.sessionId;
-            this.#t0  = stored.startedAt;
-            this.#off = stored.lastFrameNumber;
+            this.#sid  = stored.sessionId;
+            this.#t0   = stored.startedAt;
+            this.#off  = stored.lastFrameNumber;
             this.#from = stored.lastUrl;
 
             if( this.#uid === null && stored.userId !== null ){ this.#uid = stored.userId }
@@ -473,6 +530,7 @@ export class Record
             maskAllInputs    : inputMode !== 'clearText',
             ignoreSelector   : this.#cfg.ignoreSelector,
             maskSelector     : this.#cfg.maskSelector,
+            ...( this.#cfg.noAnimSelector !== undefined ? { noAnimSelector : this.#cfg.noAnimSelector } : {}),
             onTransportError : this.#cfg.onError,
             onFlush          : ( payload: ReplayRecording, meta: ReplayFlushMeta ) => this.#flush( payload, meta )
         });
@@ -489,22 +547,34 @@ export class Record
     {
         if( !this.#cfg || !this.#rec ){ throw new Error( 'Record.init must be called before Record.start' ) }
 
-        if( this.#on ){ return }
+        if( this.#on || this.#stopping ){ return }
 
-        const now      = Date.now();
-        this.#on       = true;
-        this.#ending   = false;
-        this.#ended    = false;
-        this.#unloaded = false;
-        this.#uChunk   = null;
-        this.#sChunk   = null;
-        this.#p0       = now;
-        this.#url      = readUrl();
+        const now        = Date.now();
+        this.#on         = true;
+        this.#recStarted = false;
+        this.#ending     = false;
+        this.#ended      = false;
+        this.#unloaded   = false;
+        this.#pageHidden = false;
+        this.#recSid     = null;
+        this.#recFirst   = this.#cfg.startStrategy === 'immediate';
+        this.#uChunks    = [];
+        this.#sChunks    = [];
+        this.#savedFn    = undefined;
+        this.#p0         = now;
+        this.#url        = readUrl();
 
-        this.#rec.start();
+        if( this.#recFirst )
+        {
+            this.#recStarted = true;
+            this.#rec.start();
+        }
+
         this.#net?.start();
         this.#con?.start();
         this.#bind();
+
+        if( !this.#recFirst ){ this.#scheduleBoot() }
 
         if( this.#from !== null )
         {
@@ -513,7 +583,7 @@ export class Record
 
             if( this.#t0 <= 0 ){ this.#t0 = now }
 
-            this.#save();
+            this.#save( undefined, true );
             void this.#post( '/session/page', {
                 projectKey : this.#cfg.projectKey,
                 sessionId  : this.getSessionID(),
@@ -529,7 +599,7 @@ export class Record
         }
 
         this.#t0 = now;
-        this.#save( 0 );
+        this.#save( 0, true );
 
         void this.#post( '/session/start', {
             projectKey : this.#cfg.projectKey,
@@ -595,59 +665,194 @@ export class Record
 
     async stop(): Promise<void>
     {
+        if( this.#stopPromise ){ return this.#stopPromise }
+
         if( !this.#on || !this.#cfg || !this.#rec ){ return }
 
-        this.#on     = false;
-        this.#ending = true;
-        this.#ended  = true;
-        this.#sChunk = null;
+        this.#stopPromise = this.#runStop();
 
-        storeOp( this.#cfg.projectKey );
+        return this.#stopPromise;
+    }
+
+    async #runStop(): Promise<void>
+    {
+        const cfg      = this.#cfg!;
+        const rec      = this.#rec!;
+        this.#stopping = true;
+        this.#on       = false;
+        this.#ended    = true;
+        this.#sChunks  = [];
+
+        this.#cancelPendingBoot();
+        this.#clearSaveTimer();
+        storeOp( cfg.projectKey );
         this.#unbind();
 
         const requests    = this.#net ? this.#net.drain() : [];
         this.#net?.stop();
         const consoleLogs = this.#con ? this.#con.drain() : [];
-        this.#con?.stop();
+
+        if( this.#recFirst || !this.#recStarted ){ this.#con?.stop() }
 
         try
         {
-            await ( this.#cfg.mode === 'ring-buffer' ? this.#rec.flushClip() : this.#rec.flushChunk());
-        }
-        catch( err )
-        {
-            this.#err( err );
+            while( this.#inFlight.size > 0 )
+            {
+                await Promise.allSettled([ ...this.#inFlight ]);
+            }
+
+            if( this.#recStarted )
+            {
+                this.#ending = true;
+
+                try
+                {
+                    await ( cfg.mode === 'ring-buffer' ? rec.flushClip() : rec.flushChunk());
+                }
+                catch( err )
+                {
+                    this.#err( err );
+                }
+                finally
+                {
+                    this.#ending = false;
+                    rec.stop();
+                    this.#recStarted = false;
+
+                    if( !this.#recFirst ){ this.#con?.stop() }
+                }
+            }
+
+            const endedAt    = nowMs();
+            const stopChunks = this.#sChunks.splice( 0 );
+
+            if( stopChunks.length > 1 )
+            {
+                for( let i = 0; i < stopChunks.length - 1; i++ )
+                {
+                    const sc = stopChunks[ i ]!;
+
+                    await this.#post( '/session/chunk', {
+                        projectKey  : cfg.projectKey,
+                        sessionId   : this.getSessionID(),
+                        frameNumber : sc.frameNumber,
+                        sentAt      : endedAt,
+                        url         : this.#url || readUrl(),
+                        viewport    : readViewport(),
+                        dpr         : readDpr(),
+                        chunk       : sc.chunk,
+                        requests    : []
+                    }, true );
+                }
+            }
+
+            const finalChunk = stopChunks.length > 0 ? stopChunks[ stopChunks.length - 1 ]! : null;
+
+            await this.#post( '/session/end', this.#endBody( endedAt, 'stop', finalChunk, [], requests, consoleLogs ));
         }
         finally
         {
-            this.#ending = false;
-            this.#rec.stop();
+            this.#ending      = false;
+            this.#stopping    = false;
+            this.#stopPromise = null;
+        }
+    }
+
+    #scheduleBoot(): void
+    {
+        if( !this.#on || !this.#cfg || !this.#rec || this.#recStarted ){ return }
+
+        this.#cancelPendingBoot();
+
+        const strategy  = this.#cfg.startStrategy;
+        const targetRec = this.#rec;
+
+        const boot = (): void =>
+        {
+            this.#cancelBoot = null;
+
+            if( !this.#on || this.#stopping || this.#ended || this.#rec !== targetRec || this.#recStarted ){ return }
+
+            this.#recStarted = true;
+            targetRec.start();
+            this.#bindUnload();
+        };
+
+        if( strategy === 'immediate' )
+        {
+            boot();
+
+            return;
         }
 
-        const endedAt   = nowMs();
-        const stopChunk = this.#sChunk as PendingChunkCapture | null;
-        this.#sChunk    = null;
+        if( strategy === 'after-load' )
+        {
+            if( typeof document === 'undefined' || document.readyState === 'complete' || typeof window === 'undefined' )
+            {
+                boot();
 
-        await this.#post( '/session/end', this.#endBody( endedAt, 'stop', stopChunk, requests, consoleLogs ));
+                return;
+            }
+
+            const onLoad = (): void =>
+            {
+                window.removeEventListener( 'load', onLoad );
+                boot();
+            };
+
+            window.addEventListener( 'load', onLoad );
+            this.#cancelBoot = (): void => window.removeEventListener( 'load', onLoad );
+
+            return;
+        }
+
+        const w = typeof window !== 'undefined' ? window : undefined;
+
+        if( w && typeof w.requestIdleCallback === 'function' )
+        {
+            const id         = w.requestIdleCallback( boot );
+            this.#cancelBoot = (): void => w.cancelIdleCallback?.( id );
+
+            return;
+        }
+
+        const timerId    = setTimeout( boot, 1 );
+        this.#cancelBoot = (): void => clearTimeout( timerId );
+    }
+
+    #cancelPendingBoot(): void
+    {
+        if( this.#cancelBoot )
+        {
+            this.#cancelBoot();
+            this.#cancelBoot = null;
+        }
     }
 
     #endBody(
         endedAt: number,
         reason: string,
         c: PendingChunkCapture | null,
+        extra: PendingChunkCapture[],
         r: RecordedNetworkRequest[],
-        l: RecordedConsoleEntry[]
+        l: RecordedConsoleEntry[],
+        includeUrl = true
     ): { [ key: string ] : unknown }
     {
+        const rawUrl = this.#url || readUrl();
+        const url    = rawUrl.length > MAX_END_URL_CHARS ? rawUrl.slice( 0, MAX_END_URL_CHARS ) : rawUrl;
+
         return {
             projectKey : this.#cfg!.projectKey,
             sessionId  : this.getSessionID(),
             endedAt    : endedAt,
             durationMs : Math.max( 0, endedAt - this.#t0 ),
             reason     : reason,
+            ...( includeUrl && url ? { url : url } : {}),
             viewport   : readViewport(),
             dpr        : readDpr(),
             ...( c ? { frameNumber : c.frameNumber, chunk : c.chunk } : {}),
+            ...( extra.length > 0 ? { chunks : extra.map(( item ) => item.chunk ) } : {}),
             ...( r.length > 0 ? { requests : r } : {}),
             ...( l.length > 0 ? { consoleLogs : l } : {})
         };
@@ -661,19 +866,51 @@ export class Record
         catch {}
     }
 
-    #save( lastFrameNumber?: number ): void
+    #clearSaveTimer(): void
     {
-        if( !this.#cfg?.persistSession ){ return }
+        if( this.#saveTimer !== null )
+        {
+            clearTimeout( this.#saveTimer );
+            this.#saveTimer = null;
+        }
+    }
+
+    #writeSaved(): void
+    {
+        if( !this.#cfg?.persistSession || this.#ended || this.#stopping ){ return }
 
         storeOp( this.#cfg.projectKey, {
             sessionId       : this.getSessionID(),
             startedAt       : this.#t0 || Date.now(),
             lastActivityAt  : Date.now(),
-            lastFrameNumber : lastFrameNumber ?? ( this.#off + this.#seq ),
+            lastFrameNumber : this.#savedFn ?? ( this.#off + this.#seq ),
             lastUrl         : this.#url || readUrl(),
             userId          : this.#uid,
             metadata        : { ...this.#meta }
         });
+    }
+
+    #save( lastFrameNumber?: number, immediate = false ): void
+    {
+        if( !this.#cfg?.persistSession ){ return }
+
+        if( lastFrameNumber !== undefined ){ this.#savedFn = lastFrameNumber }
+
+        if( immediate )
+        {
+            this.#clearSaveTimer();
+            this.#writeSaved();
+
+            return;
+        }
+
+        if( this.#saveTimer !== null ){ return }
+
+        this.#saveTimer = setTimeout(() =>
+        {
+            this.#saveTimer = null;
+            this.#writeSaved();
+        }, SAVE_DEBOUNCE_MS );
     }
 
     #nextFn( payload: ReplayRecording, meta: ReplayFlushMeta ): number
@@ -692,6 +929,17 @@ export class Record
 
     #flush( payload: ReplayRecording, meta: ReplayFlushMeta ): Promise<void> | void
     {
+        if( payload.sid )
+        {
+            if( this.#recSid !== null && payload.sid !== this.#recSid )
+            {
+                this.#off += this.#seq;
+                this.#seq  = 0;
+            }
+
+            this.#recSid = payload.sid;
+        }
+
         const fn      = this.#nextFn( payload, meta );
         const sid     = this.getSessionID();
         const shiftMs = this.#t0 > 0 ? Math.max( 0, this.#p0 - this.#t0 ) : 0;
@@ -706,7 +954,7 @@ export class Record
 
         if( meta.isUnload )
         {
-            this.#uChunk = { frameNumber : fn, chunk : chunk };
+            this.#uChunks.push({ frameNumber : fn, chunk : chunk });
             this.#save( fn );
 
             return;
@@ -714,19 +962,18 @@ export class Record
 
         if( this.#ending )
         {
-            this.#sChunk = { frameNumber : fn, chunk : chunk };
+            this.#sChunks.push({ frameNumber : fn, chunk : chunk });
 
             return;
         }
 
-        if( !this.#on || !this.#cfg ){ return }
+        if(( !this.#on && !this.#stopping ) || !this.#cfg ){ return }
 
         this.#save( fn );
 
         const requests    = this.#net ? this.#net.drain() : [];
         const consoleLogs = this.#con ? this.#con.drain() : [];
-
-        return this.#post( '/session/chunk', {
+        const p           = this.#post( '/session/chunk', {
             projectKey  : this.#cfg.projectKey,
             sessionId   : sid,
             frameNumber : fn,
@@ -737,7 +984,14 @@ export class Record
             chunk       : chunk,
             requests    : requests,
             ...( consoleLogs.length > 0 ? { consoleLogs : consoleLogs } : {})
-        }, true );
+        }, true, true ).finally(() =>
+        {
+            this.#inFlight.delete( p );
+        });
+
+        this.#inFlight.add( p );
+
+        return p;
     }
 
     #ident( extra: { [ key: string ] : unknown } ): Promise<void>
@@ -762,7 +1016,7 @@ export class Record
 
         const fromUrl = this.#url;
         this.#url     = nextUrl;
-        this.#save();
+        this.#save( undefined, true );
 
         void this.#post( '/session/page', {
             projectKey : this.#cfg.projectKey,
@@ -776,24 +1030,15 @@ export class Record
         });
     }
 
-    #unload( reason: 'pagehide' | 'visibilitychange' ): void
+    #sendUnload( path: string, json: string ): void
     {
-        if( !this.#on || !this.#cfg || this.#unloaded ){ return }
+        if( !this.#cfg ){ return }
 
-        this.#unloaded = true;
-        this.#save();
+        const url              = `${ this.#cfg.endPoint }${ path }`;
+        const hasCustomHeaders = Object.keys( this.#cfg.headers ).length > 0;
+        let sent               = false;
 
-        const endedAt = Date.now();
-        const uChunk  = this.#uChunk;
-        this.#uChunk  = null;
-
-        const reqs = this.#net ? this.#net.drain() : [];
-        const logs = this.#con ? this.#con.drain() : [];
-        const url  = `${ this.#cfg.endPoint }/session/end`;
-        const json = this.#serEnd( endedAt, reason, uChunk, reqs, logs );
-        let sent   = false;
-
-        if( typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function' )
+        if( !hasCustomHeaders && typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function' )
         {
             try { sent = navigator.sendBeacon( url, new Blob([ json ], { type : BEACON_MIME })) }
             catch { sent = false }
@@ -821,20 +1066,93 @@ export class Record
         }
     }
 
+    #unload( reason: 'pagehide' | 'visibilitychange' ): void
+    {
+        if( !this.#on || !this.#cfg ){ return }
+
+        if( reason === 'visibilitychange' && this.#unloaded ){ return }
+
+        if( reason === 'pagehide' && this.#pageHidden ){ return }
+
+        this.#unloaded = true;
+
+        if( reason === 'pagehide' )
+        {
+            this.#pageHidden = true;
+            this.#cancelPendingBoot();
+        }
+
+        this.#save( undefined, true );
+
+        const endedAt = Date.now();
+        const uChunks = this.#uChunks.splice( 0 );
+        const reqs    = this.#net ? this.#net.drain() : [];
+        const logs    = this.#con ? this.#con.drain() : [];
+
+        if( uChunks.length > 1 )
+        {
+            const combined = this.#serEnd( endedAt, reason, uChunks[ 0 ]!, uChunks.slice( 1 ), reqs, logs );
+
+            if( measureUtf8Bytes( combined ) <= DEFAULT_UNLOAD_BEACON_CAP_BYTES )
+            {
+                this.#sendUnload( '/session/end', combined );
+
+                return;
+            }
+
+            const sid     = this.getSessionID();
+            const curUrl  = this.#url || readUrl();
+            const vp      = readViewport();
+            const dpr     = readDpr();
+
+            for( let i = 0; i < uChunks.length - 1; i++ )
+            {
+                const uc        = uChunks[ i ]!;
+                const chunkJson = JSON.stringify({
+                    projectKey  : this.#cfg.projectKey,
+                    sessionId   : sid,
+                    frameNumber : uc.frameNumber,
+                    sentAt      : endedAt,
+                    url         : curUrl,
+                    viewport    : vp,
+                    dpr         : dpr,
+                    chunk       : uc.chunk,
+                    requests    : []
+                });
+                this.#sendUnload( '/session/chunk', chunkJson );
+            }
+
+            const lastChunk = uChunks[ uChunks.length - 1 ]!;
+            this.#sendUnload( '/session/end', this.#serEnd( endedAt, reason, lastChunk, [], reqs, logs ));
+
+            return;
+        }
+
+        const json = this.#serEnd( endedAt, reason, uChunks[ 0 ] ?? null, [], reqs, logs );
+        this.#sendUnload( '/session/end', json );
+    }
+
     #serEnd(
         endedAt: number,
         reason: string,
         uChunk: PendingChunkCapture | null,
+        extraChunks: PendingChunkCapture[],
         reqs: RecordedNetworkRequest[],
         logs: RecordedConsoleEntry[]
     ): string
     {
-        const build = ( c: PendingChunkCapture | null, r: RecordedNetworkRequest[], l: RecordedConsoleEntry[] ): string =>
-            JSON.stringify( this.#endBody( endedAt, reason, c, r, l ));
+        const build = (
+            c: PendingChunkCapture | null,
+            ex: PendingChunkCapture[],
+            r: RecordedNetworkRequest[],
+            l: RecordedConsoleEntry[],
+            includeUrl = true
+        ): string =>
+            JSON.stringify( this.#endBody( endedAt, reason, c, ex, r, l, includeUrl ));
 
         let curR = reqs;
         let curL = logs;
-        let json = build( uChunk, curR, curL );
+        let json = build( uChunk, extraChunks, curR, curL );
 
         if( measureUtf8Bytes( json ) <= DEFAULT_UNLOAD_BEACON_CAP_BYTES ){ return json }
 
@@ -844,13 +1162,26 @@ export class Record
 
             if( curR.length > 0 ){ curR = curR.length > 4 ? curR.slice( curR.length - Math.floor( curR.length / 2 )) : [] }
 
-            json = build( uChunk, curR, curL );
+            json = build( uChunk, extraChunks, curR, curL );
         }
 
-        return measureUtf8Bytes( json ) <= DEFAULT_UNLOAD_BEACON_CAP_BYTES ? json : build( null, [], []);
+        if( measureUtf8Bytes( json ) <= MAX_KEEPALIVE_BYTES ){ return json }
+
+        if( extraChunks.length > 0 )
+        {
+            json = build( uChunk, extraChunks, curR, curL, false );
+
+            if( measureUtf8Bytes( json ) <= MAX_KEEPALIVE_BYTES ){ return json }
+        }
+
+        json = build( uChunk, [], curR, curL, false );
+
+        if( measureUtf8Bytes( json ) <= MAX_KEEPALIVE_BYTES ){ return json }
+
+        return build( null, [], [], [] );
     }
 
-    async #post( path: string, body: unknown, gzip = false ): Promise<void>
+    async #post( path: string, body: unknown, gzip = false, rethrow = false ): Promise<void>
     {
         const fetchFn = getFetchFn();
 
@@ -875,19 +1206,26 @@ export class Record
                 }
             }
 
-            const res = await fetchFn( this.#cfg.endPoint + path, { method : 'POST', headers : headers, body : wireBody });
+            const res = await fetchFn( this.#cfg.endPoint + path, {
+                method   : 'POST',
+                headers  : headers,
+                body     : wireBody,
+                priority : 'low'
+            } as RequestInit );
 
-            if( !res.ok ){ this.#err( new Error( `HTTP ${ res.status }` )) }
+            if( !res.ok ){ throw new Error( `HTTP ${ res.status }` ) }
         }
         catch( err )
         {
+            if( rethrow ){ throw err }
+
             this.#err( err );
         }
     }
 
     #bind(): void
     {
-        const add = ( target: EventTarget | undefined, ev: string, fn: () => void ): void =>
+        const add = ( target: EventTarget | undefined, ev: string, fn: ( ev: Event ) => void ): void =>
         {
             if( !target ){ return }
 
@@ -918,15 +1256,53 @@ export class Record
         {
             add( window, 'popstate', () => this.#page( 'popstate' ));
             add( window, 'hashchange', () => this.#page( 'hashchange' ));
-            add( window, 'pagehide', () => this.#unload( 'pagehide' ));
+        }
+
+        this.#bindUnload();
+    }
+
+    #bindUnload(): void
+    {
+        for( const fn of this.#unloadOffs.splice( 0 )){ fn() }
+
+        const addUnload = ( target: EventTarget | undefined, ev: string, fn: ( ev: Event ) => void ): void =>
+        {
+            if( !target ){ return }
+
+            target.addEventListener( ev, fn );
+            this.#unloadOffs.push(() => target.removeEventListener( ev, fn ));
+        };
+
+        if( typeof window !== 'undefined' )
+        {
+            addUnload( window, 'pagehide', () => this.#unload( 'pagehide' ));
+            addUnload( window, 'pageshow', ( ev: Event ) =>
+            {
+                if(( ev as PageTransitionEvent ).persisted )
+                {
+                    this.#unloaded   = false;
+                    this.#pageHidden = false;
+
+                    if( this.#on && this.#cfg && !this.#recStarted ){ this.#scheduleBoot() }
+                }
+            });
         }
 
         if( typeof document !== 'undefined' )
         {
-            add( document, 'visibilitychange', () =>
+            addUnload( document, 'visibilitychange', () =>
             {
-                if( document.visibilityState === 'hidden' ){ this.#unload( 'visibilitychange' ) }
-                else if( document.visibilityState === 'visible' ){ this.#unloaded = false }
+                if( document.visibilityState === 'hidden' )
+                {
+                    this.#unload( 'visibilitychange' );
+                }
+                else if( document.visibilityState === 'visible' )
+                {
+                    this.#unloaded   = false;
+                    this.#pageHidden = false;
+
+                    if( this.#on && this.#cfg && !this.#recStarted ){ this.#scheduleBoot() }
+                }
             });
         }
     }
@@ -934,5 +1310,7 @@ export class Record
     #unbind(): void
     {
         for( const fn of this.#offs.splice( 0 )){ fn() }
+
+        for( const fn of this.#unloadOffs.splice( 0 )){ fn() }
     }
 }

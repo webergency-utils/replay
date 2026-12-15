@@ -21,8 +21,9 @@ export type NetworkRecorderOptions
 type XhrMeta
     =
         {
-            method : string
-            url    : string
+            method   : string
+            url      : string
+            cleanup? : () => void
         };
 
 const DEFAULT_MAX_BUFFER = 200;
@@ -70,6 +71,7 @@ export function sanitizeNetworkUrl( rawUrl: string ): string
     try
     {
         const isAbsolute = ABS_URL_RE.test( rawUrl );
+        const isProtoRel = !isAbsolute && rawUrl.startsWith( '//' );
         const parsed     = new URL( rawUrl, getBaseHref());
         let modified     = false;
 
@@ -84,9 +86,11 @@ export function sanitizeNetworkUrl( rawUrl: string ): string
 
         if( !modified ){ return rawUrl }
 
-        return isAbsolute
-            ? parsed.href
-            : `${ parsed.pathname }${ parsed.search }${ parsed.hash }`;
+        if( isAbsolute ){ return parsed.href }
+
+        if( isProtoRel ){ return parsed.href.slice( parsed.protocol.length ) }
+
+        return `${ parsed.pathname }${ parsed.search }${ parsed.hash }`;
     }
     catch
     {
@@ -119,11 +123,34 @@ function extractFetchMethod( input: RequestInfo | URL, init?: RequestInit ): str
 
 function formatNetworkError( err: unknown ): string
 {
-    if( err instanceof Error && err.message ){ return err.message }
+    if( err instanceof Error )
+    {
+        if( err.message ){ return err.message }
+
+        if( err.name ){ return err.name }
+    }
+
+    if( err && typeof err === 'object' )
+    {
+        const e = err as { message? : unknown, name? : unknown };
+
+        if( typeof e.message === 'string' && e.message ){ return e.message }
+
+        if( typeof e.name === 'string' && e.name ){ return e.name }
+    }
 
     if( typeof err === 'string' && err ){ return err }
 
     return 'Network request failed';
+}
+
+function matchesIgnorePrefix( candidate: string, prefix: string ): boolean
+{
+    if( !prefix || !candidate.startsWith( prefix )){ return false }
+
+    const next = candidate[ prefix.length ];
+
+    return next === undefined || next === '/' || next === '?' || next === '#';
 }
 
 export class NetworkRecorder
@@ -137,9 +164,12 @@ export class NetworkRecorder
     #xhrMeta             = new WeakMap<XMLHttpRequest, XhrMeta>();
 
     #origFetch           : typeof fetch | null = null;
+    #patchedFetch        : typeof fetch | null = null;
     #fetchHost           : { fetch : typeof fetch } | null = null;
     #origXhrOpen         : XMLHttpRequest[ 'open' ] | null = null;
+    #patchedXhrOpen      : XMLHttpRequest[ 'open' ] | null = null;
     #origXhrSend         : XMLHttpRequest[ 'send' ] | null = null;
+    #patchedXhrSend      : XMLHttpRequest[ 'send' ] | null = null;
 
     constructor( options: NetworkRecorderOptions = {})
     {
@@ -194,11 +224,9 @@ export class NetworkRecorder
     {
         if( !this.#ignorePrefix ){ return false }
 
-        if( rawUrl.startsWith( this.#ignorePrefix )){ return true }
+        if( matchesIgnorePrefix( rawUrl, this.#ignorePrefix )){ return true }
 
-        const resolved = resolveUrlForMatch( rawUrl );
-
-        return resolved.startsWith( this.#resolvedIgnorePrefix );
+        return matchesIgnorePrefix( resolveUrlForMatch( rawUrl ), this.#resolvedIgnorePrefix );
     }
 
     #record( entry: RecordedNetworkRequest ): void
@@ -225,60 +253,71 @@ export class NetworkRecorder
 
         const self = this;
 
-        host.fetch = function patchedFetch( input: RequestInfo | URL, init?: RequestInit ): Promise<Response>
+        const patchedFetch = function patchedFetch( this: unknown, input: RequestInfo | URL, init?: RequestInit ): Promise<Response>
         {
             const rawUrl = extractFetchUrl( input );
+            const ctx    = this ?? host;
 
             if( !self.#active || self.#shouldIgnore( rawUrl ))
             {
-                return origFetch.call( this, input, init );
+                return origFetch.call( ctx, input, init );
             }
 
             const method       = extractFetchMethod( input, init );
             const sanitizedUrl = sanitizeNetworkUrl( rawUrl );
             const startTs      = self.#now();
 
-            return origFetch.call( this, input, init ).then(
+            return origFetch.call( ctx, input, init ).then(
                 ( response ) =>
                 {
-                    self.#record({
-                        ts         : startTs,
-                        method     : method,
-                        url        : sanitizedUrl,
-                        status     : response.status,
-                        durationMs : Math.max( 0, self.#now() - startTs ),
-                        ok         : response.ok
-                    });
+                    if( self.#active )
+                    {
+                        self.#record({
+                            ts         : startTs,
+                            method     : method,
+                            url        : sanitizedUrl,
+                            status     : response.status,
+                            durationMs : Math.max( 0, self.#now() - startTs ),
+                            ok         : response.ok
+                        });
+                    }
 
                     return response;
                 },
                 ( err: unknown ) =>
                 {
-                    self.#record({
-                        ts         : startTs,
-                        method     : method,
-                        url        : sanitizedUrl,
-                        status     : 0,
-                        durationMs : Math.max( 0, self.#now() - startTs ),
-                        ok         : false,
-                        error      : formatNetworkError( err )
-                    });
+                    if( self.#active )
+                    {
+                        self.#record({
+                            ts         : startTs,
+                            method     : method,
+                            url        : sanitizedUrl,
+                            status     : 0,
+                            durationMs : Math.max( 0, self.#now() - startTs ),
+                            ok         : false,
+                            error      : formatNetworkError( err )
+                        });
+                    }
 
                     throw err;
                 }
             );
         };
+
+        this.#patchedFetch = patchedFetch as typeof fetch;
+        host.fetch         = this.#patchedFetch;
     }
 
     #restoreFetch(): void
     {
-        if( this.#fetchHost && this.#origFetch )
+        if( this.#fetchHost && this.#origFetch && this.#fetchHost.fetch === this.#patchedFetch )
         {
             this.#fetchHost.fetch = this.#origFetch;
         }
 
-        this.#fetchHost = null;
-        this.#origFetch = null;
+        this.#fetchHost    = null;
+        this.#origFetch    = null;
+        this.#patchedFetch = null;
     }
 
     #patchXhr(): void
@@ -293,7 +332,7 @@ export class NetworkRecorder
 
         const self = this;
 
-        proto.open = function patchedOpen(
+        const patchedOpen = function patchedOpen(
             this: XMLHttpRequest,
             method: string,
             url: string | URL,
@@ -302,6 +341,8 @@ export class NetworkRecorder
             password?: string | null
         ): void
         {
+            self.#xhrMeta.get( this )?.cleanup?.();
+
             self.#xhrMeta.set( this, {
                 method : String( method || 'GET' ).toUpperCase(),
                 url    : typeof url === 'string' ? url : String( url )
@@ -317,9 +358,10 @@ export class NetworkRecorder
             }
         } as XMLHttpRequest[ 'open' ];
 
-        proto.send = function patchedSend( this: XMLHttpRequest, body?: Document | XMLHttpRequestBodyInit | null ): void
+        const patchedSend = function patchedSend( this: XMLHttpRequest, body?: Document | XMLHttpRequestBodyInit | null ): void
         {
             const meta = self.#xhrMeta.get( this );
+            meta?.cleanup?.();
 
             if( self.#active && meta && !self.#shouldIgnore( meta.url ))
             {
@@ -327,18 +369,28 @@ export class NetworkRecorder
                 const sanitizedUrl = sanitizeNetworkUrl( meta.url );
                 let settled        = false;
 
-                const finish = ( evType: string ): void =>
+                const cleanup = (): void =>
                 {
-                    if( settled ){ return }
-
-                    settled = true;
                     this.removeEventListener( 'loadend', onLoadEnd );
                     this.removeEventListener( 'error', onError );
                     this.removeEventListener( 'abort', onAbort );
                     this.removeEventListener( 'timeout', onTimeout );
 
+                    if( meta.cleanup === cleanup ){ meta.cleanup = undefined }
+                };
+
+                const finish = ( evType: string ): void =>
+                {
+                    if( settled ){ return }
+
+                    settled = true;
+                    cleanup();
+
+                    if( !self.#active ){ return }
+
                     const status = this.status || 0;
-                    const ok     = status >= 200 && status < 400;
+                    const isErr  = evType === 'timeout' || evType === 'abort' || evType === 'error';
+                    const ok     = !isErr && status >= 200 && status < 400;
                     const entry: RecordedNetworkRequest =
                     {
                         ts         : startTs,
@@ -349,7 +401,7 @@ export class NetworkRecorder
                         ok         : ok
                     };
 
-                    if( !ok && status === 0 )
+                    if( isErr || ( !ok && status === 0 ))
                     {
                         entry.error = evType === 'timeout'
                             ? 'Request timed out'
@@ -364,26 +416,52 @@ export class NetworkRecorder
                 const onAbort   = (): void => finish( 'abort' );
                 const onTimeout = (): void => finish( 'timeout' );
 
+                meta.cleanup = cleanup;
                 this.addEventListener( 'loadend', onLoadEnd );
                 this.addEventListener( 'error', onError );
                 this.addEventListener( 'abort', onAbort );
                 this.addEventListener( 'timeout', onTimeout );
+
+                try
+                {
+                    origSend.call( this, body );
+                }
+                catch( err )
+                {
+                    cleanup();
+                    throw err;
+                }
+
+                return;
             }
 
             origSend.call( this, body );
         };
+
+        this.#patchedXhrOpen = patchedOpen;
+        this.#patchedXhrSend = patchedSend;
+        proto.open           = patchedOpen;
+        proto.send           = patchedSend;
     }
 
     #restoreXhr(): void
     {
         if( typeof XMLHttpRequest !== 'undefined' && XMLHttpRequest.prototype )
         {
-            if( this.#origXhrOpen ){ XMLHttpRequest.prototype.open = this.#origXhrOpen }
+            if( this.#origXhrOpen && XMLHttpRequest.prototype.open === this.#patchedXhrOpen )
+            {
+                XMLHttpRequest.prototype.open = this.#origXhrOpen;
+            }
 
-            if( this.#origXhrSend ){ XMLHttpRequest.prototype.send = this.#origXhrSend }
+            if( this.#origXhrSend && XMLHttpRequest.prototype.send === this.#patchedXhrSend )
+            {
+                XMLHttpRequest.prototype.send = this.#origXhrSend;
+            }
         }
 
-        this.#origXhrOpen = null;
-        this.#origXhrSend = null;
+        this.#origXhrOpen    = null;
+        this.#patchedXhrOpen = null;
+        this.#origXhrSend    = null;
+        this.#patchedXhrSend = null;
     }
 }

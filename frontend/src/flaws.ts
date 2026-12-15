@@ -15,6 +15,13 @@ import
     from './constants';
 import
 {
+    extractStackIfPresent,
+    formatErrorHeader,
+    formatUnknownErrorValue
+}
+    from './internal/error-format';
+import
+{
     safeClosest,
     safeMatches
 }
@@ -154,38 +161,6 @@ const EXCLUDED_LINK_PROTOCOLS   = /* @__PURE__ */ new Set( 'mailto:,tel:,sms:,bl
 const NON_STYLE_BOX_KEYS        = /* @__PURE__ */ (
     'tag,x,y,w,h,order,parentId,interactive,clip,scrollable,hidden,placeholderLabel,scrollLeft,scrollTop,fixed,inline,text,value,placeholder,inputType,checked,disabled,src,svg'
 ).split( ',' ) as ReadonlyArray<keyof VisualBox>;
-
-function formatErrorInstance( err: Error ): string
-{
-    const name = err.name || 'Error';
-
-    return err.message ? `${ name }: ${ err.message }` : name;
-}
-
-function formatUnknownValue( value: unknown ): string
-{
-    if( value instanceof Error ){ return formatErrorInstance( value ) }
-
-    if( typeof value === 'string' ){ return value }
-
-    if( value === undefined || value === null || typeof value !== 'object' ){ return String( value ) }
-
-    try
-    {
-        return JSON.stringify( value ) ?? String( value );
-    }
-    catch
-    {
-        return String( value );
-    }
-}
-
-function extractStackIfPresent( candidate: unknown ): string | undefined
-{
-    const raw = ( candidate as { stack? : unknown } | null | undefined )?.stack;
-
-    return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
-}
 
 function getCurrentHref(): string
 {
@@ -375,9 +350,7 @@ export function normalizeReplayError( input: NormalizeReplayErrorInput ): Replay
 
         if( evt.error instanceof Error )
         {
-            message = evt.error.message
-                ? formatErrorInstance( evt.error )
-                : ( rawMsg ? `${ evt.error.name || 'Error' }: ${ rawMsg }` : formatErrorInstance( evt.error ));
+            message = formatErrorHeader( evt.error, rawMsg );
         }
         else if( rawMsg )
         {
@@ -385,7 +358,7 @@ export function normalizeReplayError( input: NormalizeReplayErrorInput ): Replay
         }
         else if( evt.error != null )
         {
-            message = formatUnknownValue( evt.error );
+            message = formatUnknownErrorValue( evt.error );
         }
     }
     else if( input.source === 'unhandledrejection' )
@@ -397,18 +370,18 @@ export function normalizeReplayError( input: NormalizeReplayErrorInput ): Replay
         stack   = extractStackIfPresent( reason );
         message = reason === undefined || reason === ''
             ? 'Unhandled promise rejection'
-            : formatUnknownValue( reason );
+            : formatUnknownErrorValue( reason );
     }
     else if( input.source === 'console.error' )
     {
         for( const arg of input.args ){ stack ??= extractStackIfPresent( arg ) }
 
-        message = input.args.map( formatUnknownValue ).join( ' ' ).trim() || 'console.error';
+        message = input.args.map( formatUnknownErrorValue ).join( ' ' ).trim() || 'console.error';
     }
     else if( input.error != null )
     {
         stack   = extractStackIfPresent( input.error );
-        message = input.error === '' ? message : formatUnknownValue( input.error );
+        message = input.error === '' ? message : formatUnknownErrorValue( input.error );
     }
 
     return {

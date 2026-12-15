@@ -27,5 +27,16 @@ export default defineConfig([
         clean      : false,
         shims      : true,
         splitting  : false
+    },
+    {
+        entry      : { recorder : 'src/recorder-entry.ts' },
+        format     : [ 'iife' ],
+        globalName : 'WebergencyReplayRecorder',
+        minify     : true,
+        dts        : false,
+        sourcemap  : false,
+        clean      : false,
+        shims      : true,
+        splitting  : false
     }
 ]);

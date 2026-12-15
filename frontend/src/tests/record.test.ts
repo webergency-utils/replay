@@ -25,6 +25,7 @@ type CapturedPost
             bodyText  : string
             bodyBytes : Uint8Array | null
             keepalive : boolean
+            priority? : string
         };
 
 type CapturedBeacon
@@ -109,7 +110,8 @@ function installFetchCapture( responder?: ( url: string, init?: RequestInit ) =>
             headers   : headers,
             bodyText  : bodyText,
             bodyBytes : bodyBytes,
-            keepalive : Boolean( init?.keepalive )
+            keepalive : Boolean( init?.keepalive ),
+            priority  : ( init as { priority? : string } | undefined )?.priority
         });
 
         if( responder )
@@ -305,6 +307,118 @@ describe( 'NetworkRecorder', () =>
             fetchCap.restore();
         }
     });
+
+    it( 'handles unbound fetch, post-stop isolation, XHR re-open/throw cleanup, AbortError name, ignore boundaries, protocol-relative URLs, and third-party wrappers', async () =>
+    {
+        const fetchCap = installFetchCapture( async ( url ) =>
+        {
+            if( url.includes( 'abort-err' ))
+            {
+                const err = new Error( '' );
+                err.name  = 'AbortError';
+                throw err;
+            }
+
+            return new Response( 'ok', { status : 200 });
+        });
+        const origFetch   = window.fetch;
+        const origXhrOpen = XMLHttpRequest.prototype.open;
+        const origXhrSend = XMLHttpRequest.prototype.send;
+
+        let throwOnNextSend = false;
+
+        XMLHttpRequest.prototype.send = function mockSend( this: XMLHttpRequest ): void
+        {
+            if( throwOnNextSend )
+            {
+                throwOnNextSend = false;
+                throw new Error( 'InvalidStateError' );
+            }
+        };
+
+        const net = new NetworkRecorder({
+            ignoreUrlPrefix : 'https://ingest.example.com/api/replay'
+        });
+
+        try
+        {
+            // Protocol-relative URL redaction
+            expect( sanitizeNetworkUrl( '//cdn.example.com/a?token=sec&ok=1' )).toBe(
+                '//cdn.example.com/a?token=%5BREDACTED%5D&ok=1'
+            );
+
+            net.start();
+
+            // Unbound fetch invocation (this === undefined in strict mode)
+            const unboundFetch = window.fetch;
+            await unboundFetch( 'https://app.example.com/unbound' );
+
+            // Ignore prefix boundary checks
+            await window.fetch( 'https://ingest.example.com/api/replay/session/chunk' );
+            await window.fetch( 'https://ingest.example.com/api/replay?v=1' );
+            await window.fetch( 'https://ingest.example.com/api/replay-settings' );
+            await window.fetch( 'https://ingest.example.com/api/replay2' );
+
+            // Empty-message AbortError preserves err.name
+            await expect( window.fetch( 'https://app.example.com/abort-err' )).rejects.toThrow();
+
+            // XHR sync send throw cleans up listeners, re-open cleans up prior listeners, explicit abort sets error even with status=200
+            const xhr = new XMLHttpRequest();
+            xhr.open( 'GET', 'https://app.example.com/xhr-throw' );
+            throwOnNextSend = true;
+            expect(() => xhr.send()).toThrow( 'InvalidStateError' );
+
+            xhr.open( 'POST', 'https://app.example.com/xhr-stale' );
+            xhr.send();
+            xhr.open( 'PUT', 'https://app.example.com/xhr-abort' );
+            xhr.send();
+            Object.defineProperty( xhr, 'status', { value : 200, configurable : true });
+            xhr.dispatchEvent( new ProgressEvent( 'abort' ));
+
+            const entries = net.drain();
+            expect( entries.map(( e ) => e.url )).toEqual([
+                'https://app.example.com/unbound',
+                'https://ingest.example.com/api/replay-settings',
+                'https://ingest.example.com/api/replay2',
+                'https://app.example.com/abort-err',
+                'https://app.example.com/xhr-abort'
+            ]);
+            expect( entries[ 3 ]?.error ).toBe( 'AbortError' );
+            expect( entries[ 4 ]?.ok ).toBe( false );
+            expect( entries[ 4 ]?.error ).toBe( 'Request aborted' );
+
+            // Post-stop isolation for in-flight fetch & XHR
+            let resolveSlow!: ( res: Response ) => void;
+            const slowCap = installFetchCapture(() => new Promise<Response>(( r ) => { resolveSlow = r }));
+            const net2    = new NetworkRecorder();
+            net2.start();
+            const inflightP = window.fetch( 'https://app.example.com/slow' );
+            const slowXhr   = new XMLHttpRequest();
+            slowXhr.open( 'GET', 'https://app.example.com/slow-xhr' );
+            slowXhr.send();
+
+            // Third-party wrapper installed after start() must not be clobbered by stop()
+            const thirdPartyFetch = ( ( ...args: Parameters<typeof fetch> ) => origFetch( ...args ) ) as typeof fetch;
+            window.fetch          = thirdPartyFetch;
+
+            net2.stop();
+            expect( window.fetch ).toBe( thirdPartyFetch );
+
+            resolveSlow( new Response( 'late', { status : 200 }));
+            await inflightP;
+            slowXhr.dispatchEvent( new ProgressEvent( 'loadend' ));
+            expect( net2.drain()).toEqual([]);
+
+            slowCap.restore();
+        }
+        finally
+        {
+            net.stop();
+            XMLHttpRequest.prototype.open = origXhrOpen;
+            XMLHttpRequest.prototype.send = origXhrSend;
+            fetchCap.restore();
+        }
+    });
 });
 
 describe( 'Password & sensitive input masking', () =>
@@ -394,6 +508,7 @@ describe( 'Record facade SDK', () =>
             const startCall = fetchCap.calls.find(( c ) => c.url === 'https://api.example.com/api/replay/session/start' );
             expect( startCall ).toBeDefined();
             expect( startCall?.headers[ 'x-custom' ] ).toBe( 'yes' );
+            expect( startCall?.priority ).toBe( 'low' );
 
             const body = readPostJson( startCall! );
             expect( body.projectKey ).toBe( 'pk_123' );
@@ -639,6 +754,7 @@ describe( 'Record facade SDK', () =>
                     projectKey      : 'pk_mask',
                     endPoint        : 'https://api.example.com/api/replay',
                     inputMode       : inputMode,
+                    startStrategy   : 'immediate',
                     chunkIntervalMs : 60000
                 });
                 rec.start();
@@ -756,6 +872,7 @@ describe( 'Record facade SDK', () =>
                 projectKey      : 'pk_unload',
                 endPoint        : 'https://api.example.com/api/replay',
                 recordRequests  : true,
+                startStrategy   : 'immediate',
                 chunkIntervalMs : 60000
             });
             rec.start();
@@ -1047,7 +1164,7 @@ describe( 'Record facade SDK', () =>
             expect( chunkLogs.map(( e ) => e.level )).toEqual([ 'log', 'info', 'warn', 'error', 'debug' ]);
             expect( chunkLogs[ 0 ]?.message ).toBe( 'hello {"a":1}' );
             expect( chunkLogs[ 2 ]?.message ).toContain( '[Circular]' );
-            expect( chunkLogs[ 3 ]?.message ).toBe( 'TypeError: bad input' );
+            expect( chunkLogs[ 3 ]?.message ).toContain( 'TypeError: bad input' );
 
             // Emit one more log before stop() so it is flushed in /session/end
             console.warn( 'final-warning' );
@@ -1335,6 +1452,351 @@ describe( 'Record facade SDK', () =>
             fetchCap.restore();
         }
     });
+
+    it( 'supports idle, after-load, and immediate startStrategy and cancels deferred start cleanly on stop', async () =>
+    {
+        vi.useFakeTimers();
+
+        const box = document.createElement( 'div' );
+        box.textContent = 'Start Strategy Box';
+        document.body.appendChild( box );
+        mockElementLayout( box, { left : 0, top : 0, width : 100, height : 30 });
+
+        // 1. Default ('idle') defers ReplayRecorder start and cancels cleanly on early stop()
+        const fetchCap1 = installFetchCapture();
+        const recIdle   = new ReplayRecord();
+
+        try
+        {
+            recIdle.init({
+                projectKey      : 'pk_strat_idle',
+                endPoint        : 'https://api.example.com/api/replay',
+                chunkIntervalMs : 60000
+            });
+            recIdle.start();
+            expect( fetchCap1.calls.some(( c ) => c.url.endsWith( '/session/start' ))).toBe( true );
+
+            // Stop immediately before idle callback fires -> no snapshot chunk emitted
+            await recIdle.stop();
+            const endCallEarly = fetchCap1.calls.find(( c ) => c.url.endsWith( '/session/end' ));
+            expect( endCallEarly ).toBeDefined();
+            expect( readPostJson( endCallEarly! ).chunk ).toBeUndefined();
+
+            // Advancing timers after stop must not trigger late snapshot
+            await vi.advanceTimersByTimeAsync( 2500 );
+            expect( fetchCap1.calls.filter(( c ) => c.url.endsWith( '/session/chunk' )).length ).toBe( 0 );
+        }
+        finally
+        {
+            await recIdle.stop();
+            fetchCap1.restore();
+        }
+
+        // 2. 'idle' starts ReplayRecorder once idle callback fires
+        const fetchCap2 = installFetchCapture();
+        const recIdleGo = new ReplayRecord();
+
+        try
+        {
+            recIdleGo.init({
+                projectKey      : 'pk_strat_idle_go',
+                endPoint        : 'https://api.example.com/api/replay',
+                chunkIntervalMs : 60000
+            });
+            recIdleGo.start();
+            await vi.advanceTimersByTimeAsync( 50 );
+            await recIdleGo.stop();
+
+            const endBody = readPostJson( fetchCap2.calls.find(( c ) => c.url.endsWith( '/session/end' ))! );
+            expect( endBody.chunk ).toBeDefined();
+        }
+        finally
+        {
+            await recIdleGo.stop();
+            fetchCap2.restore();
+        }
+
+        // 3. 'after-load' waits for window load when document.readyState !== 'complete'
+        const origReadyState = Object.getOwnPropertyDescriptor( document, 'readyState' );
+        Object.defineProperty( document, 'readyState', { value : 'loading', configurable : true });
+
+        const fetchCap3    = installFetchCapture();
+        const recAfterLoad = new ReplayRecord();
+
+        try
+        {
+            recAfterLoad.init({
+                projectKey      : 'pk_strat_load',
+                endPoint        : 'https://api.example.com/api/replay',
+                startStrategy   : 'after-load',
+                chunkIntervalMs : 60000
+            });
+            recAfterLoad.start();
+
+            // Not loaded yet -> advance timers does NOT boot ReplayRecorder
+            await vi.advanceTimersByTimeAsync( 500 );
+            window.dispatchEvent( new Event( 'load' ));
+            await recAfterLoad.stop();
+
+            const endBody = readPostJson( fetchCap3.calls.find(( c ) => c.url.endsWith( '/session/end' ))! );
+            expect( endBody.chunk ).toBeDefined();
+        }
+        finally
+        {
+            await recAfterLoad.stop();
+            fetchCap3.restore();
+
+            if( origReadyState ){ Object.defineProperty( document, 'readyState', origReadyState ) }
+            else { delete ( document as unknown as { readyState? : string }).readyState }
+        }
+    });
+
+    it( 'skips sendBeacon when custom headers exist, handles BFCache pageshow and hidden->pagehide, includes url, and debounces sessionStorage', async () =>
+    {
+        vi.useFakeTimers();
+
+        const fetchCap  = installFetchCapture();
+        const beaconCap = installBeaconCapture( true );
+        const rec       = new ReplayRecord();
+        const setSpy    = vi.spyOn( Storage.prototype, 'setItem' );
+
+        try
+        {
+            rec.init({
+                projectKey      : 'pk_headers_bf',
+                endPoint        : 'https://api.example.com/api/replay',
+                headers         : { 'X-API-Key' : 'secret_key' },
+                recordConsole   : [ 'warn' ],
+                startStrategy   : 'immediate',
+                chunkIntervalMs : 60000
+            });
+            rec.start();
+
+            // Initial save on start() runs once synchronously; subsequent setMetadata debounces ~500ms
+            const savesAfterStart = setSpy.mock.calls.length;
+            rec.setMetadata( 'step', 1 );
+            rec.setMetadata( 'step', 2 );
+            expect( setSpy.mock.calls.length ).toBe( savesAfterStart );
+
+            await vi.advanceTimersByTimeAsync( 550 );
+            expect( setSpy.mock.calls.length ).toBe( savesAfterStart + 1 );
+
+            // 1. visibilitychange -> hidden must use fetch keepalive (NOT sendBeacon) because headers exist
+            Object.defineProperty( document, 'visibilityState', { value : 'hidden', configurable : true });
+            document.dispatchEvent( new Event( 'visibilitychange' ));
+            expect( beaconCap.calls.length ).toBe( 0 );
+
+            const hiddenCall = fetchCap.calls.find(( c ) => c.url.endsWith( '/session/end' ) && c.keepalive );
+            expect( hiddenCall ).toBeDefined();
+            expect( hiddenCall?.headers[ 'x-api-key' ] ).toBe( 'secret_key' );
+            const hiddenBody = readPostJson( hiddenCall! );
+            expect( hiddenBody.reason ).toBe( 'visibilitychange' );
+            expect( String( hiddenBody.url )).toContain( '/initial' );
+
+            // 2. pagehide while still hidden must STILL send residual logs & reason: 'pagehide'
+            console.warn( 'residual-while-hidden' );
+            window.dispatchEvent( new Event( 'pagehide' ));
+
+            const endCallsAfterHide = fetchCap.calls.filter(( c ) => c.url.endsWith( '/session/end' ) && c.keepalive );
+            expect( endCallsAfterHide.length ).toBe( 2 );
+            const pagehideBody = readPostJson( endCallsAfterHide[ 1 ]! );
+            expect( pagehideBody.reason ).toBe( 'pagehide' );
+            expect(( pagehideBody.consoleLogs as RecordedConsoleEntry[] )[ 0 ]?.message ).toBe( 'residual-while-hidden' );
+
+            // 3. BFCache pageshow(persisted=true) resets unload flags so another pagehide works
+            const psEv = new Event( 'pageshow' ) as Event & { persisted : boolean };
+            Object.defineProperty( psEv, 'persisted', { value : true });
+            window.dispatchEvent( psEv );
+
+            console.warn( 'after-bfcache' );
+            window.dispatchEvent( new Event( 'pagehide' ));
+
+            const endCallsAfterBf = fetchCap.calls.filter(( c ) => c.url.endsWith( '/session/end' ) && c.keepalive );
+            expect( endCallsAfterBf.length ).toBe( 3 );
+            expect(( readPostJson( endCallsAfterBf[ 2 ]! ).consoleLogs as RecordedConsoleEntry[] )[ 0 ]?.message ).toBe( 'after-bfcache' );
+        }
+        finally
+        {
+            Object.defineProperty( document, 'visibilityState', { value : 'visible', configurable : true });
+            await rec.stop();
+            beaconCap.restore();
+            fetchCap.restore();
+        }
+    });
+
+    it( 'serializes stop() against in-flight chunk posts, guards concurrent start(), and resets state on re-init()', async () =>
+    {
+        vi.useFakeTimers();
+
+        let releaseChunk!: ( res: Response ) => void;
+        const fetchCap = installFetchCapture(( url ) =>
+        {
+            if( url.endsWith( '/session/chunk' ) && !releaseChunk )
+            {
+                return new Promise<Response>(( r ) => { releaseChunk = r });
+            }
+
+            return new Response( JSON.stringify({ ok : true }), { status : 200 });
+        });
+        const rec      = new ReplayRecord();
+        const el       = document.createElement( 'div' );
+        el.textContent = 'Serialize Stop';
+        document.body.appendChild( el );
+        mockElementLayout( el, { left : 0, top : 0, width : 100, height : 30 });
+
+        try
+        {
+            rec.init({
+                projectKey      : 'pk_serial',
+                endPoint        : 'https://api.example.com/api/replay',
+                startStrategy   : 'immediate',
+                chunkIntervalMs : 1000
+            });
+            rec.start();
+            const sid1 = rec.getSessionID();
+
+            await vi.advanceTimersByTimeAsync( 3100 );
+            expect( typeof releaseChunk ).toBe( 'function' );
+
+            // Initiate stop() while /session/chunk is still in flight, and call concurrent start()
+            const stopP = rec.stop();
+            rec.start();
+
+            // /session/end must NOT have fired before in-flight /session/chunk completes
+            expect( fetchCap.calls.some(( c ) => c.url.endsWith( '/session/end' ))).toBe( false );
+
+            releaseChunk( new Response( JSON.stringify({ ok : true }), { status : 200 }));
+            await stopP;
+
+            const endCalls = fetchCap.calls.filter(( c ) => c.url.endsWith( '/session/end' ));
+            expect( endCalls.length ).toBe( 1 );
+            expect( readPostJson( endCalls[ 0 ]! ).sessionId ).toBe( sid1 );
+
+            // Double init() without stop() resets session state cleanly (new sid, no spurious /session/page)
+            rec.init({
+                projectKey    : 'pk_serial',
+                endPoint      : 'https://api.example.com/api/replay',
+                startStrategy : 'immediate'
+            });
+            rec.start();
+            const sid2 = rec.getSessionID();
+            expect( sid2 ).toBe( rec.getSessionID());
+            rec.init({
+                projectKey    : 'pk_serial_2',
+                endPoint      : 'https://api.example.com/api/replay',
+                startStrategy : 'immediate'
+            });
+            rec.start();
+            const sid3 = rec.getSessionID();
+            expect( sid3 ).not.toBe( sid2 );
+            expect( fetchCap.calls.filter(( c ) => c.url.endsWith( '/session/page' )).length ).toBe( 0 );
+        }
+        finally
+        {
+            await rec.stop();
+            fetchCap.restore();
+            el.remove();
+        }
+    });
+
+    it( 'preserves multi-hole unload chunks in #uChunks and continues frameNumbers across 64-chunk outage rotation', async () =>
+    {
+        vi.useFakeTimers();
+
+        let hangChunks   = true;
+        const resolvers: Array<( res: Response ) => void> = [];
+        const fetchCap   = installFetchCapture(( url ) =>
+        {
+            if( url.endsWith( '/session/chunk' ) && hangChunks )
+            {
+                return new Promise<Response>(( r ) => { resolvers.push( r ) });
+            }
+
+            return new Response( JSON.stringify({ ok : true }), { status : 200 });
+        });
+        const beaconCap  = installBeaconCapture( true );
+        const rec        = new ReplayRecord();
+        const el         = document.createElement( 'div' );
+        el.textContent   = 'Outage Box';
+        document.body.appendChild( el );
+        mockElementLayout( el, { left : 0, top : 0, width : 120, height : 30 });
+
+        try
+        {
+            rec.init({
+                projectKey      : 'pk_outage',
+                endPoint        : 'https://api.example.com/api/replay',
+                startStrategy   : 'immediate',
+                chunkIntervalMs : 50
+            });
+            rec.start();
+
+            // Wait past initial lookahead so chunk 1 dispatches and remains in-flight (hole #1)
+            await vi.advanceTimersByTimeAsync( 2200 );
+
+            // Create a pending mutation right before pagehide so unload flushes both hole #1 and tail #2
+            el.textContent = 'Unload Hole + Tail';
+            window.dispatchEvent( new Event( 'resize' ));
+            window.dispatchEvent( new Event( 'pagehide' ));
+
+            expect( beaconCap.calls.length ).toBe( 1 );
+            const endBody = JSON.parse( beaconCap.calls[ 0 ]!.bodyText ) as {
+                frameNumber? : number
+                chunk?       : ReplayRecording
+                chunks?      : ReplayRecording[]
+            };
+            expect( endBody.chunk ).toBeDefined();
+            expect( endBody.frameNumber ).toBe( 1 );
+            expect( Array.isArray( endBody.chunks )).toBe( true );
+            expect( endBody.chunks!.length ).toBeGreaterThanOrEqual( 1 );
+            expect( endBody.chunks![ 0 ]!.fn ).toBe( 2 );
+
+            // Recover visibility and drive > 64 in-flight chunks to trigger 64-chunk outage rotation
+            Object.defineProperty( document, 'visibilityState', { value : 'visible', configurable : true });
+            document.dispatchEvent( new Event( 'visibilitychange' ));
+            const psEv = new Event( 'pageshow' ) as Event & { persisted : boolean };
+            Object.defineProperty( psEv, 'persisted', { value : true });
+            window.dispatchEvent( psEv );
+
+            for( let i = 0; i < 66; i++ )
+            {
+                el.textContent = `Outage Tick ${ i }`;
+                window.dispatchEvent( new Event( 'resize' ));
+                await vi.advanceTimersByTimeAsync( 100 );
+            }
+
+            // Recover network and verify next chunk frameNumber is monotonic (> 64, never reset to 1)
+            hangChunks = false;
+
+            while( resolvers.length > 0 )
+            {
+                resolvers.shift()!( new Response( JSON.stringify({ ok : true }), { status : 200 }));
+            }
+
+            el.textContent = 'Recovered Tick';
+            window.dispatchEvent( new Event( 'resize' ));
+            await vi.advanceTimersByTimeAsync( 2200 );
+
+            const chunkFns = fetchCap.calls
+                .filter(( c ) => c.url.endsWith( '/session/chunk' ))
+                .map(( c ) => readPostJson( c ).frameNumber as number );
+            const maxFn = Math.max( ...chunkFns );
+            expect( maxFn ).toBeGreaterThan( 64 );
+            expect( chunkFns.filter(( n ) => n === 1 ).length ).toBe( 1 );
+        }
+        finally
+        {
+            while( resolvers.length > 0 )
+            {
+                resolvers.shift()!( new Response( JSON.stringify({ ok : true }), { status : 200 }));
+            }
+
+            await rec.stop();
+            beaconCap.restore();
+            fetchCap.restore();
+            el.remove();
+        }
+    });
 });
 
 describe( 'ConsoleRecorder', () =>
@@ -1462,6 +1924,76 @@ describe( 'ConsoleRecorder', () =>
         {
             recorder.stop();
             console.log = origLog;
+        }
+    });
+
+    it( 'preserves error stacks, cross-realm errors, DAG shared objects, bounded Map/Set/RegExp/DOM serialization, and safe restore', () =>
+    {
+        const origLog   = console.log;
+        const origError = console.error;
+        console.log     = vi.fn();
+        console.error   = vi.fn();
+
+        const recorder = new ConsoleRecorder({ levels : [ 'log', 'error' ] });
+
+        try
+        {
+            recorder.start();
+
+            // 1. Cross-realm Error-like object + real Error stack
+            const crossRealmErr = { name : 'CrossError', message : 'bad state', stack : 'CrossError: bad state\n    at foo (app.js:12:4)' };
+            console.error( new Error( 'boom' ), { nestedErr : crossRealmErr });
+
+            // 2. DAG shared reference must NOT emit [Circular], true cycle MUST emit [Circular]
+            const shared = { tag : 'shared' };
+            const dag    = { left : shared, right : shared };
+            const cycle: { self? : unknown } = {};
+            cycle.self   = cycle;
+            console.log( dag, cycle );
+
+            // 3. Map, Set, RegExp, DOM node, huge object (> 30 keys, > depth 3, > 1000 chars)
+            const div = document.createElement( 'div' );
+            div.id    = 'hero';
+            const big: Record<string, string> = {};
+
+            for( let i = 0; i < 60; i++ ){ big[ `k${ i }` ] = 'v'.repeat( 40 ) }
+
+            console.log(
+                new Map<string, unknown>([[ 'a', 1 ]]),
+                new Set([ 10, 20 ]),
+                /abc/gi,
+                div,
+                big
+            );
+
+            const entries = recorder.drain();
+            expect( entries.length ).toBe( 3 );
+
+            expect( entries[ 0 ]?.args?.[ 0 ] ).toContain( 'Error: boom' );
+            expect( entries[ 0 ]?.args?.[ 0 ] ).toContain( 'at ' );
+            expect( entries[ 0 ]?.args?.[ 1 ] ).toContain( 'CrossError: bad state' );
+
+            expect( entries[ 1 ]?.args?.[ 0 ] ).toBe( '{"left":{"tag":"shared"},"right":{"tag":"shared"}}' );
+            expect( entries[ 1 ]?.args?.[ 1 ] ).toBe( '{"self":"[Circular]"}' );
+
+            expect( entries[ 2 ]?.args?.[ 0 ] ).toBe( 'Map(1){"a"=>1}' );
+            expect( entries[ 2 ]?.args?.[ 1 ] ).toBe( 'Set(2)[10,20]' );
+            expect( entries[ 2 ]?.args?.[ 2 ] ).toBe( '/abc/gi' );
+            expect( entries[ 2 ]?.args?.[ 3 ] ).toBe( '<div#hero>' );
+            expect( entries[ 2 ]?.args?.[ 4 ]?.length ).toBeLessThanOrEqual( 1000 );
+
+            // Identity check on stop: third-party console.log wrapper must not be overwritten
+            const thirdPartyLog = vi.fn();
+            console.log         = thirdPartyLog;
+            recorder.stop();
+            expect( console.log ).toBe( thirdPartyLog );
+            expect( console.error ).not.toBe( origError );
+        }
+        finally
+        {
+            recorder.stop();
+            console.log   = origLog;
+            console.error = origError;
         }
     });
 });
