@@ -1,3 +1,4 @@
+import { compressReplayFrame } from './codec';
 import
 {
     DEFAULT_WORKER_HANDSHAKE_MS,
@@ -10,6 +11,7 @@ import
     ReplayAnimationEvent,
     ReplayAnimationKeyframe,
     ReplayEvent,
+    ReplayRecording,
     VisualGeometryUpdate
 }
     from './types';
@@ -119,6 +121,22 @@ export type CompactorKernel
 export type CompactorWorkerMode
     = 'worker' | 'fallback';
 
+export type CompactorEncodedChunk
+    =
+        {
+            encoding  : 'gzip' | 'identity'
+            rawBytes  : number
+            wireBytes : number
+            wireData  : Uint8Array | string
+        };
+
+export type CompactorEncodeChunkItem
+    =
+        {
+            kind    : 'encodeChunk'
+            payload : ReplayRecording | string | Uint8Array
+        };
+
 export type CompactorWorkerClientOptions
     =
         {
@@ -138,7 +156,43 @@ type WorkerInboundMessage
         minUnsettledSeq : number | null
         events          : ReplayEvent[]
         state         ? : CompactorKernelSnapshot | null
+    }
+    | {
+        type      : 'encoded'
+        reqId     : number
+        encoding  : 'gzip' | 'identity'
+        rawBytes  : number
+        wireBytes : number
+        wireData  : Uint8Array | string
     };
+
+const UTF8_ENC = /* @__PURE__ */ ( typeof TextEncoder !== 'undefined' ? new TextEncoder() : null );
+
+async function encodeChunkOnMainThread( payload: ReplayRecording | string | Uint8Array ): Promise<CompactorEncodedChunk>
+{
+    const isBytes = payload instanceof Uint8Array;
+    const str     = typeof payload === 'string' ? payload : ( isBytes ? '' : JSON.stringify( payload ));
+    const bytes   = isBytes ? payload : ( UTF8_ENC ? UTF8_ENC.encode( str ) : new Uint8Array( 0 ));
+    const rawLen  = bytes.byteLength || str.length;
+
+    if( typeof globalThis.CompressionStream === 'function' && bytes.byteLength > 0 )
+    {
+        try
+        {
+            const gz = await compressReplayFrame( bytes );
+
+            return { encoding : 'gzip', rawBytes : rawLen, wireBytes : gz.byteLength, wireData : gz };
+        }
+        catch
+        {
+            // Fall through to identity payload when stream compression fails
+        }
+    }
+
+    const wireData = isBytes ? payload : str;
+
+    return { encoding : 'identity', rawBytes : rawLen, wireBytes : isBytes ? bytes.byteLength : rawLen, wireData : wireData };
+}
 
 const sortReplayEvents = ( events: ReplayEvent[]): ReplayEvent[] =>
     events.sort(( a, b ) => a.timestamp - b.timestamp );
@@ -1719,19 +1773,20 @@ export function createCompactorKernel( seed?: CompactorKernelSnapshot | null ): 
 
 export function buildCompactorWorkerScript(): string
 {
-    return `(function(w){const ck=${createCompactorKernel.toString()};let k=ck();w.onmessage=e=>{const m=e?.data,t=m?.type;if(t==="reset")k=ck();else if(t==="compact"||t==="flush-all"){const s=m.seq||0,r=t==="flush-all"?k.flushAll(m.settleUpToMs):k.ingest(m.items||[],m.settleUpToMs,s);w.postMessage({type:"compacted",ackSeq:s,minUnsettledSeq:r.minUnsettledSeq,events:r.events,state:k.exportState()})}};w.postMessage({type:"ready"})})(self);`;
+    return `(function(w){const ck=${createCompactorKernel.toString()};const enc=typeof TextEncoder==="function"?new TextEncoder():null;let k=ck();w.onmessage=e=>{const m=e?.data,t=m?.type;if(t==="reset")k=ck();else if(t==="compact"||t==="flush-all"){const s=m.seq||0,r=t==="flush-all"?k.flushAll(m.settleUpToMs):k.ingest(m.items||[],m.settleUpToMs,s);w.postMessage({type:"compacted",ackSeq:s,minUnsettledSeq:r.minUnsettledSeq,events:r.events,state:k.exportState()})}else if(t==="encodeChunk"||m?.kind==="encodeChunk"){const id=m.reqId,p=m.payload,send=(g,r,d,x)=>{const wb=typeof d==="string"?r:d.byteLength,msg={type:"encoded",reqId:id,encoding:g,rawBytes:r,wireBytes:wb,wireData:d};try{w.postMessage(msg,x||[])}catch{w.postMessage(msg)}};try{const ib=p instanceof Uint8Array,str=typeof p==="string"?p:(ib?"":JSON.stringify(p)),b=ib?p:(enc?enc.encode(str):new Uint8Array(0)),rl=b.byteLength||str.length;if(typeof w.CompressionStream==="function"&&typeof w.Blob==="function"&&typeof w.Response==="function"&&b.byteLength>0){new w.Response(new w.Blob([b]).stream().pipeThrough(new w.CompressionStream("gzip"))).arrayBuffer().then(buf=>{const u=new Uint8Array(buf);send("gzip",rl,u,[u.buffer])},()=>send("identity",rl,ib?p:str))}else send("identity",rl,ib?p:str)}catch{send("identity",0,typeof p==="string"?p:"")}}};w.postMessage({type:"ready"})})(self);`;
 }
 
 type WorkerClientCore
     = [
-        getMode    : () => CompactorWorkerMode,
-        isReady    : () => boolean,
-        getPending : () => number,
-        enqueue    : ( items: CompactorInputItem[], nowMs: number ) => number,
-        settleNow  : ( nowMs: number, forceAll?: boolean ) => ReplayEvent[],
-        flush      : ( nowMs: number ) => Promise<ReplayEvent[]>,
-        drainTail  : ( truncateAtMs: number ) => ReplayEvent[],
-        destroy    : () => void
+        getMode     : () => CompactorWorkerMode,
+        isReady     : () => boolean,
+        getPending  : () => number,
+        enqueue     : ( items: CompactorInputItem[], nowMs: number ) => number,
+        settleNow   : ( nowMs: number, forceAll?: boolean ) => ReplayEvent[],
+        flush       : ( nowMs: number ) => Promise<ReplayEvent[]>,
+        drainTail   : ( truncateAtMs: number ) => ReplayEvent[],
+        destroy     : () => void,
+        encodeChunk : ( input: ReplayRecording | string | Uint8Array | CompactorEncodeChunkItem ) => Promise<CompactorEncodedChunk>
     ];
 
 function createWorkerClientCore( options: CompactorWorkerClientOptions ): WorkerClientCore
@@ -1742,6 +1797,8 @@ function createWorkerClientCore( options: CompactorWorkerClientOptions ): Worker
     const idleFallbackMs     = options.idleFallbackMs ?? DEFAULT_WORKER_IDLE_FALLBACK_MS;
     const pendingBySeq       = new Map<number, PendingSeqTuple>();
     const flushResolvers     = new Map<number, ( events: ReplayEvent[]) => void>();
+    const encodeResolvers    = new Map<number, [ ReplayRecording | string | Uint8Array, ( res: CompactorEncodedChunk ) => void ]>();
+    let nextEncodeReqId      = 1;
 
     let mode: CompactorWorkerMode                       = 'worker';
     let worker: Worker | null                           = null;
@@ -1819,6 +1876,15 @@ function createWorkerClientCore( options: CompactorWorkerClientOptions ): Worker
         flushResolvers.clear();
     }
 
+    function resolvePendingEncodesOnMainThread(): void
+    {
+        for( const [ reqId, [ payload, resolve ] ] of encodeResolvers )
+        {
+            encodeResolvers.delete( reqId );
+            void encodeChunkOnMainThread( payload ).then( resolve );
+        }
+    }
+
     function prunePending( ackSeq: number ): void
     {
         for( const seq of pendingBySeq.keys())
@@ -1853,11 +1919,21 @@ function createWorkerClientCore( options: CompactorWorkerClientOptions ): Worker
             if( seq > lastPostedSeq )
             {
                 lastPostedSeq = seq;
-                worker.postMessage(
-                    flushAll
-                        ? { type : 'flush-all', seq : seq, settleUpToMs : nowMs }
-                        : { type : 'compact', seq : seq, items : items, settleUpToMs : nowMs }
-                );
+
+                try
+                {
+                    worker.postMessage(
+                        flushAll
+                            ? { type : 'flush-all', seq : seq, settleUpToMs : nowMs }
+                            : { type : 'compact', seq : seq, items : items, settleUpToMs : nowMs }
+                    );
+                }
+                catch
+                {
+                    switchToFallback();
+
+                    break;
+                }
             }
         }
     }
@@ -1938,8 +2014,9 @@ function createWorkerClientCore( options: CompactorWorkerClientOptions ): Worker
         ackedSnapshot   = null;
         lastFallbackSeq = lastAckedSeq;
         syncConsumedSeq = max( lastAckedSeq, syncConsumedSeq );
-        ingestFallback( fallbackKernel, undefined, syncConsumedSeq );
+        ingestFallback( fallbackKernel, undefined, flushResolvers.size > 0 ? Infinity : syncConsumedSeq );
         prunePending( lastFallbackSeq );
+        resolvePendingEncodesOnMainThread();
 
         if( pendingBySeq.size > 0 ){ scheduleFallback() }
     }
@@ -2025,6 +2102,21 @@ function createWorkerClientCore( options: CompactorWorkerClientOptions ): Worker
 
                 deliverSeq( msg.ackSeq, msg.events );
             }
+            else if( msg.type === 'encoded' )
+            {
+                const entry = encodeResolvers.get( msg.reqId );
+
+                if( entry )
+                {
+                    encodeResolvers.delete( msg.reqId );
+                    entry[ 1 ]({
+                        encoding  : msg.encoding,
+                        rawBytes  : msg.rawBytes,
+                        wireBytes : msg.wireBytes,
+                        wireData  : msg.wireData
+                    });
+                }
+            }
         };
         worker.onerror = (): void => switchToFallback();
         handshakeTimer = setTimeout(() =>
@@ -2071,8 +2163,14 @@ function createWorkerClientCore( options: CompactorWorkerClientOptions ): Worker
 
             return new Promise<ReplayEvent[]>(( resolve ) =>
             {
-                flushResolvers.set( nextSeq, resolve );
+                const seq = nextSeq;
+                flushResolvers.set( seq, resolve );
                 pushPending([], nowMs, true );
+
+                if( mode === 'fallback' && flushResolvers.delete( seq ))
+                {
+                    resolve( settleNow( nowMs, true ));
+                }
             });
         },
         ( truncateAtMs ): ReplayEvent[] =>
@@ -2116,6 +2214,33 @@ function createWorkerClientCore( options: CompactorWorkerClientOptions ): Worker
             ackedSnapshot  = null;
             fallbackKernel = null;
             resolveAllFlushesEmpty();
+            resolvePendingEncodesOnMainThread();
+        },
+        ( input ): Promise<CompactorEncodedChunk> =>
+        {
+            const isItem  = typeof input === 'object' && input !== null && !( input instanceof Uint8Array ) && 'kind' in input && input.kind === 'encodeChunk';
+            const payload = isItem ? ( input as CompactorEncodeChunkItem ).payload : ( input as ReplayRecording | string | Uint8Array );
+
+            if( destroyed || mode === 'fallback' || !worker || !workerReady )
+            {
+                return encodeChunkOnMainThread( payload );
+            }
+
+            const reqId = nextEncodeReqId++;
+
+            return new Promise<CompactorEncodedChunk>(( resolve ) =>
+            {
+                encodeResolvers.set( reqId, [ payload, resolve ]);
+
+                try
+                {
+                    worker!.postMessage({ type : 'encodeChunk', reqId : reqId, payload : payload });
+                }
+                catch
+                {
+                    switchToFallback();
+                }
+            });
         }
     ];
 }
@@ -2172,5 +2297,10 @@ export class CompactorWorkerClient
     destroy(): void
     {
         this.#c[ 7 ]();
+    }
+
+    encodeChunk( input: ReplayRecording | string | Uint8Array | CompactorEncodeChunkItem ): Promise<CompactorEncodedChunk>
+    {
+        return this.#c[ 8 ]( input );
     }
 }

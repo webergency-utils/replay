@@ -1,7 +1,12 @@
 import { DEFAULT_MAX_FONT_FACE_BYTES } from './constants';
 
-const SAFE_RASTER_DATA_URL_RE = /^data:image\/(?:png|jpeg|gif|webp);base64,[A-Za-z0-9+/=%]*$/i;
+const SAFE_RASTER_DATA_URL_RE = /^data:image\/(?:png|jpeg|gif|webp|avif);base64,[A-Za-z0-9+/=%]*$/i;
+const SVG_DATA_URL_RE         = /^data:image\/svg\+xml((?:;[a-z0-9=._+-]+)*),([\s\S]*)$/i;
+const SVG_DANGEROUS_TAG_RE    = /(?:^|:)(?:script|foreignobject|iframe|object|embed)$/i;
+const SVG_URL_ATTR_RE         = /^(?:href|xlink:href|src|action|formaction)$/i;
+const SVG_PAINT_ATTR_RE       = /^(?:fill|stroke|filter|clip-path|mask|marker-start|marker-mid|marker-end)$/i;
 const UTF8_ENCODER            = /* @__PURE__ */ ( typeof TextEncoder !== 'undefined' ? new TextEncoder() : null );
+const UTF8_DECODER            = /* @__PURE__ */ ( typeof TextDecoder !== 'undefined' ? new TextDecoder() : null );
 
 function readCssIdentifier( input: string, i: number ): [ string, number ]
 {
@@ -208,6 +213,174 @@ export function safeClosest( el: Element, selector: string ): Element | null
     }
 }
 
+function decodeBase64Utf8( b64: string ): string
+{
+    const bin = atob( b64.replace( /\s+/g, '' ));
+
+    if( UTF8_DECODER )
+    {
+        const bytes = new Uint8Array( bin.length );
+
+        for( let i = 0; i < bin.length; i++ ){ bytes[ i ] = bin.charCodeAt( i ) }
+
+        return UTF8_DECODER.decode( bytes );
+    }
+
+    return decodeURIComponent( escape( bin ));
+}
+
+function encodeBase64Utf8( text: string ): string
+{
+    if( UTF8_ENCODER )
+    {
+        const bytes = UTF8_ENCODER.encode( text );
+        let bin     = '';
+
+        for( let i = 0; i < bytes.length; i++ ){ bin += String.fromCharCode( bytes[ i ]! ) }
+
+        return btoa( bin );
+    }
+
+    return btoa( unescape( encodeURIComponent( text )));
+}
+
+function stripSvgCssExternalUrls( cssText: string ): string
+{
+    return stripCssImports( stripCssComments( cssText ))
+        .replace( /expression\s*\(/gi, '' )
+        .replace(
+            /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"']*))\s*\)/gi,
+            ( full: string, dq?: string, sq?: string, uq?: string ): string =>
+            {
+                const raw     = ( dq ?? sq ?? uq ?? '' ).trim();
+                const compact = raw.replace( /[\u0000-\u0020]+/g, '' );
+
+                return compact.startsWith( '#' ) || SAFE_RASTER_DATA_URL_RE.test( compact ) ? full : 'none';
+            }
+        );
+}
+
+function sanitizeSvgDataUrl( rawUrl: string ): string
+{
+    const commaIdx = rawUrl.indexOf( ',' );
+
+    if( commaIdx < 0 ){ return '' }
+
+    const header  = rawUrl.slice( 0, commaIdx ).replace( /[\u0000-\u0020]+/g, '' );
+    const payload = rawUrl.slice( commaIdx + 1 );
+    const match   = SVG_DATA_URL_RE.exec( `${header},${payload}` );
+
+    if( !match ){ return '' }
+
+    const isBase64 = /;base64(?:$|;)/i.test( match[ 1 ] ?? '' );
+    let svgText    = '';
+
+    try
+    {
+        if( isBase64 )
+        {
+            svgText = decodeBase64Utf8( match[ 2 ] ?? '' );
+        }
+        else
+        {
+            try
+            {
+                svgText = decodeURIComponent( match[ 2 ] ?? '' );
+            }
+            catch
+            {
+                svgText = match[ 2 ] ?? '';
+            }
+        }
+    }
+    catch
+    {
+        return '';
+    }
+
+    if( !svgText.trim() || typeof DOMParser === 'undefined' ){ return '' }
+
+    const parser         = new DOMParser();
+    let root: Element | null = null;
+
+    try
+    {
+        const xmlDoc  = parser.parseFromString( svgText, 'image/svg+xml' );
+        const xmlRoot = !xmlDoc.querySelector( 'parsererror' ) && xmlDoc.documentElement;
+        let cand: Element | null = xmlRoot && xmlRoot.tagName.toLowerCase() === 'svg' ? xmlRoot : null;
+
+        if( !cand )
+        {
+            const htmlDoc = parser.parseFromString( svgText, 'text/html' );
+            cand          = htmlDoc.body?.firstElementChild ?? null;
+        }
+
+        if( cand && cand.tagName.toLowerCase() === 'svg' ){ root = cand }
+    }
+    catch
+    {
+        return '';
+    }
+
+    if( !root ){ return '' }
+
+    const walk = ( el: Element ): void =>
+    {
+        const animTarget = /^(?:animate|set|animatemotion|animatetransform)$/i.test( el.tagName )
+            ? ( el.getAttribute( 'attributeName' ) ?? '' ).trim().toLowerCase()
+            : '';
+
+        if( animTarget && ( animTarget.startsWith( 'on' ) || SVG_URL_ATTR_RE.test( animTarget )))
+        {
+            el.remove();
+
+            return;
+        }
+
+        for( const attr of Array.from( el.attributes ))
+        {
+            const lc         = attr.name.toLowerCase();
+            const compactVal = attr.value.replace( /[\u0000-\u0020]+/g, '' );
+
+            if(
+                lc.startsWith( 'on' ) ||
+                ( SVG_URL_ATTR_RE.test( lc ) && !compactVal.startsWith( '#' ) && !SAFE_RASTER_DATA_URL_RE.test( compactVal )) ||
+                ( SVG_PAINT_ATTR_RE.test( lc ) && /url\s*\(/i.test( compactVal ) && !/^url\(\s*['"]?#/i.test( compactVal ))
+            )
+            {
+                el.removeAttribute( attr.name );
+            }
+            else if( lc === 'style' )
+            {
+                const clean = stripSvgCssExternalUrls( attr.value );
+
+                if( clean !== attr.value ){ el.setAttribute( attr.name, clean ) }
+            }
+        }
+
+        if( el.tagName.toLowerCase() === 'style' && el.textContent )
+        {
+            el.textContent = stripSvgCssExternalUrls( el.textContent );
+        }
+
+        for( const child of Array.from( el.children ))
+        {
+            if( SVG_DANGEROUS_TAG_RE.test( child.tagName )){ child.remove() }
+            else { walk( child ) }
+        }
+    };
+
+    walk( root );
+    const serialized = typeof XMLSerializer !== 'undefined'
+        ? new XMLSerializer().serializeToString( root )
+        : root.outerHTML;
+    const cleanSvg = serialized.replace( /<(script|foreignobject|iframe|object|embed)\b[\s\S]*?(?:<\/\1>|\/>)/gi, '' );
+
+    if( !cleanSvg ){ return '' }
+
+    return `data:image/svg+xml;base64,${encodeBase64Utf8( cleanSvg )}`;
+}
+
 export function resolveAssetUrl(
     rawUrl: string,
     baseHref?: string | null,
@@ -225,7 +398,14 @@ export function resolveAssetUrl(
 
     if( lower.startsWith( 'javascript:' ) || lower.startsWith( 'vbscript:' )){ return '' }
 
-    if( lower.startsWith( 'data:' )){ return SAFE_RASTER_DATA_URL_RE.test( compact ) ? compact : '' }
+    if( lower.startsWith( 'data:' ))
+    {
+        if( SAFE_RASTER_DATA_URL_RE.test( compact )){ return compact }
+
+        if( lower.startsWith( 'data:image/svg+xml' )){ return sanitizeSvgDataUrl( trimmed ) }
+
+        return '';
+    }
 
     const allowRelative    = options?.allowRelative ?? true;
     const allowBlobAndFile = options?.allowBlobAndFile ?? true;
@@ -591,7 +771,7 @@ export function collectFontFaceCss( opts: FontFaceSanitizeOptions = {}): string
         {
             if( rule.type === 5 )
             {
-                const css    = sanitizeFontFaceCss( rule.cssText, { baseHref : baseHref, sameOriginOnly : opts.sameOriginOnly ?? true, maxBytes : maxBytes - bytes });
+                const css    = sanitizeFontFaceCss( rule.cssText, { baseHref : baseHref, sameOriginOnly : opts.sameOriginOnly ?? false, maxBytes : maxBytes - bytes });
                 const family = /font-family:([^;}]+)/.exec( css )?.[ 1 ];
 
                 if( !css || seen.has( css ) || ( active.size > 0 && family && !active.has( normalizeFontFamily( family )))){ continue }

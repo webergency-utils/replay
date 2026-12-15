@@ -129,7 +129,30 @@ function createFullPropStyle(): VisualStyleRecord
         backgroundPosition : 'center center',
         backgroundRepeat   : 'no-repeat',
         transformOrigin    : '0px 0px',
-        bgClip             : 'text'
+        bgClip             : 'text',
+        textFillColor      : 'transparent',
+        maskImage          : 'linear-gradient(#000, transparent)',
+        maskSize           : '100% 100%',
+        maskPosition       : '0% 0%',
+        maskRepeat         : 'no-repeat',
+        maskComposite      : 'exclude',
+        flexDirection      : 'column',
+        flexWrap           : 'wrap',
+        justifyItems       : 'center',
+        alignContent       : 'stretch',
+        alignSelf          : 'flex-end',
+        overflowX          : 'clip',
+        overflowY          : 'visible',
+        objectPosition     : '50% 25%',
+        wordBreak          : 'break-word',
+        overflowWrap       : 'anywhere',
+        textIndent         : '12px',
+        direction          : 'rtl',
+        writingMode        : 'vertical-rl',
+        verticalAlign      : 'middle',
+        accentColor        : 'rgb(14, 165, 233)',
+        colorScheme        : 'dark',
+        placeholderColor   : 'rgb(148, 163, 184)'
     };
 }
 
@@ -192,7 +215,7 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
         vi.restoreAllMocks();
     });
 
-    describe( 'protocol v3 constants, lookahead budget defaults, 7 box string keys, and 45-property style table', () =>
+    describe( 'protocol v3 constants, lookahead budget defaults, 7 box string keys, and 46-property style table', () =>
     {
         it( 'appends filter and shadow keyframe keys (append-only) and round-trips them through the animation wire tuple without shifting legacy mask bits', () =>
         {
@@ -229,7 +252,7 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
             expect( anim.keyframes[ 0 ]!.filter ).toBe( 'blur(0px)' );
         });
 
-        it( 'exposes v3 protocol constants, budget defaults, 7 BOX_STR_KEYS, and all 45 VisualStyleRecord property keys', () =>
+        it( 'exposes v3 protocol constants, budget defaults, 7 BOX_STR_KEYS, and all 68 VisualStyleRecord property keys', () =>
         {
             // Arrange
             const fullStyle    = createFullPropStyle();
@@ -260,9 +283,12 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
                 'src',
                 'svg'
             ]);
-            expect( actualStyleKeys ).toHaveLength( 45 );
+            expect( actualStyleKeys ).toHaveLength( 68 );
             expect( actualStyleKeys ).toEqual( expectedKeys );
             expect( actualStyleKeys[ 44 ]).toBe( 'bgClip' );
+            expect( actualStyleKeys[ 45 ]).toBe( 'textFillColor' );
+            expect( actualStyleKeys[ 46 ]).toBe( 'maskImage' );
+            expect( actualStyleKeys[ 67 ]).toBe( 'placeholderColor' );
         });
 
         it( 'round-trips bgClip: text and transparent color at append-only style index 44 without shifting existing indices', () =>
@@ -3069,6 +3095,124 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
             expect( patch2.upserts[ 0 ]?.text ).toBe( 'Page 2 Receipt' );
             expect( d4[ 0 ]!.styles[ 2 ]?.bg ).toBe( 'rgb(239, 68, 68)' );
             expect(() => decodeReplayFrame( explicitZeroSb, ctx )).toThrow( /stringBase/i );
+        });
+
+        it( 'round-trips VisualBox.rangeBounds via bit 21 and textFillColor at append-only style index 45', () =>
+        {
+            const frame = createSampleDecodedFrame({
+                styles :
+                {
+                    1 : {
+                        bgImage       : 'linear-gradient(90deg, #0ea5e9, #6366f1)',
+                        bgClip        : 'text',
+                        textFillColor : 'transparent'
+                    }
+                },
+                events : [
+                    {
+                        type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                        timestamp     : 0,
+                        viewportW     : 800,
+                        viewportH     : 600,
+                        scrollX       : 0,
+                        scrollY       : 0,
+                        background    : '#ffffff',
+                        totalDomNodes : 2,
+                        skippedNodes  : 0,
+                        boxes         : [
+                            createBaseBox({
+                                id          : 1,
+                                tag         : 'input',
+                                inputType   : 'range',
+                                value       : '500',
+                                rangeBounds : '0|1000|10',
+                                styleId     : 1
+                            })
+                        ]
+                    }
+                ]
+            });
+
+            const wire    = encodeReplayFrame( frame );
+            const decoded = decodeReplayFrame( wire );
+            const snap    = decoded.events[ 0 ] as ReplaySnapshotEvent;
+
+            expect( decoded.styles[ 1 ]?.textFillColor ).toBe( 'transparent' );
+            expect( snap.boxes[ 0 ]?.rangeBounds ).toBe( '0|1000|10' );
+        });
+
+        it( 'round-trips Phase R2 box flags (clipX/clipY bits 22..23, multiple bit 24) and all 22 appended style keys with full v3 backwards compatibility', () =>
+        {
+            // Arrange
+            const fullStyle = createFullPropStyle();
+            const frame     = createSampleDecodedFrame({
+                styles : { 1 : fullStyle },
+                events : [
+                    {
+                        type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                        timestamp     : 0,
+                        viewportW     : 1024,
+                        viewportH     : 768,
+                        scrollX       : 0,
+                        scrollY       : 0,
+                        background    : '#ffffff',
+                        totalDomNodes : 3,
+                        skippedNodes  : 0,
+                        boxes         : [
+                            createBaseBox({
+                                id    : 1,
+                                tag   : 'div',
+                                clipX : true,
+                                clipY : false
+                            }),
+                            createBaseBox({
+                                id          : 2,
+                                tag         : 'select',
+                                multiple    : true,
+                                rangeBounds : '4',
+                                text        : '\u0001Alpha\nBeta'
+                            })
+                        ]
+                    }
+                ]
+            });
+
+            // Act
+            const wire    = encodeReplayFrame( frame );
+            const decoded = decodeReplayFrame( wire );
+            const snap    = decoded.events[ 0 ] as ReplaySnapshotEvent;
+
+            // Legacy v3 frame simulation: drop style keys >= 46 from the encoded wire style tuple [styleId, ext, p0, v0, ...]
+            const legacyWire = structuredClone( wire );
+            const firstTuple = legacyWire.sy?.[ 0 ];
+
+            if( firstTuple )
+            {
+                const trimmed: number[] = [ firstTuple[ 0 ], firstTuple[ 1 ] ] as number[];
+
+                for( let i = 2; i + 1 < firstTuple.length; i += 2 )
+                {
+                    if( Number( firstTuple[ i ]) < 46 )
+                    {
+                        trimmed.push( Number( firstTuple[ i ]), Number( firstTuple[ i + 1 ]));
+                    }
+                }
+
+                legacyWire.sy![ 0 ] = trimmed as typeof firstTuple;
+            }
+
+            const legacyDecoded = decodeReplayFrame( legacyWire );
+
+            // Assert
+            expect( decoded.styles[ 1 ]).toEqual( fullStyle );
+            expect( snap.boxes[ 0 ]?.clipX ).toBe( true );
+            expect( snap.boxes[ 0 ]?.clipY ).toBeUndefined();
+            expect( snap.boxes[ 0 ]?.clip ).toBeUndefined();
+            expect( snap.boxes[ 1 ]?.multiple ).toBe( true );
+            expect( snap.boxes[ 1 ]?.rangeBounds ).toBe( '4' );
+            expect( legacyDecoded.styles[ 1 ]?.textFillColor ).toBe( 'transparent' );
+            expect( legacyDecoded.styles[ 1 ]?.maskImage ).toBeUndefined();
+            expect( legacyDecoded.styles[ 1 ]?.placeholderColor ).toBeUndefined();
         });
     });
 });

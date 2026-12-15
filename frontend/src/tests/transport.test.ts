@@ -253,15 +253,18 @@ describe( 'transport (U3)', () =>
             expect( roundTripped ).toEqual( frame );
         });
 
-        it( 'delivers gzipped ReplayFlushMeta to onFlush even when endpoint is omitted (Covers F1 / AE1)', async () =>
+        it( 'skips redundant JSON.stringify and CompressionStream when onFlush is provided without an endpoint', async () =>
         {
             // Arrange
             const spies = createTransportSpies();
             restoreSpies = spies.restore;
+            const stringifySpy = vi.spyOn( JSON, 'stringify' );
             const capturedMetas: ReplayFlushMeta[] = [];
+            const capturedPayloads: ReplayRecording[] = [];
             const transport = new ReplayTransport({
-                onFlush : ( _payload, meta ) =>
+                onFlush : ( payload, meta ) =>
                 {
+                    capturedPayloads.push( payload );
                     capturedMetas.push( meta );
                 }
             });
@@ -273,6 +276,7 @@ describe( 'transport (U3)', () =>
                     frameNumber : 2
                 }
             );
+            stringifySpy.mockClear();
 
             // Act
             const sent = await transport.sendChunk( frame );
@@ -281,12 +285,14 @@ describe( 'transport (U3)', () =>
             expect( transport.hasSink ).toBe( true );
             expect( sent ).toBe( true );
             expect( spies.fetchCalls ).toHaveLength( 0 );
+            expect( stringifySpy ).not.toHaveBeenCalled();
+            expect( capturedPayloads ).toEqual([ frame ]);
             expect( capturedMetas ).toHaveLength( 1 );
-            expect( capturedMetas[ 0 ]?.encoding ).toBe( 'gzip' );
+            expect( capturedMetas[ 0 ]?.encoding ).toBe( 'identity' );
             expect( capturedMetas[ 0 ]?.isUnload ).toBe( false );
-            expect( capturedMetas[ 0 ]?.wireBytes ).toBeLessThan( capturedMetas[ 0 ]!.uncompressedBytes );
-            const decompressed = await decompressReplayFrame( capturedMetas[ 0 ]!.wireData as Uint8Array );
-            expect( decompressed ).toEqual( frame );
+            expect( capturedMetas[ 0 ]?.wireBytes ).toBe( 0 );
+            expect( capturedMetas[ 0 ]?.wireData ).toBe( '' );
+            expect( capturedMetas[ 0 ]?.uncompressedBytes ).toBe( frame.st[ 6 ]);
         });
 
         it( 'falls back cleanly to uncompressed compact JSON when CompressionStream is unavailable or throws without calling onTransportError (Covers AE4)', async () =>

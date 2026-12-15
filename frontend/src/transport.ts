@@ -1012,34 +1012,41 @@ function createTransportCore(
 
         return await runInternal( async (): Promise<boolean> =>
         {
-            const jsonWrap = tryInternal(() => JSON.stringify( frame ), se, ae );
-
-            if( !jsonWrap ){ return false }
-
-            const json                        = jsonWrap[ 0 ];
-            const utf8                        = UTF8_ENCODER.encode( json );
-            const rawLen                      = utf8.byteLength;
+            let rawLen                        = frame.st[ 6 ] ?? 0;
             let encoding: ReplayFlushEncoding = 'identity';
-            let wireData: Uint8Array | string = json;
-            let wireBytes                     = rawLen;
+            let wireData: Uint8Array | string = '';
+            let wireBytes                     = 0;
             let contentType                   = JSON_MIME;
 
-            if( typeof globalThis.CompressionStream === 'function' )
+            if( endpoint )
             {
-                try
-                {
-                    const gz = await compressReplayFrame( utf8 );
+                const jsonWrap = tryInternal(() => JSON.stringify( frame ), se, ae );
 
-                    if( isPreCut( se, ae, pe )){ return false }
+                if( !jsonWrap ){ return false }
 
-                    encoding    = 'gzip';
-                    wireData    = gz;
-                    wireBytes   = gz.byteLength;
-                    contentType = 'application/gzip';
-                }
-                catch
+                const json   = jsonWrap[ 0 ];
+                const utf8   = UTF8_ENCODER.encode( json );
+                rawLen       = utf8.byteLength;
+                wireData     = json;
+                wireBytes    = rawLen;
+
+                if( typeof globalThis.CompressionStream === 'function' )
                 {
-                    if( isPreCut( se, ae, pe )){ return false }
+                    try
+                    {
+                        const gz = await compressReplayFrame( utf8 );
+
+                        if( isPreCut( se, ae, pe )){ return false }
+
+                        encoding    = 'gzip';
+                        wireData    = gz;
+                        wireBytes   = gz.byteLength;
+                        contentType = 'application/gzip';
+                    }
+                    catch
+                    {
+                        if( isPreCut( se, ae, pe )){ return false }
+                    }
                 }
             }
 

@@ -151,7 +151,10 @@ export const SAFE_STAGE_TAGS = /* @__PURE__ */ new Set<string>([
     'input',
     'textarea',
     'select',
-    'img'
+    'img',
+    'progress',
+    'meter',
+    'hr'
 ]);
 
 export const SENSITIVE_AUTOCOMPLETE_TOKENS = /* @__PURE__ */ new Set<string>([
@@ -203,7 +206,7 @@ export const DEFAULT_KEYFRAME_IDLE_GAP_MS = 1000;
 
 export const DEFAULT_RING_BUFFER_MS = 60000;
 export const DEFAULT_MAX_INLINE_ASSET_BYTES = 32768;
-export const DEFAULT_MAX_FONT_FACE_BYTES = 32768;
+export const DEFAULT_MAX_FONT_FACE_BYTES = 128 * 1024;
 export const DEFAULT_CANVAS_THROTTLE_MS = 1000;
 export const DEFAULT_SCROLL_THROTTLE_MS = 120;
 export const DEFAULT_VIEWPORT_MARGIN_PX = 100;

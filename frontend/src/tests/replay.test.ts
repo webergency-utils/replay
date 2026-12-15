@@ -71,12 +71,12 @@ const V1_DIST_ESM_MIN_BYTES    = 229542;
 const V1_DIST_GLOBAL_MIN_BYTES = 230043;
 const V1_RECORDER_ONLY_MIN_GZ  = 47871;
 
-const MAX_RECORDER_ONLY_MIN_GZ_GROWTH = 24 * 1024; // + Shadow DOM player, URL/CSS/SVG/PII hardening, continuous rotation, Phase 1-3 recorder/scanner/styles hardening
-const MAX_V3_ESM_MIN_BYTES            = V1_DIST_ESM_MIN_BYTES + 27000; // + Record facade SDK, NetworkRecorder & ConsoleRecorder exports + replay fidelity fixes
-const MAX_V3_GLOBAL_MIN_BYTES         = V1_DIST_GLOBAL_MIN_BYTES + 27000; // + Record facade SDK, NetworkRecorder & ConsoleRecorder exports + replay fidelity fixes
-const MAX_V3_ESM_MIN_GZ_BYTES         = 101500; // + Record facade SDK, NetworkRecorder exports & cross-page style remap / marquee / layout fixes
-const MAX_V3_GLOBAL_MIN_GZ_BYTES      = 102000; // + Record facade SDK, NetworkRecorder exports & cross-page style remap / marquee / layout fixes
-const V2_INSPECTABLE_ESM_MIN_GZ_CAP   = 101500; // updated for Shadow DOM isolation + Phase 1/2 hardening + Record/NetworkRecorder SDK + replay fidelity fixes
+const MAX_RECORDER_ONLY_MIN_GZ_GROWTH = 41 * 1024; // + Phase R1, R2 & R3 modular recorder split
+const MAX_V3_ESM_MIN_BYTES            = V1_DIST_ESM_MIN_BYTES + 115000; // + Record facade SDK, Phase R1, R2 & R3 modular split
+const MAX_V3_GLOBAL_MIN_BYTES         = V1_DIST_GLOBAL_MIN_BYTES + 115000; // + Record facade SDK, Phase R1, R2 & R3 modular split
+const MAX_V3_ESM_MIN_GZ_BYTES         = 123500; // + Record facade SDK, Phase R1, R2 & R3 modular split
+const MAX_V3_GLOBAL_MIN_GZ_BYTES      = 124000; // + Record facade SDK, Phase R1, R2 & R3 modular split
+const V2_INSPECTABLE_ESM_MIN_GZ_CAP   = 123500; // updated for Phase R1, R2 & R3 modular split
 
 function assertNoPassiveBoxIdentity( box: VisualBox ): void
 {
@@ -386,12 +386,16 @@ describe( '@webergency-utils/replay', () =>
             appRoot.appendChild( dropdownMenuEl );
         });
 
+        const transportSpies = createTransportSpies();
+        cleanupCallbacks.push(() => transportSpies.restore());
+
         const flushedChunks: Array<{ frame : ReplayRecording, meta : ReplayFlushMeta }> = [];
         let capturedErrorMsg = '';
 
         const recorder = createRecorder({
             root              : appRoot,
             mode              : REPLAY_CAPTURE_MODE.CONTINUOUS,
+            endpoint          : 'https://ingest.example.com/v3/replay',
             chunkIntervalMs   : 2000,
             lookaheadWindowMs : 2000,
             pointerThrottleMs : 0,
@@ -1137,10 +1141,13 @@ describe( '@webergency-utils/replay', () =>
         const benchRoot  = document.getElementById( 'bench-root' )!;
         const playerHost = document.getElementById( 'bench-player-host' )!;
         const tile1      = document.getElementById( 'tile-1' )!;
+        const transportSpies = createTransportSpies();
+        cleanupCallbacks.push(() => transportSpies.restore());
         const flushed: Array<{ frame : ReplayRecording, meta : ReplayFlushMeta }> = [];
 
         const recorder = createRecorder({
             root              : benchRoot,
+            endpoint          : 'https://ingest.example.com/v3/bench',
             scrollThrottleMs  : 0,
             pointerThrottleMs : 0,
             onFlush           : ( frame, meta ) =>

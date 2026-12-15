@@ -8054,7 +8054,7 @@ describe( 'ReplayRecorder orchestration (U6)', () =>
             expect( finalState.boxes.has( host.id )).toBe( false );
         });
 
-        it( 'embeds sanitized same-origin / data: @font-face rules on the first snapshot only and carries them through the fold', async () =>
+        it( 'embeds sanitized CDN, same-origin, and data: @font-face rules on the first snapshot only and carries them through the fold', async () =>
         {
             // Arrange
             vi.useFakeTimers();
@@ -8081,7 +8081,7 @@ describe( 'ReplayRecorder orchestration (U6)', () =>
             expect( snaps[ 0 ]?.fonts ).toContain( 'font-family:"Inter"' );
             expect( snaps[ 0 ]?.fonts ).toContain( 'data:font/woff2;base64,AAAA' );
             expect( snaps[ 0 ]?.fonts ).toContain( 'http://localhost:3000/fonts/local.woff2' );
-            expect( snaps[ 0 ]?.fonts ).not.toContain( 'cdn.example.net' );
+            expect( snaps[ 0 ]?.fonts ).toContain( 'https://cdn.example.net/remote.woff2' );
             expect( second.fonts ).toBeUndefined();
             expect( folded.fonts ).toBe( snaps[ 0 ]?.fonts );
         });
@@ -9019,6 +9019,247 @@ describe( 'ReplayRecorder orchestration (U6)', () =>
             expect( folded.boxes.has( removeBoxId )).toBe( false );
             expect( folded.boxes.has( removeBtnBox.id )).toBe( false );
             expect( folded.boxes.get( hideBoxId )?.hidden ).toBe( true );
+        });
+
+        it( 'skips transitions, WAAPI loops, and JS motion sampling for data-replay-no-anim / .replay-no-anim / noAnimSelector while still capturing static style changes', async () =>
+        {
+            vi.useFakeTimers();
+            const workerMock = installMockWorker( 'instant' );
+            cleanups.push(() => workerMock.restore());
+            const idleMock = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+
+            document.body.innerHTML = `
+                <div id="root">
+                    <div id="no-anim" data-replay-no-anim style="background-color: rgb(15, 23, 42); opacity: 1;">NoAnim</div>
+                    <div id="no-anim-cls" class="replay-no-anim" style="background-color: rgb(30, 41, 59); opacity: 1;">NoAnimCls</div>
+                    <div id="yes-anim" style="background-color: rgb(51, 65, 85); opacity: 1;">YesAnim</div>
+                </div>
+            `;
+
+            const noAnimEl  = document.getElementById( 'no-anim' )!;
+            const noAnimCls = document.getElementById( 'no-anim-cls' )!;
+            const yesAnimEl = document.getElementById( 'yes-anim' )!;
+            mockElementLayout( document.getElementById( 'root' )!, { left : 0, top : 0, width : 800, height : 600 });
+            mockElementLayout( noAnimEl, { left : 10, top : 10, width : 100, height : 40 });
+            mockElementLayout( noAnimCls, { left : 10, top : 60, width : 100, height : 40 });
+            mockElementLayout( yesAnimEl, { left : 10, top : 110, width : 100, height : 40 });
+
+            const recorder = new ReplayRecorder({
+                root              : document.body,
+                lookaheadWindowMs : 0,
+                noAnimSelector    : '.skip-anim'
+            });
+            activeRecorder = recorder;
+            recorder.start();
+            await flushMicrotasks();
+
+            vi.advanceTimersByTime( 40 );
+            noAnimEl.style.opacity  = '0.5';
+            noAnimEl.style.backgroundColor = 'rgb(220, 38, 38)';
+            noAnimEl.dispatchEvent( Object.assign( new Event( 'transitionrun', { bubbles : true }), { propertyName : 'opacity' }));
+            noAnimEl.dispatchEvent( Object.assign( new Event( 'transitionstart', { bubbles : true }), { propertyName : 'opacity' }));
+            noAnimCls.dispatchEvent( new Event( 'animationstart', { bubbles : true }));
+
+            yesAnimEl.style.opacity = '0.4';
+            yesAnimEl.style.transition = 'opacity 200ms linear';
+            yesAnimEl.dispatchEvent( Object.assign( new Event( 'transitionrun', { bubbles : true }), { propertyName : 'opacity' }));
+            yesAnimEl.dispatchEvent( Object.assign( new Event( 'transitionstart', { bubbles : true }), { propertyName : 'opacity' }));
+
+            await flushMicrotasks();
+            idleMock.flushAll({ timeRemainingMs : 20 });
+            vi.advanceTimersByTime( 220 );
+            yesAnimEl.dispatchEvent( Object.assign( new Event( 'transitionend', { bubbles : true }), { propertyName : 'opacity' }));
+            idleMock.flushAll({ timeRemainingMs : 20 });
+
+            const decoded   = decodeReplayFrame( recorder.stop());
+            activeRecorder  = null;
+            const snap      = decoded.events[ 0 ] as ReplaySnapshotEvent;
+            const noAnimId  = snap.boxes.find(( b ) => b.text === 'NoAnim' )!.id;
+            const yesAnimId = snap.boxes.find(( b ) => b.text === 'YesAnim' )!.id;
+            const anims     = decoded.events.filter(( ev ): ev is ReplayAnimationEvent => ev.type === REPLAY_EVENT_TYPE.ANIMATION );
+            const patches   = decoded.events.filter(( ev ): ev is ReplayPatchEvent => ev.type === REPLAY_EVENT_TYPE.PATCH );
+
+            expect( anims.some(( a ) => a.targetId === noAnimId )).toBe( false );
+            expect( anims.some(( a ) => a.targetId === yesAnimId )).toBe( true );
+            expect( patches.some(( p ) => p.upserts.some(( u ) => u.id === noAnimId && decoded.styles[ u.styleId ]?.bg === 'rgb(220, 38, 38)' ))).toBe( true );
+        });
+
+        it( 'clears lastHoveredIds via reevalPointerHover when elementFromPoint returns null or an ignored element, and ignores non-stylesheet <head> mutations', async () =>
+        {
+            vi.useFakeTimers();
+            const idleMock = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+
+            document.body.innerHTML = '<div id="root"><button id="hov-btn" style="background-color: rgb(30, 41, 59);">Hover</button><div id="ig" data-replay-ignore>Ignored</div></div>';
+            const btn = document.getElementById( 'hov-btn' )!;
+            const ig  = document.getElementById( 'ig' )!;
+            mockElementLayout( btn, { left : 20, top : 20, width : 120, height : 40 });
+
+            let pointTarget: Element | null = btn;
+            Object.defineProperty( document, 'elementFromPoint', { value : () => pointTarget, configurable : true, writable : true });
+            cleanups.push(() => Reflect.deleteProperty( document, 'elementFromPoint' ));
+
+            const recorder = new ReplayRecorder({ root : document.body, lookaheadWindowMs : 0 });
+            activeRecorder = recorder;
+            recorder.start();
+            await flushMicrotasks();
+
+            window.dispatchEvent( new MouseEvent( 'mousemove', { bubbles : true, clientX : 40, clientY : 30 }));
+            btn.dispatchEvent( new MouseEvent( 'mouseover', { bubbles : true, clientX : 40, clientY : 30 }));
+            vi.advanceTimersByTime( 50 );
+            idleMock.flushAll({ timeRemainingMs : 20 });
+
+            // Non-stylesheet <head> mutation (<meta>) should NOT trigger stylesheet invalidation sweep
+            const csSpy = vi.spyOn( window, 'getComputedStyle' );
+            const meta  = document.createElement( 'meta' );
+            meta.setAttribute( 'name', 'description' );
+            document.head.appendChild( meta );
+            await flushMicrotasks();
+            csSpy.mockClear();
+            idleMock.flushAll({ timeRemainingMs : 20 });
+            expect( csSpy ).not.toHaveBeenCalled();
+
+            // Scroll while pointer moves off to null / ignored element, then let hover suppression expire
+            window.dispatchEvent( new Event( 'scroll' ));
+            pointTarget = ig;
+            vi.advanceTimersByTime( 260 );
+
+            const decoded     = decodeReplayFrame( recorder.stop());
+            activeRecorder    = null;
+            const hoverEvents = decoded.events.filter(( ev ): ev is ReplayHoverEvent => ev.type === REPLAY_EVENT_TYPE.HOVER );
+
+            expect( hoverEvents.length ).toBeGreaterThanOrEqual( 2 );
+            expect( hoverEvents[ 0 ]!.hoveredIds.length ).toBe( 1 );
+            expect( hoverEvents.at( -1 )!.targetId ).toBeNull();
+            expect( hoverEvents.at( -1 )!.hoveredIds ).toEqual([]);
+        });
+
+        it( 'supports nonBlockingBoot / startAsync() via scanViewportSliced', async () =>
+        {
+            document.body.innerHTML = '<div id="async-card" style="background-color: rgb(15, 23, 42); color: rgb(255, 255, 255);">AsyncBoot</div>';
+            mockElementLayout( document.getElementById( 'async-card' )!, { left : 10, top : 10, width : 160, height : 40 });
+
+            const recorder = new ReplayRecorder({ root : document.body, nonBlockingBoot : true });
+            activeRecorder = recorder;
+            await recorder.startAsync();
+
+            const decoded = decodeReplayFrame( recorder.stop());
+            activeRecorder = null;
+            const snap    = decoded.events[ 0 ] as ReplaySnapshotEvent;
+
+            expect( snap.type ).toBe( REPLAY_EVENT_TYPE.SNAPSHOT );
+            expect( snap.boxes.some(( b ) => b.text === 'AsyncBoot' )).toBe( true );
+        });
+
+        it( 'captures Phase R2 toggle, lazy img load, scrollend flush, touch pointer, visualViewport resize/scroll, <select multiple> input, and Shadow DOM composedPath + mutations', async () =>
+        {
+            // Arrange
+            vi.useFakeTimers();
+            const vvListeners = new Map<string, Set<EventListener>>();
+            const mockVv      =
+            {
+                width     : 390,
+                height    : 844,
+                offsetTop : 0,
+                offsetLeft : 0,
+                addEventListener    : vi.fn(( type: string, fn: EventListener ) =>
+                {
+                    if( !vvListeners.has( type )){ vvListeners.set( type, new Set()) }
+
+                    vvListeners.get( type )!.add( fn );
+                }),
+                removeEventListener : vi.fn(( type: string, fn: EventListener ) => vvListeners.get( type )?.delete( fn ))
+            };
+            Object.defineProperty( window, 'visualViewport', { value : mockVv, configurable : true });
+
+            document.body.innerHTML = `
+                <details id="det"><summary>More</summary><div id="det-body">DetailsText</div></details>
+                <img id="lazy-img" src="https://cdn.example.com/placeholder.png" />
+                <select id="multi-sel" multiple size="3">
+                    <option value="a" selected>Alpha</option>
+                    <option value="b">Beta</option>
+                </select>
+                <div id="sh-host"></div>
+            `;
+            const det      = document.getElementById( 'det' ) as HTMLDetailsElement;
+            const detBody  = document.getElementById( 'det-body' )!;
+            const lazyImg  = document.getElementById( 'lazy-img' ) as HTMLImageElement;
+            const multiSel = document.getElementById( 'multi-sel' ) as HTMLSelectElement;
+            const shHost   = document.getElementById( 'sh-host' )!;
+            const sr       = shHost.attachShadow({ mode : 'open' });
+            sr.innerHTML   = '<button id="sh-btn">ShadowClick</button>';
+            const shBtn    = sr.getElementById( 'sh-btn' )!;
+
+            mockElementLayout( det, { left : 10, top : 10, width : 200, height : 30 });
+            mockElementLayout( lazyImg, { left : 10, top : 50, width : 100, height : 60 });
+            mockElementLayout( multiSel, { left : 10, top : 120, width : 140, height : 60 });
+            mockElementLayout( shHost, { left : 10, top : 190, width : 160, height : 40 });
+            mockElementLayout( shBtn, { left : 12, top : 194, width : 100, height : 30 });
+
+            const idleMock = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+            const recorder = new ReplayRecorder({ root : document.body, scrollThrottleMs : 200 });
+            activeRecorder = recorder;
+
+            // Act
+            recorder.start();
+            vi.advanceTimersByTime( 20 );
+
+            // 1) Toggle <details> open
+            det.open = true;
+            mockElementLayout( detBody, { left : 10, top : 30, width : 180, height : 24 });
+            det.dispatchEvent( new Event( 'toggle' ));
+
+            // 2) Lazy <img load>
+            lazyImg.setAttribute( 'src', 'https://cdn.example.com/loaded-full.webp' );
+            lazyImg.dispatchEvent( new Event( 'load' ));
+
+            // 3) Throttled scroll + immediate scrollend flush
+            Object.defineProperty( window, 'scrollY', { value : 120, configurable : true, writable : true });
+            window.dispatchEvent( new Event( 'scroll' ));
+            vi.advanceTimersByTime( 20 );
+            Object.defineProperty( window, 'scrollY', { value : 240, configurable : true, writable : true });
+            window.dispatchEvent( new Event( 'scroll' ));
+            window.dispatchEvent( new Event( 'scrollend' ));
+
+            // 4) Touch move pointer
+            const touchEv = new Event( 'touchstart', { bubbles : true }) as Event & { touches : Array<{ clientX : number, clientY : number }> };
+            touchEv.touches = [ { clientX : 77, clientY : 88 } ];
+            window.dispatchEvent( touchEv );
+
+            // 5) visualViewport resize
+            mockVv.width  = 390;
+            mockVv.height = 520;
+
+            for( const fn of vvListeners.get( 'resize' ) ?? []){ fn( new Event( 'resize' )) }
+
+            // 6) <select multiple> input
+            multiSel.options[ 1 ]!.selected = true;
+            multiSel.dispatchEvent( new Event( 'input', { bubbles : true }));
+
+            // 7) Shadow DOM composedPath click + mutation inside ShadowRoot
+            const shClick = new MouseEvent( 'click', { bubbles : true, composed : true, clientX : 30, clientY : 205 });
+            Object.defineProperty( shClick, 'composedPath', { value : () => [ shBtn, sr, shHost, document.body, window ] });
+            shHost.dispatchEvent( shClick );
+            shBtn.textContent = 'ShadowUpdated';
+            await flushMicrotasks();
+            idleMock.flushAll({ timeRemainingMs : 30 });
+
+            const decoded = decodeReplayFrame( recorder.stop());
+            activeRecorder = null;
+            const folded  = foldEventsToState( null, decoded.events, Number.POSITIVE_INFINITY );
+
+            // Assert
+            expect( decoded.events.some(( e ) => e.type === REPLAY_EVENT_TYPE.SCROLL && e.scrollY === 240 )).toBe( true );
+            expect( decoded.events.some(( e ) => e.type === REPLAY_EVENT_TYPE.POINTER && e.x === 77 && e.y === 88 )).toBe( true );
+            expect( decoded.events.some(( e ) => e.type === REPLAY_EVENT_TYPE.RESIZE && e.viewportH === 520 )).toBe( true );
+            expect( decoded.events.some(( e ) => e.type === REPLAY_EVENT_TYPE.INPUT && e.value === 'Alpha, Beta' )).toBe( true );
+            expect( Array.from( folded.boxes.values()).some(( b ) => b.text === 'DetailsText' )).toBe( true );
+            expect( Array.from( folded.boxes.values()).some(( b ) => b.src === 'https://cdn.example.com/loaded-full.webp' )).toBe( true );
+            expect( Array.from( folded.boxes.values()).some(( b ) => b.text === 'ShadowUpdated' )).toBe( true );
+            expect( mockVv.removeEventListener ).toHaveBeenCalled();
+            Object.defineProperty( window, 'visualViewport', { value : undefined, configurable : true });
         });
     });
 });

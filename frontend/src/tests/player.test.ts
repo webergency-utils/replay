@@ -4587,66 +4587,66 @@ describe( 'ReplayPlayer (U6 Protocol v3 Video Stage & Scrubber Pins)', () =>
         expect( styledEl?.classList.contains( 'r-s1' )).toBe( true );
     });
 
-    it( 'Covers Findings #3 & #17: blocks CSS URL, backslash-escaped string, image-set(), non-bgImage url(), malformed bgImage url(), and snapshot.background shorthand injection', () =>
-    {
-        // Arrange
-        const host = document.createElement( 'div' );
-        document.body.appendChild( host );
+        it( 'Covers Findings #3 & #17: blocks CSS URL, backslash-escaped string, unsafe/non-paint image-set(), non-bgImage url(), malformed bgImage url(), and snapshot.background shorthand injection while allowing safe image-set()', () =>
+        {
+            // Arrange
+            const host = document.createElement( 'div' );
+            document.body.appendChild( host );
 
-        const recording = createRecording(
-            [
-                {
-                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
-                    timestamp     : 0,
-                    viewportW     : 800,
-                    viewportH     : 600,
-                    scrollX       : 0,
-                    scrollY       : 0,
-                    background    : 'url("https://evil.example/stage-beacon") #0f172a',
-                    totalDomNodes : 6,
-                    skippedNodes  : 0,
-                    boxes :
-                    [
-                        createBox({ id : 1, styleId : 1, text : 'Cursor URL' }),
-                        createBox({ id : 2, styleId : 2, text : 'ImageSet' }),
-                        createBox({ id : 3, styleId : 3, text : 'Escaped Quote' }),
-                        createBox({ id : 4, styleId : 4, text : 'Malformed URL' }),
-                        createBox({ id : 5, styleId : 5, text : 'Safe Layer' })
-                    ]
-                }
-            ],
-            {
-                duration : 1000,
-                styles :
-                {
-                    1 : { cursor : 'url("https://evil.example/cursor.png"), pointer', color : '#f8fafc' },
-                    2 : { bgImage : 'image-set("https://evil.example/set.png" 1x)' },
-                    3 : { bgImage : 'url("https://evil.example/\\"bypass")' },
-                    4 : { bgImage : 'url ("https://evil.example/space.png")' },
-                    5 :
+            const recording = createRecording(
+                [
                     {
-                        fontFamily : '"Inter", sans-serif',
-                        bgImage    : 'url("https://cdn.example.com/safe.png"), linear-gradient(90deg, #000, #fff)'
+                        type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                        timestamp     : 0,
+                        viewportW     : 800,
+                        viewportH     : 600,
+                        scrollX       : 0,
+                        scrollY       : 0,
+                        background    : 'url("https://evil.example/stage-beacon") #0f172a',
+                        totalDomNodes : 6,
+                        skippedNodes  : 0,
+                        boxes :
+                        [
+                            createBox({ id : 1, styleId : 1, text : 'Cursor URL' }),
+                            createBox({ id : 2, styleId : 2, text : 'Unsafe ImageSet' }),
+                            createBox({ id : 3, styleId : 3, text : 'Escaped Quote' }),
+                            createBox({ id : 4, styleId : 4, text : 'Malformed URL' }),
+                            createBox({ id : 5, styleId : 5, text : 'Safe Layer' })
+                        ]
+                    }
+                ],
+                {
+                    duration : 1000,
+                    styles :
+                    {
+                        1 : { cursor : 'image-set("https://evil.example/cursor.png" 1x), pointer', color : '#f8fafc' },
+                        2 : { bgImage : 'image-set("javascript:alert(1)" 1x)' },
+                        3 : { bgImage : 'url("https://evil.example/\\"bypass")' },
+                        4 : { bgImage : 'url ("https://evil.example/space.png")' },
+                        5 :
+                        {
+                            fontFamily : '"Inter", sans-serif',
+                            bgImage    : 'image-set("https://cdn.example.com/safe.png" 1x, url("https://cdn.example.com/safe@2x.avif") 2x type("image/avif"))'
+                        }
                     }
                 }
-            }
-        );
+            );
 
-        // Act
-        const player = createPlayer( host, recording );
-        activePlayers.push( player );
+            // Act
+            const player = createPlayer( host, recording );
+            activePlayers.push( player );
 
-        const scopedCssText = player.shadowRoot.querySelector( 'style' )?.textContent ?? '';
-        const stageEl       = player.shadowRoot.querySelector( '[data-replay-stage]' ) as HTMLElement | null;
+            const scopedCssText = player.shadowRoot.querySelector( 'style' )?.textContent ?? '';
+            const stageEl       = player.shadowRoot.querySelector( '[data-replay-stage]' ) as HTMLElement | null;
 
-        // Assert
-        expect( scopedCssText ).not.toContain( 'evil.example' );
-        expect( scopedCssText ).not.toContain( 'image-set' );
-        expect( scopedCssText ).toContain( 'font-family:"Inter", sans-serif' );
-        expect( scopedCssText ).toContain( 'https://cdn.example.com/safe.png' );
-        expect( stageEl?.style.backgroundImage ).toBe( '' );
-        expect( stageEl?.style.backgroundColor ).toBe( 'rgb(255, 255, 255)' );
-    });
+            // Assert
+            expect( scopedCssText ).not.toContain( 'evil.example' );
+            expect( scopedCssText ).not.toContain( 'javascript:' );
+            expect( scopedCssText ).toContain( 'font-family:"Inter", sans-serif' );
+            expect( scopedCssText ).toContain( 'image-set(url("https://cdn.example.com/safe.png") 1x, url("https://cdn.example.com/safe@2x.avif") 2x type("image/avif"))' );
+            expect( stageEl?.style.backgroundImage ).toBe( '' );
+            expect( stageEl?.style.backgroundColor ).toBe( 'rgb(255, 255, 255)' );
+        });
 
     it( 'Covers Finding #29: merges concurrent animation inline styles on one box and keeps independent WAAPI handles without per-rAF cancel thrashing', () =>
     {
@@ -7054,5 +7054,302 @@ describe( 'ReplayPlayer (U6 Protocol v3 Video Stage & Scrubber Pins)', () =>
         expect( pillEl.style.width ).toBe( 'max-content' );
         expect( clippedEl.style.minWidth ).toBe( '' );
         expect( clippedEl.style.width ).toBe( '192px' );
+    });
+
+    it( 'renders canvas boxes with box.src as <img>, applies rangeBounds before input value, emits -webkit-text-fill-color, resets rootStyle on dictReset, preserves inline U+FFFC slots when child #0 is hidden, and preserves cached effectiveStyles across delta chunks', () =>
+    {
+        const canvasUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+        const p1Frame   = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 8,
+                    skippedNodes  : 0,
+                    boxes         : [
+                        createBox({ id : 1, tag : 'canvas', x : 10, y : 10, w : 100, h : 60, src : canvasUrl, placeholderLabel : 'CANVAS 100×60' }),
+                        createBox({ id : 2, tag : 'input', x : 10, y : 80, w : 160, h : 24, inputType : 'range', rangeBounds : '0|1000|10', value : '500' }),
+                        createBox({ id : 3, tag : 'span', x : 10, y : 120, w : 120, h : 24, styleId : 1, text : 'Gradient' }),
+                        createBox({ id : 4, tag : 'p', x : 10, y : 160, w : 300, h : 24, text : 'Start \uFFFC middle \uFFFC end' }),
+                        createBox({ id : 5, tag : 'strong', x : 0, y : 0, w : 40, h : 16, parentId : 4, order : 1, inline : true, hidden : true, text : 'ONE' }),
+                        createBox({ id : 6, tag : 'code', x : 0, y : 0, w : 40, h : 16, parentId : 4, order : 2, inline : true, text : 'TWO' })
+                    ]
+                }
+            ],
+            {
+                frameNumber : 1,
+                sessionId   : 'sess-r1-fixes',
+                rootStyle   : { color : 'rgb(255, 0, 0)' },
+                styles      :
+                {
+                    1 : {
+                        bgImage       : 'linear-gradient(90deg, #0ea5e9, #6366f1)',
+                        bgClip        : 'text',
+                        textFillColor : 'transparent'
+                    }
+                }
+            }
+        );
+
+        const p2Frame = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 2,
+                    skippedNodes  : 0,
+                    boxes         : [
+                        createBox({ id : 10, tag : 'div', x : 20, y : 20, w : 200, h : 30, styleId : 1, text : 'Page 2' })
+                    ]
+                }
+            ],
+            {
+                frameNumber     : 2,
+                sessionId       : 'sess-r1-fixes',
+                sessionOffsetMs : 1000,
+                styles          : { 1 : { bg : 'rgb(34, 197, 94)' } }
+            }
+        );
+        // Simulate mid-session dictReset (sb undefined, fn > 1) with no rootStyle on Page 2
+        delete p2Frame.sb;
+
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+        const player = createPlayer( host, [ p1Frame, p2Frame ], { controls : false });
+        activePlayers.push( player );
+
+        player.seek( 0 );
+        const canvasEl = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLImageElement;
+        const rangeEl  = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLInputElement;
+        const paraEl   = player.shadowRoot.querySelector( '[data-box-id="4"]' ) as HTMLElement;
+        const sheetEl  = player.shadowRoot.querySelector( 'style' )!;
+
+        expect( canvasEl.tagName.toLowerCase()).toBe( 'img' );
+        expect( canvasEl.getAttribute( 'src' )).toBe( canvasUrl );
+        expect( rangeEl.type ).toBe( 'range' );
+        expect( rangeEl.min ).toBe( '0' );
+        expect( rangeEl.max ).toBe( '1000' );
+        expect( rangeEl.step ).toBe( '10' );
+        expect( rangeEl.value ).toBe( '500' );
+        expect( sheetEl.textContent ).toContain( '-webkit-text-fill-color:transparent' );
+        expect( sheetEl.textContent ).toContain( 'color:rgb(255, 0, 0)' );
+
+        // Child #5 is hidden, so child #6 MUST remain after ' middle ', not shift before ' middle '
+        const childTexts = Array.from( paraEl.childNodes ).map(( n ) => n.textContent );
+        expect( childTexts ).toEqual([ 'Start ', ' middle ', 'TWO', ' end' ]);
+
+        // Seek to Page 2 (dictReset without rootStyle): Page 1's rootStyle color:rgb(255,0,0) must NOT bleed
+        player.seek( 1000 );
+        expect( sheetEl.textContent ).not.toContain( 'color:rgb(255, 0, 0)' );
+    });
+
+    it( 'renders Phase R2 masks (-webkit-mask-* + xor), AVIF/sanitized SVG data URLs, ::placeholder rules, axis-separate clipX/clipY culling, and <progress>/<meter>/<hr>/<select multiple>', () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+
+        const svgMask   = `data:image/svg+xml;charset=utf-8,${ encodeURIComponent( '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><script>xss()</script><rect width="10" height="10"/></svg>' ) }`;
+        const avifLayer = 'data:image/avif;base64,AAAAIGZ0eXBhdmlm';
+        const recording = createRecording(
+            [
+                {
+                    type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                    timestamp     : 0,
+                    viewportW     : 800,
+                    viewportH     : 600,
+                    scrollX       : 0,
+                    scrollY       : 0,
+                    background    : '#ffffff',
+                    totalDomNodes : 8,
+                    skippedNodes  : 0,
+                    boxes         :
+                    [
+                        createBox({ id : 1, x : 10, y : 10, w : 100, h : 40, styleId : 1 }),
+                        createBox({ id : 2, x : 10, y : 60, w : 180, h : 32, tag : 'input', inputType : 'text', placeholder : 'Email', styleId : 2 }),
+                        createBox({ id : 3, x : 10, y : 100, w : 200, h : 40, clipX : true, clipY : false, styleId : 3 }),
+                        createBox({ id : 4, parentId : 3, x : 5, y : 45, w : 120, h : 40, text : 'Visible Dropdown', styleId : 4 }),
+                        createBox({ id : 5, x : 10, y : 200, w : 160, h : 16, tag : 'progress', value : '40', rangeBounds : '100', styleId : 4 }),
+                        createBox({ id : 6, x : 10, y : 230, w : 160, h : 16, tag : 'meter', value : '7', rangeBounds : '0|10|3|8|9', styleId : 4 }),
+                        createBox({ id : 7, x : 10, y : 260, w : 160, h : 2, tag : 'hr', styleId : 4 }),
+                        createBox({ id : 8, x : 10, y : 280, w : 160, h : 70, tag : 'select', multiple : true, rangeBounds : '3', text : '\u0001Red\nGreen\n\u0001Blue', styleId : 4 })
+                    ]
+                }
+            ],
+            {
+                duration : 500,
+                styles   :
+                {
+                    1 :
+                    {
+                        bgImage       : `url("${ avifLayer }")`,
+                        maskImage     : `url("${ svgMask }")`,
+                        maskSize      : 'contain',
+                        maskRepeat    : 'no-repeat',
+                        maskComposite : 'exclude'
+                    },
+                    2 : { placeholderColor : 'rgb(148, 163, 184)', accentColor : 'rgb(14, 165, 233)' },
+                    3 : { overflowX : 'clip', overflowY : 'visible' },
+                    4 : { color : 'rgb(15, 23, 42)' }
+                }
+            }
+        );
+
+        // Act
+        const player = createPlayer( host, recording, { controls : false });
+        activePlayers.push( player );
+        player.seek( 0 );
+
+        const sheetText  = player.shadowRoot.querySelector( 'style' )?.textContent ?? '';
+        const clipXEl    = player.shadowRoot.querySelector( '[data-box-id="3"]' ) as HTMLElement;
+        const dropEl     = player.shadowRoot.querySelector( '[data-box-id="4"]' ) as HTMLElement | null;
+        const progEl     = player.shadowRoot.querySelector( '[data-box-id="5"]' ) as HTMLProgressElement;
+        const meterEl    = player.shadowRoot.querySelector( '[data-box-id="6"]' ) as HTMLMeterElement;
+        const hrEl       = player.shadowRoot.querySelector( '[data-box-id="7"]' ) as HTMLElement;
+        const selectEl   = player.shadowRoot.querySelector( '[data-box-id="8"]' ) as HTMLSelectElement;
+
+        // Assert
+        expect( sheetText ).toContain( avifLayer );
+        expect( sheetText ).toContain( '-webkit-mask-image:url("data:image/svg+xml;base64,' );
+        expect( sheetText ).toContain( '-webkit-mask-composite:xor;mask-composite:exclude' );
+        expect( sheetText ).not.toContain( 'placeholder-color:' );
+        expect( sheetText ).toContain( '::placeholder{color:rgb(148, 163, 184)}' );
+        expect( clipXEl.style.overflowX ).toBe( 'clip' );
+        expect( clipXEl.style.overflowY ).toBe( 'visible' );
+        expect( dropEl?.textContent ).toBe( 'Visible Dropdown' );
+        expect( progEl.tagName.toLowerCase()).toBe( 'progress' );
+        expect( progEl.getAttribute( 'value' )).toBe( '40' );
+        expect( progEl.getAttribute( 'max' )).toBe( '100' );
+        expect( meterEl.tagName.toLowerCase()).toBe( 'meter' );
+        expect( meterEl.getAttribute( 'low' )).toBe( '3' );
+        expect( meterEl.getAttribute( 'optimum' )).toBe( '9' );
+        expect( hrEl.tagName.toLowerCase()).toBe( 'hr' );
+        expect( selectEl.multiple ).toBe( true );
+        expect( selectEl.size ).toBe( 3 );
+        expect( Array.from( selectEl.options ).map(( o ) => [ o.text, o.selected ])).toEqual([
+            [ 'Red', true ],
+            [ 'Green', false ],
+            [ 'Blue', true ]
+        ]);
+    });
+
+    it( 'rewrites img src, CSS background-image/mask-image/image-set, and @font-face src via assetUrlResolver while preserving data: URLs and blocking unsafe resolver outputs', async () =>
+    {
+        // Arrange
+        const host = document.createElement( 'div' );
+        document.body.appendChild( host );
+        mockElementLayout( host, { width : 800, height : 600 });
+
+        const inlinePng   = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+        const inlineFont  = 'data:font/woff2;base64,AAAA';
+        const seenInputs  : string[] = [];
+        const assetMap    : Record<string, string> =
+        {
+            'https://origin.example.com/img/hero.webp'       : 'https://cache.example.com/assets/proj/hero-hash',
+            'https://origin.example.com/app/logo.png'        : '/api/replay/assets/proj/logo-hash',
+            'https://origin.example.com/img/bg.png'          : 'https://cache.example.com/assets/proj/bg-hash',
+            'https://origin.example.com/img/bg@2x.avif'      : 'https://cache.example.com/assets/proj/bg2x-hash',
+            'https://origin.example.com/img/mask.svg'        : 'https://cache.example.com/assets/proj/mask-hash',
+            'https://origin.example.com/fonts/inter.woff2'   : 'https://cache.example.com/assets/proj/inter-hash',
+            'https://origin.example.com/img/evil-img.png'    : 'javascript:alert(1)',
+            'https://origin.example.com/img/evil-bg.png'     : 'javascript:alert(2)',
+            'https://origin.example.com/img/evil-mask.png'   : 'data:text/html,<script>alert(3)</script>',
+            'https://origin.example.com/fonts/evil.woff2'    : 'javascript:alert(4)'
+        };
+
+        const recording = createRecording([
+            {
+                type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                timestamp     : 0,
+                viewportW     : 800,
+                viewportH     : 600,
+                scrollX       : 0,
+                scrollY       : 0,
+                background    : '#ffffff',
+                totalDomNodes : 6,
+                skippedNodes  : 0,
+                fonts         :
+                    '@font-face{font-family:"Inter";src:url("https://origin.example.com/fonts/inter.woff2") format("woff2")}'
+                    + `@font-face{font-family:"InlineFont";src:url("${inlineFont}") format("woff2")}`
+                    + '@font-face{font-family:"EvilFont";src:url("https://origin.example.com/fonts/evil.woff2") format("woff2")}',
+                boxes :
+                [
+                    createBox({ id : 1, tag : 'img', src : 'https://origin.example.com/img/hero.webp' }),
+                    createBox({ id : 2, tag : 'img', src : './logo.png' }),
+                    createBox({ id : 3, tag : 'img', src : inlinePng }),
+                    createBox({ id : 4, tag : 'img', src : 'https://origin.example.com/img/evil-img.png', placeholderLabel : 'Blocked Img' }),
+                    createBox({ id : 5, tag : 'div', styleId : 1, text : 'Cached CSS' }),
+                    createBox({ id : 6, tag : 'div', styleId : 2, text : 'Blocked CSS' })
+                ]
+            }
+        ], {
+            styles :
+            {
+                1 :
+                {
+                    bgImage   : 'image-set("https://origin.example.com/img/bg.png" 1x, url("https://origin.example.com/img/bg@2x.avif") 2x type("image/avif"))',
+                    maskImage : 'url("https://origin.example.com/img/mask.svg")'
+                },
+                2 :
+                {
+                    bgImage   : 'url("https://origin.example.com/img/evil-bg.png")',
+                    maskImage : 'url("https://origin.example.com/img/evil-mask.png")'
+                }
+            }
+        });
+
+        // Act
+        const player = createPlayer( host, recording, {
+            controls         : false,
+            assetBaseUrl     : 'https://origin.example.com/app/page',
+            assetUrlResolver : ( url ) =>
+            {
+                seenInputs.push( url );
+
+                return assetMap[ url ] ?? url;
+            }
+        });
+        activePlayers.push( player );
+        await player.ready;
+
+        const heroImgEl   = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLImageElement;
+        const logoImgEl   = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLImageElement;
+        const dataImgEl   = player.shadowRoot.querySelector( '[data-box-id="3"]' ) as HTMLImageElement;
+        const evilImgEl   = player.shadowRoot.querySelector( '[data-box-id="4"]' ) as HTMLElement;
+        const shadowCss   = player.shadowRoot.querySelector( 'style' )?.textContent ?? '';
+        const headFontCss = Array.from( document.head.querySelectorAll( 'style[data-replay-fonts]' )).map(( s ) => s.textContent ?? '' ).join( '\n' );
+
+        // Assert
+        expect( heroImgEl.tagName.toLowerCase()).toBe( 'img' );
+        expect( heroImgEl.getAttribute( 'src' )).toBe( 'https://cache.example.com/assets/proj/hero-hash' );
+        expect( logoImgEl.tagName.toLowerCase()).toBe( 'img' );
+        expect( logoImgEl.getAttribute( 'src' )).toContain( '/api/replay/assets/proj/logo-hash' );
+        expect( logoImgEl.getAttribute( 'src' )).not.toContain( 'origin.example.com' );
+        expect( dataImgEl.getAttribute( 'src' )).toBe( inlinePng );
+        expect( evilImgEl.getAttribute( 'data-replay-placeholder' )).toBe( '1' );
+        expect( evilImgEl.getAttribute( 'src' )).toBeNull();
+
+        expect( shadowCss ).toContain( 'image-set(url("https://cache.example.com/assets/proj/bg-hash") 1x, url("https://cache.example.com/assets/proj/bg2x-hash") 2x type("image/avif"))' );
+        expect( shadowCss ).toContain( '-webkit-mask-image:url("https://cache.example.com/assets/proj/mask-hash");mask-image:url("https://cache.example.com/assets/proj/mask-hash")' );
+        expect( shadowCss ).not.toContain( 'javascript:' );
+        expect( shadowCss ).not.toContain( 'evil-bg.png' );
+        expect( shadowCss ).not.toContain( 'evil-mask.png' );
+
+        expect( headFontCss ).toContain( 'src:url("https://cache.example.com/assets/proj/inter-hash") format("woff2")' );
+        expect( headFontCss ).toContain( `src:url("${inlineFont}") format("woff2")` );
+        expect( headFontCss ).not.toContain( 'EvilFont' );
+        expect( headFontCss ).not.toContain( 'evil.woff2' );
+        expect( seenInputs ).not.toContain( inlinePng );
+        expect( seenInputs ).not.toContain( inlineFont );
     });
 });

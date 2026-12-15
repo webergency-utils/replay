@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DEFAULT_MAX_FONT_FACE_BYTES } from '../constants';
 import * as stylesModule from '../styles';
 import
 {
@@ -101,6 +102,8 @@ describe( 'styles module (URL sanitization, selector helpers & StyleSheetSlicer 
             const jpegResult    = resolveAssetUrl( safeJpeg, baseHref );
             const gifResult     = resolveAssetUrl( safeGif, baseHref );
             const webpResult    = resolveAssetUrl( safeWebp, baseHref );
+            const safeAvif      = 'data:image/avif;base64,AAAAIGZ0eXBhdmlm';
+            const avifResult    = resolveAssetUrl( safeAvif, baseHref );
             const jsScheme      = resolveAssetUrl( 'javascript:alert(1)', baseHref );
             const obfJsScheme   = resolveAssetUrl( 'java\n\tscript:alert(1)', baseHref );
             const vbScheme      = resolveAssetUrl( 'vbscript:msgbox(1)', baseHref );
@@ -118,18 +121,19 @@ describe( 'styles module (URL sanitization, selector helpers & StyleSheetSlicer 
             expect( jpegResult ).toBe( safeJpeg );
             expect( gifResult ).toBe( safeGif );
             expect( webpResult ).toBe( safeWebp );
+            expect( avifResult ).toBe( safeAvif );
             expect( jsScheme ).toBe( '' );
             expect( obfJsScheme ).toBe( '' );
             expect( vbScheme ).toBe( '' );
             expect( htmlData ).toBe( '' );
-            expect( svgData ).toBe( '' );
+            expect( svgData ).toMatch( /^data:image\/svg\+xml;base64,/ );
             expect( mailtoScheme ).toBe( '' );
         });
     });
 
     describe( 'rewriteCssUrls', () =>
     {
-        it( 'rewrites url(...) tokens, preserves #fragment and safe raster data URLs, and blocks javascript:, vbscript:, @import, and SVG data URLs', () =>
+        it( 'rewrites url(...) tokens, preserves #fragment and safe raster/sanitized SVG data URLs, and blocks javascript:, vbscript:, and @import', () =>
         {
             // Arrange
             const baseHref = 'https://design.example.com/static/css/theme.css';
@@ -156,10 +160,12 @@ describe( 'styles module (URL sanitization, selector helpers & StyleSheetSlicer 
             expect( rewritten ).toContain( `url("${safePng}")` );
             expect( rewritten ).not.toContain( 'javascript:' );
             expect( rewritten ).not.toContain( 'vbscript:' );
-            expect( rewritten ).not.toContain( 'image/svg+xml' );
             expect( rewritten ).toContain( '.evil-js { background-image: url(""); }' );
             expect( rewritten ).toContain( '.evil-vb { background-image: url(""); }' );
-            expect( rewritten ).toContain( '.evil-svg { background-image: url(""); }' );
+            expect( rewritten ).toContain( '.evil-svg { background-image: url("data:image/svg+xml;base64,' );
+            const svgB64Match = /\.evil-svg \{ background-image: url\("data:image\/svg\+xml;base64,([^"]+)"\)/.exec( rewritten );
+            expect( svgB64Match ).not.toBeNull();
+            expect( atob( svgB64Match![ 1 ]! )).not.toContain( 'onload' );
         });
 
         it( 'strips comment-obfuscated and backslash-escaped @import rules while preserving /*...*/ inside quoted content strings', () =>
@@ -386,6 +392,43 @@ describe( 'styles module (URL sanitization, selector helpers & StyleSheetSlicer 
             expect( rewrittenImgSet ).toContain( 'https://cdn.example.com/assets/hero@2x.webp' );
             expect( sanitizedUnbal ).toBe( '' );
             expect( sanitizedNoRel ).toBe( '' );
+        });
+
+        it( 'accepts AVIF data URLs, sanitizes dangerous SVG data URL payloads, and enables CDN @font-face by default', () =>
+        {
+            // Arrange
+            const rawSvg = [
+                '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)" viewBox="0 0 10 10">',
+                '<defs><linearGradient id="g"><stop offset="0" stop-color="red"/></linearGradient></defs>',
+                '<script>alert(2)</script>',
+                '<foreignObject><div>xss</div></foreignObject>',
+                '<a href="https://evil.example/phish"><rect width="10" height="10" fill="url(#g)" onclick="evil()"/></a>',
+                '</svg>'
+            ].join( '' );
+            const svgUrl = `data:image/svg+xml;charset=utf-8,${ encodeURIComponent( rawSvg ) }`;
+
+            const styleEl = document.createElement( 'style' );
+            styleEl.textContent = '@font-face { font-family: "CdnFont"; src: url("https://fonts.cdn.example.com/font.woff2") format("woff2"); }';
+            document.head.appendChild( styleEl );
+
+            // Act
+            const sanitizedSvg = resolveAssetUrl( svgUrl, 'https://app.example.com/' );
+            const avifOk       = resolveAssetUrl( 'data:image/avif;base64,AAAAIGZ0eXBhdmlm', 'https://app.example.com/' );
+            const fontCss      = collectFontFaceCss();
+            styleEl.remove();
+
+            // Assert
+            expect( avifOk ).toBe( 'data:image/avif;base64,AAAAIGZ0eXBhdmlm' );
+            expect( sanitizedSvg ).toMatch( /^data:image\/svg\+xml;base64,/ );
+            const decodedSvg = atob( sanitizedSvg.slice( 'data:image/svg+xml;base64,'.length ));
+            expect( decodedSvg ).not.toContain( '<script' );
+            expect( decodedSvg ).not.toContain( '<foreignObject' );
+            expect( decodedSvg ).not.toContain( 'onload' );
+            expect( decodedSvg ).not.toContain( 'onclick' );
+            expect( decodedSvg ).not.toContain( 'evil.example' );
+            expect( decodedSvg ).toContain( 'url(#g)' );
+            expect( DEFAULT_MAX_FONT_FACE_BYTES ).toBe( 128 * 1024 );
+            expect( fontCss ).toContain( 'https://fonts.cdn.example.com/font.woff2' );
         });
     });
 });

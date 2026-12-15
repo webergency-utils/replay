@@ -1778,4 +1778,31 @@ describe( 'Zero-Closure Motion Compactor Kernel & Inline Worker Bridge (U3)', ()
         expect( afterEvents[ 0 ]?.duration ).toBe( 200 );
         expect( afterEvents[ 1 ]?.timestamp ).toBe( 300 );
     });
+
+    it( 'encodes chunks off-main-thread via encodeChunk and falls back cleanly when postMessage throws synchronously', async () =>
+    {
+        vi.useRealTimers();
+        const workerMock = installMockWorker( 'instant' );
+        restoreWorker    = workerMock.restore;
+        activeClient     = new CompactorWorkerClient();
+        await vi.waitFor(() => expect( activeClient?.isWorkerReady ).toBe( true ));
+
+        const resNoCs = await activeClient.encodeChunk({
+            kind    : 'encodeChunk',
+            payload : { hello : 'world' } as never
+        });
+        expect( resNoCs.encoding ).toBe( 'identity' );
+        expect( resNoCs.wireData ).toBe( '{"hello":"world"}' );
+
+        const workerInst = workerMock.instances[ 0 ]!;
+        vi.spyOn( workerInst, 'postMessage' ).mockImplementation(() =>
+        {
+            throw new Error( 'DataCloneError' );
+        });
+
+        const resFallback = await activeClient.encodeChunk( 'fallback-payload' );
+        expect( activeClient.mode ).toBe( 'fallback' );
+        expect([ 'gzip', 'identity' ]).toContain( resFallback.encoding );
+        expect( resFallback.rawBytes ).toBe( 16 );
+    });
 });

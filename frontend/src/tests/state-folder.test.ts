@@ -2521,4 +2521,53 @@ describe( 'state-folder (U4)', () =>
         expect( upsertMid.activeAnimations ).toEqual([]);
         expect( upsertEnd.boxes.get( 1 )?.x ).toBe( 750 );
     });
+
+    it( 'supports CSS Color 4 color-mix() interpolation, percentage alpha in rgb(), and ~160ms smooth-scroll glide across window & container scroll events', () =>
+    {
+        // Arrange
+        const anim: ReplayAnimationEvent =
+        {
+            type      : REPLAY_EVENT_TYPE.ANIMATION,
+            targetId  : 1,
+            timestamp : 0,
+            duration  : 1000,
+            easing    : 'linear',
+            keyframes :
+            [
+                { offset : 0, bg : 'oklch(0.6 0.2 250 / 50%)', color : 'rgb(100% 0% 0% / 50%)' },
+                { offset : 1, bg : 'oklch(0.8 0.1 140)', color : 'rgb(0% 100% 0% / 100%)' }
+            ]
+        };
+        const snap0 = createSnapshot( 0, [ createBox({ id : 1, scrollable : true, scrollLeft : 0, scrollTop : 0 }) ]);
+        const events: ReplayEvent[] =
+        [
+            snap0,
+            { type : REPLAY_EVENT_TYPE.SCROLL, timestamp : 100, scrollX : 0, scrollY : 0 },
+            { type : REPLAY_EVENT_TYPE.SCROLL, timestamp : 200, scrollX : 40, scrollY : 100 },
+            { type : REPLAY_EVENT_TYPE.SCROLL, timestamp : 100, targetId : 1, scrollX : 0, scrollY : 0 },
+            { type : REPLAY_EVENT_TYPE.SCROLL, timestamp : 200, targetId : 1, scrollX : 20, scrollY : 80 },
+            // Idle gap > 160ms must NOT glide prematurely
+            { type : REPLAY_EVENT_TYPE.SCROLL, timestamp : 600, scrollX : 40, scrollY : 300 }
+        ];
+
+        // Act
+        const midKf        = interpolateAnimationKeyframeAt( anim, 250 );
+        const midGlideFold = foldEventsToState( null, events, 150 );
+        const idleFold     = foldEventsToState( null, events, 400 );
+        const seeked       = new StateFolder( events ).seek( 150 );
+
+        // Assert
+        expect( midKf.bg ).toBe( 'color-mix(in oklab, oklch(0.6 0.2 250 / 50%) 75%, oklch(0.8 0.1 140))' );
+        expect( midKf.color ).toBe( 'rgba(191, 64, 0, 0.625)' );
+
+        expect( midGlideFold.scrollX ).toBeCloseTo( 20, 4 );
+        expect( midGlideFold.scrollY ).toBeCloseTo( 50, 4 );
+        expect( midGlideFold.boxes.get( 1 )?.scrollLeft ).toBeCloseTo( 10, 4 );
+        expect( midGlideFold.boxes.get( 1 )?.scrollTop ).toBeCloseTo( 40, 4 );
+        expect( seeked.scrollY ).toBeCloseTo( 50, 4 );
+        expect( seeked.boxes.get( 1 )?.scrollTop ).toBeCloseTo( 40, 4 );
+
+        // Gap 200 -> 600 is 400ms (> 160ms): holds at 200ms position
+        expect( idleFold.scrollY ).toBe( 100 );
+    });
 });

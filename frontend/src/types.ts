@@ -47,6 +47,29 @@ export type VisualStyleRecord
             backgroundRepeat  ? : string
             transformOrigin   ? : string
             bgClip            ? : string
+            textFillColor     ? : string
+            maskImage         ? : string
+            maskSize          ? : string
+            maskPosition      ? : string
+            maskRepeat        ? : string
+            maskComposite     ? : string
+            flexDirection     ? : string
+            flexWrap          ? : string
+            justifyItems      ? : string
+            alignContent      ? : string
+            alignSelf         ? : string
+            overflowX         ? : string
+            overflowY         ? : string
+            objectPosition    ? : string
+            wordBreak         ? : string
+            overflowWrap      ? : string
+            textIndent        ? : string
+            direction         ? : string
+            writingMode       ? : string
+            verticalAlign     ? : string
+            accentColor       ? : string
+            colorScheme       ? : string
+            placeholderColor  ? : string
         };
 
 export type VisualBox
@@ -63,6 +86,8 @@ export type VisualBox
             parentId        ? : number
             interactive     ? : boolean
             clip            ? : boolean
+            clipX           ? : boolean
+            clipY           ? : boolean
             scrollable      ? : boolean
             hidden          ? : boolean
             placeholderLabel? : string
@@ -77,8 +102,10 @@ export type VisualBox
             inputType       ? : string
             checked         ? : boolean
             disabled        ? : boolean
+            multiple        ? : boolean
             src             ? : string
             svg             ? : string
+            rangeBounds     ? : string
         };
 
 export type VisualGeometryUpdate
@@ -480,6 +507,8 @@ export type ReplayRecorderOptions
         {
             root                ? : HTMLElement
             ignoreSelector      ? : string
+            noAnimSelector      ? : string
+            nonBlockingBoot     ? : boolean
             maskAllInputs       ? : boolean
             maskSelector        ? : string
             captureConsoleError ? : boolean
@@ -535,6 +564,8 @@ export type ReplayPlayerOptions
             viewportMarginPx  ? : number
             /** Base URL used to resolve relative asset URLs in untrusted recordings; when omitted, relative URLs are blocked. */
             assetBaseUrl      ? : string
+            /** Optional hook to rewrite validated http(s) asset URLs (e.g. to cached server URLs) during playback. Return values are re-validated. */
+            assetUrlResolver  ? : ( url: string ) => string
             /** UTC timestamp of session start used to compute wall-clock times in timeline tooltips. */
             sessionStartedAt  ? : number | string | Date
             /** IANA timezone of the recorded user (e.g. 'America/New_York') shown in timeline tooltips. */

@@ -5,10 +5,13 @@ import
     StyleRegistry,
     buildVisualBox,
     createIncrementalScanContext,
+    eachRunningTransitionKeyframes,
     extractVisualStyle,
     getElementRect,
     getPseudoBoxIds,
     invertTransformRect,
+    isIgnoredNode,
+    isNoAnimNode,
     maskText,
     projectUntransformedBoxGeometry,
     readCombinedTransform,
@@ -18,6 +21,7 @@ import
     scanDirtySlice,
     scanMicroCheckpoint,
     scanViewport,
+    scanViewportSliced,
     seedIncrementalScanContextFromViewport,
     serializeSanitizedSvg,
     shouldMaskElement
@@ -3228,7 +3232,9 @@ describe( 'scanner module (v3 VisualBox, Incremental Dirty Slices, Micro-Checkpo
             const animBox       = findBoxForElement( scanned.boxes, scanned.elementById, animTrack );
 
             // Assert
-            expect( scanned.boxes.filter(( b ) => b.parentId === glowBox.id && scanned.pseudoIds.has( b.id ))).toHaveLength( 0 );
+            const glowPseudos = scanned.boxes.filter(( b ) => b.parentId === glowBox.id && scanned.pseudoIds.has( b.id ));
+            expect( glowPseudos ).toHaveLength( 1 );
+            expect( resolveEffectiveStyleRecord( glowPseudos[ 0 ]!.styleId, styles ).maskComposite ).toBe( 'exclude' );
             expect( resolveEffectiveStyleRecord( pillBox.styleId, styles ).whiteSpace ).toBe( 'nowrap' );
             expect( resolveEffectiveStyleRecord( multiBox.styleId, styles ).whiteSpace ).toBeUndefined();
             expect( logoBoxes[ 0 ]!.x + logoBoxes[ 0 ]!.w ).toBe( logoBoxes[ 1 ]!.x - 1 );
@@ -3360,6 +3366,435 @@ describe( 'scanner module (v3 VisualBox, Incremental Dirty Slices, Micro-Checkpo
             expect( closed.removedIds ).toEqual( expect.arrayContaining([ dlgId, btnId ]));
             expect( context.boxById.has( dlgId )).toBe( false );
             expect( context.boxById.has( btnId )).toBe( false );
+        });
+
+        it( 'supports boolean data-replay-ignore, .replay-ignore, .replay-mask, and data-replay-no-anim/.replay-no-anim/noAnimSelector markers', () =>
+        {
+            document.body.innerHTML = `
+                <div id="root">
+                    <div id="kept" data-replay-ignore="false" style="background-color: rgb(255, 255, 255);">Kept</div>
+                    <div id="ignored-bool" data-replay-ignore="true" style="background-color: rgb(0, 0, 0);">Secret1</div>
+                    <div id="ignored-cls" class="replay-ignore" style="background-color: rgb(0, 0, 0);">Secret2</div>
+                    <div id="masked-cls" class="replay-mask" style="background-color: rgb(15, 23, 42);">MaskedText</div>
+                    <div id="no-anim-attr" data-replay-no-anim style="background-color: rgb(30, 41, 59); animation-name: pulse;">StaticAttr</div>
+                    <div id="no-anim-cls" class="replay-no-anim" style="background-color: rgb(30, 41, 59); animation-name: spin;">StaticCls</div>
+                    <div id="no-anim-sel" class="lottie-box" style="background-color: rgb(30, 41, 59); animation-name: bounce;">StaticSel</div>
+                    <div id="yes-anim" data-replay-no-anim="false" style="background-color: rgb(30, 41, 59); animation-name: fade;">RealAnim</div>
+                </div>
+            `;
+
+            const root       = byId( 'root' );
+            const kept       = byId( 'kept' );
+            const igBool     = byId( 'ignored-bool' );
+            const igCls      = byId( 'ignored-cls' );
+            const maskCls    = byId( 'masked-cls' );
+            const noAnimAttr = byId( 'no-anim-attr' );
+            const noAnimCls  = byId( 'no-anim-cls' );
+            const noAnimSel  = byId( 'no-anim-sel' );
+            const yesAnim    = byId( 'yes-anim' );
+
+            for( const [ i, el ] of [ root, kept, igBool, igCls, maskCls, noAnimAttr, noAnimCls, noAnimSel, yesAnim ].entries())
+            {
+                mockElementLayout( el, { left : 10, top : i * 40, width : 200, height : 30 });
+            }
+
+            ( noAnimAttr as unknown as { getAnimations : () => unknown[] }).getAnimations = () => [
+                {
+                    transitionProperty : 'opacity',
+                    playState          : 'running',
+                    effect             : { getKeyframes : () => [ { opacity : '0' }, { opacity : '1' } ] }
+                }
+            ];
+
+            let transCalls = 0;
+            eachRunningTransitionKeyframes( noAnimAttr, () => { transCalls++ });
+            expect( transCalls ).toBe( 0 );
+
+            const res = scanViewport( root, {
+                styleRegistry  : new StyleRegistry(),
+                noAnimSelector : '.lottie-box'
+            });
+
+            expect( isIgnoredNode( kept )).toBe( false );
+            expect( isIgnoredNode( igBool )).toBe( true );
+            expect( isIgnoredNode( igCls )).toBe( true );
+            expect( shouldMaskElement( maskCls )).toBe( true );
+            expect( isNoAnimNode( noAnimAttr )).toBe( true );
+            expect( isNoAnimNode( noAnimCls )).toBe( true );
+            expect( isNoAnimNode( noAnimSel, '.lottie-box' )).toBe( true );
+            expect( isNoAnimNode( yesAnim )).toBe( false );
+
+            expect( findBoxForElement( res.boxes, res.elementById, kept )?.text ).toBe( 'Kept' );
+            expect( findBoxForElement( res.boxes, res.elementById, igBool )).toBeUndefined();
+            expect( findBoxForElement( res.boxes, res.elementById, igCls )).toBeUndefined();
+            expect( findBoxForElement( res.boxes, res.elementById, maskCls )?.text ).toBe( '••••••••' );
+            expect( findBoxForElement( res.boxes, res.elementById, noAnimAttr )?.text ).toBe( 'StaticAttr' );
+            expect( findBoxForElement( res.boxes, res.elementById, noAnimCls )?.text ).toBe( 'StaticCls' );
+            expect( findBoxForElement( res.boxes, res.elementById, noAnimSel )?.text ).toBe( 'StaticSel' );
+            expect( res.animatedElements ).toEqual([ yesAnim ]);
+        });
+
+        it( 'captures rangeBounds, bgClip text with border-box backgroundClip + webkitTextFillColor, canvas WebP/JPEG downscaling, and scanViewportSliced parity', async () =>
+        {
+            document.body.innerHTML = `
+                <div id="root" style="background-color: rgb(255, 255, 255);">
+                    <input id="slider" type="range" min="0" max="1000" step="25" value="500" />
+                    <span id="grad-txt" style="background-image: linear-gradient(90deg, #0ea5e9, #6366f1);">Gradient</span>
+                    <canvas id="big-canvas" width="400" height="300"></canvas>
+                </div>
+            `;
+
+            const root      = byId( 'root' );
+            const slider    = byId( 'slider' ) as HTMLInputElement;
+            const gradTxt   = byId( 'grad-txt' );
+            const bigCanvas = byId( 'big-canvas' ) as HTMLCanvasElement;
+
+            mockElementLayout( root, { left : 0, top : 0, width : 1000, height : 600 });
+            mockElementLayout( slider, { left : 20, top : 20, width : 200, height : 24 });
+            mockElementLayout( gradTxt, { left : 20, top : 60, width : 160, height : 28 });
+            mockElementLayout( bigCanvas, { left : 20, top : 100, width : 400, height : 300 });
+
+            const origGetContext = HTMLCanvasElement.prototype.getContext;
+            const origToDataUrl  = HTMLCanvasElement.prototype.toDataURL;
+            vi.spyOn( HTMLCanvasElement.prototype, 'getContext' ).mockImplementation( function( this: HTMLCanvasElement, kind: string )
+            {
+                if( kind === '2d' ){ return { drawImage : () => undefined } as unknown as CanvasRenderingContext2D }
+
+                return origGetContext.call( this, kind as '2d' );
+            });
+            vi.spyOn( HTMLCanvasElement.prototype, 'toDataURL' ).mockImplementation( function( this: HTMLCanvasElement, mime?: string )
+            {
+                if( mime === 'image/png' ){ return 'data:image/png;base64,' + 'A'.repeat( 5000 ) }
+
+                if( mime === 'image/webp' && this.width <= 200 ){ return 'data:image/webp;base64,SMALL' }
+
+                if( mime === 'image/webp' || mime === 'image/jpeg' ){ return 'data:image/webp;base64,' + 'B'.repeat( 4000 ) }
+
+                return origToDataUrl.call( this, mime );
+            });
+
+            const origGetCS = window.getComputedStyle.bind( window );
+            vi.spyOn( window, 'getComputedStyle' ).mockImplementation(( el: Element, pseudo?: string | null ) =>
+            {
+                const base = origGetCS( el, pseudo );
+
+                if( el === gradTxt )
+                {
+                    return new Proxy( base, {
+                        get( target, prop, receiver )
+                        {
+                            if( prop === 'backgroundClip' ){ return 'border-box' }
+
+                            if( prop === 'webkitBackgroundClip' ){ return 'text' }
+
+                            if( prop === 'webkitTextFillColor' ){ return 'rgba(0, 0, 0, 0)' }
+
+                            const val = Reflect.get( target, prop, receiver );
+
+                            return typeof val === 'function' ? val.bind( target ) : val;
+                        }
+                    });
+                }
+
+                return base;
+            });
+
+            const reg    = new StyleRegistry();
+            const sync   = scanViewport( root, { styleRegistry : reg, captureCanvas : true, maxInlineAssetBytes : 1024 });
+            const sliced = await scanViewportSliced( root, { styleRegistry : new StyleRegistry(), captureCanvas : true, maxInlineAssetBytes : 1024 }, undefined, 0 );
+
+            const sliderBox = findBoxForElement( sync.boxes, sync.elementById, slider )!;
+            const gradBox   = findBoxForElement( sync.boxes, sync.elementById, gradTxt )!;
+            const canvasBox = findBoxForElement( sync.boxes, sync.elementById, bigCanvas )!;
+            const gradStyle = reg.getStyle( gradBox.styleId );
+
+            expect( sliderBox.rangeBounds ).toBe( '0|1000|25' );
+            expect( sliderBox.value ).toBe( '500' );
+            expect( gradStyle?.bgClip ).toBe( 'text' );
+            expect( gradStyle?.textFillColor ).toBe( 'rgba(0, 0, 0, 0)' );
+            expect( canvasBox.src ).toBe( 'data:image/webp;base64,SMALL' );
+            expect( sliced.boxes.map(( b ) => b.tag )).toEqual( sync.boxes.map(( b ) => b.tag ));
+        });
+
+        it( 'captures Phase R2 masks, flexbox/grid, overflowX/Y clip flags, Color 4 transparency, SVG <use> sprites + ignore fix, <dialog>::backdrop, srcset & <picture> media', () =>
+        {
+            // Arrange
+            document.head.innerHTML = `
+                <style>
+                    #modal-dlg::backdrop { background-color: rgba(15, 23, 42, 0.75); }
+                </style>
+            `;
+            document.body.innerHTML = `
+                <svg id="sprite-sheet" style="display: none;">
+                    <symbol id="ext-badge" viewBox="0 0 24 24"><path d="M2 2 L22 22"/><g class="replay-ignore"><rect width="4" height="4"/></g></symbol>
+                </svg>
+                <div id="r2-root">
+                    <div id="masked-icon"></div>
+                    <div id="rev-flex"><span id="rev-child">First</span></div>
+                    <div id="grid-box">GridText</div>
+                    <div id="clip-x">ClipX</div>
+                    <div id="oklch-clear"></div>
+                    <svg id="icon-svg"><use href="#ext-badge"></use></svg>
+                    <picture id="pic">
+                        <source id="src-hi" media="(min-width: 1200px)" srcset="https://res.cloudinary.com/demo/image/upload/w_1200,f_auto,q_auto/hero.jpg 1200w">
+                        <source id="src-lo" media="(max-width: 1199px)" srcset="https://res.cloudinary.com/demo/image/upload/w_600,f_auto,q_auto/hero-sm.jpg 1x, https://res.cloudinary.com/demo/image/upload/w_1200,f_auto/hero.jpg 2x">
+                        <img id="pic-img" srcset="https://res.cloudinary.com/demo/image/upload/w_400,f_auto/fallback.jpg 1x" alt="Hero">
+                    </picture>
+                    <dialog id="modal-dlg" open>Modal Content</dialog>
+                </div>
+            `;
+            const root       = document.getElementById( 'r2-root' )!;
+            const masked     = document.getElementById( 'masked-icon' )!;
+            const revFlex    = document.getElementById( 'rev-flex' )!;
+            const revChild   = document.getElementById( 'rev-child' )!;
+            const gridBox    = document.getElementById( 'grid-box' )!;
+            const clipX      = document.getElementById( 'clip-x' )!;
+            const oklchClear = document.getElementById( 'oklch-clear' )!;
+            const iconSvg    = document.getElementById( 'icon-svg' )!;
+            const picImg     = document.getElementById( 'pic-img' )!;
+            const modalDlg   = document.getElementById( 'modal-dlg' )!;
+
+            mockElementLayout( root, { left : 0, top : 0, width : 900, height : 700 });
+            mockElementLayout( masked, { left : 10, top : 10, width : 24, height : 24 });
+            mockElementLayout( revFlex, { left : 10, top : 40, width : 160, height : 30 });
+            mockElementLayout( revChild, { left : 80, top : 40, width : 60, height : 30 });
+            mockElementLayout( gridBox, { left : 10, top : 80, width : 160, height : 40 });
+            mockElementLayout( clipX, { left : 10, top : 130, width : 160, height : 40 });
+            mockElementLayout( oklchClear, { left : 10, top : 180, width : 50, height : 20 });
+            mockElementLayout( iconSvg, { left : 10, top : 210, width : 24, height : 24 });
+            mockElementLayout( picImg, { left : 10, top : 250, width : 300, height : 180 });
+            mockElementLayout( modalDlg, { left : 200, top : 150, width : 400, height : 220 });
+
+            vi.stubGlobal( 'matchMedia', vi.fn(( q: string ) => ({ matches : q.includes( 'max-width: 1199px' ) })) as unknown as typeof window.matchMedia );
+
+            const origMatches = Element.prototype.matches;
+            vi.spyOn( Element.prototype, 'matches' ).mockImplementation( function( this: Element, sel: string )
+            {
+                if( sel.includes( ':modal' ) && this === modalDlg ){ return true }
+
+                try { return origMatches.call( this, sel ) }
+                catch { return false }
+            });
+
+            const origGetStyle = window.getComputedStyle;
+            vi.spyOn( window, 'getComputedStyle' ).mockImplementation(( el: Element, pseudo?: string | null ) =>
+            {
+                const base = origGetStyle.call( window, el, pseudo );
+
+                if( el === modalDlg && pseudo === '::backdrop' )
+                {
+                    return new Proxy( base, {
+                        get : ( t, p ) => p === 'backgroundColor' ? 'rgba(15, 23, 42, 0.75)' : Reflect.get( t, p )
+                    });
+                }
+
+                const map = new Map<Element, Record<string, string>>([
+                    [ masked, { webkitMaskImage : 'url("https://cdn.example.com/mask.svg")', webkitMaskSize : 'contain', maskComposite : 'exclude', backgroundColor : 'transparent' } ],
+                    [ revFlex, { display : 'flex', flexDirection : 'row-reverse', flexWrap : 'wrap', backgroundColor : 'rgb(241, 245, 249)' } ],
+                    [ gridBox, { display : 'grid', justifyItems : 'center', alignContent : 'space-between' } ],
+                    [ clipX, { overflowX : 'clip', overflowY : 'visible', overflow : 'clip visible' } ],
+                    [ oklchClear, { backgroundColor : 'oklch(0.7 0.2 240 / 0%)' } ],
+                    [ picImg, { objectFit : 'cover', objectPosition : '25% 75%' } ]
+                ]);
+                const ov = !pseudo ? map.get( el ) : undefined;
+
+                if( ov )
+                {
+                    return new Proxy( base, {
+                        get : ( t, p ) => ( typeof p === 'string' && p in ov ? ov[ p ] : Reflect.get( t, p ))
+                    });
+                }
+
+                return base;
+            });
+
+            // Act
+            const reg     = new StyleRegistry();
+            const scanned = scanViewport( root, { styleRegistry : reg });
+            const styles  = reg.exportStyles();
+
+            const maskedBox  = findBoxForElement( scanned.boxes, scanned.elementById, masked )!;
+            const revFlexBox = findBoxForElement( scanned.boxes, scanned.elementById, revFlex )!;
+            const revChildBx = findBoxForElement( scanned.boxes, scanned.elementById, revChild )!;
+            const gridVisual = findBoxForElement( scanned.boxes, scanned.elementById, gridBox )!;
+            const clipXBox   = findBoxForElement( scanned.boxes, scanned.elementById, clipX )!;
+            const svgBox     = findBoxForElement( scanned.boxes, scanned.elementById, iconSvg )!;
+            const imgBox     = findBoxForElement( scanned.boxes, scanned.elementById, picImg )!;
+            const dlgBox     = findBoxForElement( scanned.boxes, scanned.elementById, modalDlg )!;
+            const dlgIdx     = scanned.boxes.findIndex(( b ) => b.id === dlgBox.id );
+            const backdropBx = scanned.boxes[ dlgIdx - 1 ];
+
+            // Assert
+            expect( maskedBox ).toBeDefined();
+            expect( resolveEffectiveStyleRecord( maskedBox.styleId, styles ).maskImage ).toBe( 'url("https://cdn.example.com/mask.svg")' );
+            expect( resolveEffectiveStyleRecord( maskedBox.styleId, styles ).maskComposite ).toBe( 'exclude' );
+            expect( resolveEffectiveStyleRecord( revFlexBox.styleId, styles ).flexDirection ).toBe( 'row-reverse' );
+            expect( revChildBx.inline ).toBeUndefined();
+            expect( resolveEffectiveStyleRecord( gridVisual.styleId, styles ).display ).toBe( 'grid' );
+            expect( resolveEffectiveStyleRecord( gridVisual.styleId, styles ).justifyItems ).toBe( 'center' );
+            expect( clipXBox.clipX ).toBe( true );
+            expect( clipXBox.clipY ).toBeUndefined();
+            expect( clipXBox.clip ).toBeUndefined();
+            expect( findBoxForElement( scanned.boxes, scanned.elementById, oklchClear )).toBeUndefined();
+            expect( svgBox.svg ).toContain( 'id="ext-badge"' );
+            expect( svgBox.svg ).toContain( '<path' );
+            expect( svgBox.svg ).not.toContain( 'replay-ignore' );
+            expect( imgBox.src ).toBe( 'https://res.cloudinary.com/demo/image/upload/w_600,f_auto,q_auto/hero-sm.jpg' );
+            expect( resolveEffectiveStyleRecord( imgBox.styleId, styles ).objectPosition ).toBe( '25% 75%' );
+            expect( dlgBox.fixed ).toBe( true );
+            expect( Number( resolveEffectiveStyleRecord( dlgBox.styleId, styles ).zIndex )).toBeGreaterThanOrEqual( 2147483600 );
+            expect( backdropBx?.parentId ).toBeUndefined();
+            expect( backdropBx?.fixed ).toBe( true );
+            expect( scanned.pseudoIds.has( backdropBx!.id )).toBe( true );
+        });
+
+        it( 'preserves pre-wrap newlines, captures R2 text/form CSS props, synthesizes ::marker, aligns table-cell, traverses open Shadow DOM & same-origin iframe with cross-origin fallback', () =>
+        {
+            // Arrange
+            document.head.innerHTML = `<style>li::marker { color: red; } summary::marker { color: blue; }</style>`;
+            document.body.innerHTML = `
+                <div id="r2-dom">
+                    <pre id="pre-txt">Line 1\n  Line 2</pre>
+                    <input id="ph-input" placeholder="Search">
+                    <ul id="ul-list"><li id="ul-li">BulletItem</li></ul>
+                    <ol id="ol-list" reversed start="5"><li id="ol-li">OrdItem</li></ol>
+                    <details id="det-closed"><summary id="sum-closed">Toggle</summary></details>
+                    <table><tr><td id="td-mid">CellText</td></tr></table>
+                    <progress id="prog" value="45" max="100"></progress>
+                    <meter id="mtr" min="0" max="10" low="3" high="8" optimum="9" value="7"></meter>
+                    <hr id="divider">
+                    <div id="shadow-host"></div>
+                    <iframe id="same-frame"></iframe>
+                    <iframe id="xorig-frame"></iframe>
+                </div>
+            `;
+            const root       = document.getElementById( 'r2-dom' )!;
+            const preTxt     = document.getElementById( 'pre-txt' )!;
+            const phInput    = document.getElementById( 'ph-input' )!;
+            const ulLi       = document.getElementById( 'ul-li' )!;
+            const olLi       = document.getElementById( 'ol-li' )!;
+            const sumClosed  = document.getElementById( 'sum-closed' )!;
+            const tdMid      = document.getElementById( 'td-mid' )!;
+            const prog       = document.getElementById( 'prog' )!;
+            const mtr        = document.getElementById( 'mtr' )!;
+            const divider    = document.getElementById( 'divider' )!;
+            const shadowHost = document.getElementById( 'shadow-host' )!;
+            const shadowRoot = shadowHost.attachShadow({ mode : 'open' });
+            shadowRoot.innerHTML = '<span id="sh-badge">InsideShadow</span>';
+            const shBadge = shadowRoot.getElementById( 'sh-badge' )!;
+
+            const sameFrame  = document.getElementById( 'same-frame' ) as HTMLIFrameElement;
+            const xorigFrame = document.getElementById( 'xorig-frame' ) as HTMLIFrameElement;
+            sameFrame.contentDocument!.body.innerHTML = '<div id="if-card">InsideFrame</div>';
+            const ifCard = sameFrame.contentDocument!.getElementById( 'if-card' )!;
+            Object.defineProperty( xorigFrame, 'contentDocument', {
+                get : () => null
+            });
+            Object.defineProperty( xorigFrame, 'contentWindow', {
+                value : {
+                    get document(): Document { throw new DOMException( 'Blocked cross-origin frame', 'SecurityError' ) }
+                }
+            });
+
+            mockElementLayout( root, { left : 0, top : 0, width : 900, height : 900 });
+            mockElementLayout( preTxt, { left : 10, top : 10, width : 200, height : 40 });
+            mockElementLayout( phInput, { left : 10, top : 60, width : 180, height : 32 });
+            mockElementLayout( ulLi, { left : 30, top : 100, width : 120, height : 20 });
+            mockElementLayout( olLi, { left : 30, top : 130, width : 120, height : 20 });
+            mockElementLayout( sumClosed, { left : 20, top : 160, width : 120, height : 20 });
+            mockElementLayout( tdMid, { left : 10, top : 190, width : 120, height : 60 });
+            mockElementLayout( prog, { left : 10, top : 260, width : 160, height : 14 });
+            mockElementLayout( mtr, { left : 10, top : 280, width : 160, height : 14 });
+            mockElementLayout( divider, { left : 10, top : 300, width : 200, height : 2 });
+            mockElementLayout( shadowHost, { left : 10, top : 310, width : 180, height : 40 });
+            mockElementLayout( shBadge, { left : 12, top : 314, width : 100, height : 24 });
+            mockElementLayout( sameFrame, { left : 10, top : 360, width : 240, height : 80 });
+            mockElementLayout( ifCard, { left : 8, top : 8, width : 140, height : 30 });
+            mockElementLayout( xorigFrame, { left : 10, top : 460, width : 240, height : 80 });
+
+            const origGetStyle = window.getComputedStyle;
+            vi.spyOn( window, 'getComputedStyle' ).mockImplementation(( el: Element, pseudo?: string | null ) =>
+            {
+                const base = origGetStyle.call( window, el, pseudo );
+
+                if( pseudo === '::marker' && ( el === ulLi || el === olLi || el === sumClosed ))
+                {
+                    return new Proxy( base, {
+                        get : ( t, p ) => p === 'content' ? 'normal' : ( p === 'color' ? 'rgb(51, 65, 85)' : Reflect.get( t, p ))
+                    });
+                }
+
+                if( pseudo === '::placeholder' && el === phInput )
+                {
+                    return new Proxy( base, {
+                        get : ( t, p ) => p === 'color' ? 'rgb(148, 163, 184)' : Reflect.get( t, p )
+                    });
+                }
+
+                const map = new Map<Element, Record<string, string>>([
+                    [ preTxt, { whiteSpace : 'pre-wrap', wordBreak : 'break-word', direction : 'rtl', writingMode : 'vertical-rl' } ],
+                    [ phInput, { accentColor : 'rgb(14, 165, 233)', colorScheme : 'dark' } ],
+                    [ ulLi, { listStyleType : 'disc' } ],
+                    [ olLi, { listStyleType : 'decimal' } ],
+                    [ tdMid, { display : 'table-cell', verticalAlign : 'middle' } ],
+                    [ divider, { borderTop : '1px solid rgb(203, 213, 225)' } ]
+                ]);
+                const ov = !pseudo ? map.get( el ) : undefined;
+
+                if( ov )
+                {
+                    return new Proxy( base, {
+                        get : ( t, p ) => ( typeof p === 'string' && p in ov ? ov[ p ] : Reflect.get( t, p ))
+                    });
+                }
+
+                return base;
+            });
+
+            // Act
+            const reg     = new StyleRegistry();
+            const scanned = scanViewport( root, { styleRegistry : reg });
+            const styles  = reg.exportStyles();
+
+            const preBox    = findBoxForElement( scanned.boxes, scanned.elementById, preTxt )!;
+            const phBox     = findBoxForElement( scanned.boxes, scanned.elementById, phInput )!;
+            const ulBox     = findBoxForElement( scanned.boxes, scanned.elementById, ulLi )!;
+            const olBox     = findBoxForElement( scanned.boxes, scanned.elementById, olLi )!;
+            const sumBox    = findBoxForElement( scanned.boxes, scanned.elementById, sumClosed )!;
+            const tdBox     = findBoxForElement( scanned.boxes, scanned.elementById, tdMid )!;
+            const progBox   = findBoxForElement( scanned.boxes, scanned.elementById, prog )!;
+            const mtrBox    = findBoxForElement( scanned.boxes, scanned.elementById, mtr )!;
+            const hrBox     = findBoxForElement( scanned.boxes, scanned.elementById, divider )!;
+            const shBox     = findBoxForElement( scanned.boxes, scanned.elementById, shBadge )!;
+            const sfBox     = findBoxForElement( scanned.boxes, scanned.elementById, sameFrame )!;
+            const ifCardBox = findBoxForElement( scanned.boxes, scanned.elementById, ifCard )!;
+            const xfBox     = findBoxForElement( scanned.boxes, scanned.elementById, xorigFrame )!;
+
+            const markerOf = ( parentId: number ): string | undefined =>
+                scanned.boxes.find(( b ) => b.parentId === parentId && scanned.pseudoIds.has( b.id ))?.text;
+
+            // Assert
+            expect( preBox.text ).toBe( 'Line 1\n  Line 2' );
+            expect( resolveEffectiveStyleRecord( preBox.styleId, styles ).wordBreak ).toBe( 'break-word' );
+            expect( resolveEffectiveStyleRecord( preBox.styleId, styles ).direction ).toBe( 'rtl' );
+            expect( resolveEffectiveStyleRecord( preBox.styleId, styles ).writingMode ).toBe( 'vertical-rl' );
+            expect( resolveEffectiveStyleRecord( phBox.styleId, styles ).placeholderColor ).toBe( 'rgb(148, 163, 184)' );
+            expect( resolveEffectiveStyleRecord( phBox.styleId, styles ).accentColor ).toBe( 'rgb(14, 165, 233)' );
+            expect( markerOf( ulBox.id )).toBe( '•' );
+            expect( markerOf( olBox.id )).toBe( '5.' );
+            expect( markerOf( sumBox.id )).toBe( '▶' );
+            expect( resolveEffectiveStyleRecord( tdBox.styleId, styles ).display ).toBe( 'flex' );
+            expect( resolveEffectiveStyleRecord( tdBox.styleId, styles ).alignItems ).toBe( 'center' );
+            expect( progBox.value ).toBe( '45' );
+            expect( progBox.rangeBounds ).toBe( '100' );
+            expect( mtrBox.value ).toBe( '7' );
+            expect( mtrBox.rangeBounds ).toBe( '0|10|3|8|9' );
+            expect( hrBox.tag ).toBe( 'hr' );
+            expect( shBox.text ).toBe( 'InsideShadow' );
+            expect( sfBox.placeholderLabel ).toBeUndefined();
+            expect( ifCardBox.parentId ).toBe( sfBox.id );
+            expect( ifCardBox.x ).toBe( 8 );
+            expect( xfBox.placeholderLabel ).toBe( 'IFRAME 240×80' );
         });
     });
 });
