@@ -2,6 +2,7 @@ import { estimateCompactStyleBytes } from './codec';
 import { DEFAULT_LOOKAHEAD_WINDOW_MS, DEFAULT_SCROLL_THROTTLE_MS } from './constants';
 import { FlawDetector } from './flaws';
 import type { NormalizeReplayErrorInput } from './flaws';
+import { readComputed } from './scanner';
 import type
 {
     ReplayCaptureMode,
@@ -135,6 +136,13 @@ export class ReplayRecorder
             inRoot                : this.#boxStore.inRoot,
             isConnectedInRoot     : this.#boxStore.isConnectedInRoot,
             isIgnored             : this.#boxStore.isIgnored,
+            isBoxHidden           : ( id ) => this.#boxStore.hiddenIds.has( id ) || this.#boxStore.ancHiddenIds.has( id ),
+            isElOrAncHidden       : ( el ) =>
+            {
+                const comp = readComputed( el );
+
+                return !comp || this.#boxStore.isElOrAncHidden( el, comp );
+            },
             peekNodeId            : ( el ) => this.#boxStore.peekNodeId( el ),
             getKnownBox           : ( id ) => this.#boxStore.knownBoxes.get( id ),
             getKnownElement       : ( id ) => this.#boxStore.knownElements.get( id ),

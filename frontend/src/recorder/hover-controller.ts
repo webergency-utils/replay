@@ -35,6 +35,8 @@ export type HoverControllerHooks
     inRoot                : ( el: Element | null | undefined ) => el is Element
     isConnectedInRoot     : ( el: Element | null | undefined ) => el is Element
     isIgnored             : ( el: Element | null | undefined ) => boolean
+    isBoxHidden           : ( id: number ) => boolean
+    isElOrAncHidden       : ( el: Element ) => boolean
     peekNodeId            : ( el: Element ) => number | undefined
     getKnownBox           : ( id: number ) => VisualBox | undefined
     getKnownElement       : ( id: number ) => Element | undefined
@@ -368,7 +370,7 @@ export class HoverController
         {
             this.#hooks.walkToRoot( startEl, ( _el, id ) =>
             {
-                if( id !== undefined && this.#hooks.getKnownBox( id )){ nextChain.push( id ) }
+                if( id !== undefined && this.#hooks.getKnownBox( id ) && !this.#hooks.isBoxHidden( id )){ nextChain.push( id ) }
             });
 
             let budget = HOVER_SAMPLE_CAP;
@@ -385,7 +387,7 @@ export class HoverController
                     const cBox = this.#hooks.getKnownBox( cid );
                     const cEl  = this.#hooks.getKnownElement( cid );
 
-                    if( !cBox || !this.#hooks.isConnectedInRoot( cEl )){ continue }
+                    if( !cBox || !this.#hooks.isConnectedInRoot( cEl ) || this.#hooks.isBoxHidden( cid )){ continue }
 
                     budget--;
 
@@ -569,6 +571,15 @@ export class HoverController
 
                 if( id === undefined || !box || box.hoverStyleId === undefined || box.parentId === undefined ){ continue }
 
+                if( this.#hooks.isBoxHidden( id ) || this.#hooks.isElOrAncHidden( el ))
+                {
+                    const at = chain.indexOf( id );
+
+                    if( at >= 0 ){ chain.splice( at, 1 ) }
+
+                    continue;
+                }
+
                 let hit: boolean;
 
                 try
@@ -616,8 +627,16 @@ export class HoverController
                     continue;
                 }
 
-                const id      = this.#hooks.peekNodeId( el );
-                const prev    = id !== undefined ? this.#hooks.getKnownBox( id ) : undefined;
+                const id   = this.#hooks.peekNodeId( el );
+                const prev = id !== undefined ? this.#hooks.getKnownBox( id ) : undefined;
+
+                if( id !== undefined && ( this.#hooks.isBoxHidden( id ) || this.#hooks.isElOrAncHidden( el )))
+                {
+                    if( isRec ){ this.#hoverTainted.delete( el ) }
+
+                    continue;
+                }
+
                 const pHover  = !isRec && this.isParentHovered( prev );
                 const hovered = safeMatches( el, ':hover' ) || pHover;
 

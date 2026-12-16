@@ -119,6 +119,7 @@ export class LookaheadPipeline
     #settledVisIds     = new Set<number>();
     #settledAnims      : ReplayAnimationEvent[] = [];
     #watermarkTs       = -Infinity;
+    #lastResetSnapTs   = -Infinity;
     #settledSnapCache  : ReplaySnapshotEvent | null = null;
     #hasSettledStage   = false;
     #settledTs         = 0;
@@ -161,6 +162,8 @@ export class LookaheadPipeline
 
     get settledTs(): number { return this.#settledTs }
 
+    get lastResetSnapTs(): number { return this.#lastResetSnapTs }
+
     get emittingKf(): boolean { return this.#emittingKf }
 
     set emittingKf( v: boolean ) { this.#emittingKf = v }
@@ -202,6 +205,7 @@ export class LookaheadPipeline
         this.#settledTs         = this.#settledVw = this.#settledVh = this.#settledSx = this.#settledSy =
             this.#settledDom = this.#settledSkip = this.#eventsByteSum = this.#latestTs = 0;
         this.#watermarkTs       = -Infinity;
+        this.#lastResetSnapTs   = -Infinity;
         this.#hasSettledStage   = this.#settlingLookahead = this.#emittingKf = false;
         this.#settledBoxesById.clear();
         this.#settledVisIds.clear();
@@ -1034,7 +1038,12 @@ export class LookaheadPipeline
 
     commitSettledItem( item: StagedTuple ): void
     {
-        const event = item[ 0 ];
+        let event = item[ 0 ];
+
+        if( event.type !== T_ANIM && event.timestamp < this.#lastResetSnapTs )
+        {
+            event = { ...event, timestamp : this.#lastResetSnapTs } as ReplayEvent;
+        }
 
         if( STAGE_TYPES.has( event.type ))
         {
@@ -1063,6 +1072,8 @@ export class LookaheadPipeline
                     {
                         this.#settledBoxesById.clear();
                         this.#settledVisIds.clear();
+
+                        if( event.timestamp > this.#lastResetSnapTs ){ this.#lastResetSnapTs = event.timestamp }
                     }
                     else
                     {

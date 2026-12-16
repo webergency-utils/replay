@@ -119,6 +119,50 @@ type SnapshotPrep
     geom            : { viewportW : number, viewportH : number, scrollX : number, scrollY : number }
 };
 
+const PURE_MOTION_STYLE_PROPS = /* @__PURE__ */ new Set([ 'transform', 'translate', 'rotate', 'scale', 'opacity', 'will-change' ]);
+const MAX_MICRO_SPILL_SLICES  = 4;
+const MAX_MICRO_STAMP_AGE_MS  = 250;
+
+function parseInlineDecls( raw: string | null ): Map<string, string>
+{
+    const map = new Map<string, string>();
+
+    if( !raw ){ return map }
+
+    for( const decl of raw.split( ';' ))
+    {
+        const colon = decl.indexOf( ':' );
+
+        if( colon > 0 )
+        {
+            const prop = decl.slice( 0, colon ).trim().toLowerCase();
+            const val  = decl.slice( colon + 1 ).trim();
+
+            if( prop ){ map.set( prop, val ) }
+        }
+    }
+
+    return map;
+}
+
+function isPureMotionStyleDiff( oldStyle: string | null, newStyle: string | null ): boolean
+{
+    const prev = parseInlineDecls( oldStyle );
+    const next = parseInlineDecls( newStyle );
+
+    for( const [ k, v ] of prev )
+    {
+        if( next.get( k ) !== v && !PURE_MOTION_STYLE_PROPS.has( k )){ return false }
+    }
+
+    for( const [ k, v ] of next )
+    {
+        if( prev.get( k ) !== v && !PURE_MOTION_STYLE_PROPS.has( k )){ return false }
+    }
+
+    return true;
+}
+
 export class DomObserverBridge
 {
     #options           : ReplayRecorderOptions;
@@ -160,7 +204,6 @@ export class DomObserverBridge
     #nextWeakRefCompactAt  = OBSERVED_WEAKREF_COMPACT_THRESHOLD;
     #microFocusOnly        = true;
     #hadChildList          = false;
-    #hadChildRemoval       = false;
     #sheetInvalid          = false;
     #needsSweep            = false;
     #needFullRemovedSweep  = false;
@@ -174,6 +217,7 @@ export class DomObserverBridge
     #cancelMicro           : (() => void ) | null = null;
     #microToken            = 0;
     #microOriginTs         = 0;
+    #microSpills           = 0;
     #resizeSweepTimer      : ReturnType<typeof setTimeout> | null = null;
     #inputMicroTimer       : ReturnType<typeof setTimeout> | null = null;
     #scrollResumeTimer     : ReturnType<typeof setTimeout> | null = null;
@@ -252,12 +296,13 @@ export class DomObserverBridge
         this.#nextWeakRefCompactAt = OBSERVED_WEAKREF_COMPACT_THRESHOLD;
         this.#lastPageBg           = this.#lastFontCss = '';
         this.#microFocusOnly       = true;
+        this.#microSpills          = 0;
         this.#mutatedNodes         = new WeakSet();
         this.#observedEls          = new WeakSet();
         this.#resizeObserved       = new WeakSet();
         this.#subtreeInvalidatedEls = new WeakSet();
         this.#styleWriteTs         = new WeakMap();
-        this.#hadChildList         = this.#hadChildRemoval = this.#sheetInvalid = this.#needsSweep =
+        this.#hadChildList         = this.#sheetInvalid = this.#needsSweep =
             this.#isScrolling = this.#needFullRemovedSweep = false;
         this.#longTaskWalls        = [];
         this.#backpressureUntil    = -Infinity;
@@ -671,6 +716,7 @@ export class DomObserverBridge
         {
             this.#microTargets.clear();
             this.#microFocusOnly = true;
+            this.#microSpills    = 0;
         }
     }
 
@@ -982,13 +1028,12 @@ export class DomObserverBridge
 
         const { scrollX, scrollY } = readWindowScroll();
         const hadChild             = this.#hadChildList;
-        const sweepRemoved         = checkDisconnectedAll || this.#hadChildRemoval || this.#needFullRemovedSweep;
+        const sweepRemoved         = checkDisconnectedAll || this.#needFullRemovedSweep;
 
         if( this.#dirtyEls.size === 0 ){ this.#hadChildList = false }
 
         if( sweepRemoved )
         {
-            this.#hadChildRemoval      = false;
             this.#needFullRemovedSweep = false;
             this.#removedCandidates.clear();
 
@@ -1014,6 +1059,7 @@ export class DomObserverBridge
         {
             const candidates         = takeAll( this.#removedCandidates );
             const queueIds: number[] = [];
+            const seenIds            = new Set<number>();
 
             for( const el of candidates )
             {
@@ -1021,14 +1067,25 @@ export class DomObserverBridge
 
                 const id = this.#boxStore.peekNodeId( el );
 
-                if( id !== undefined ){ queueIds.push( id ) }
+                if( id !== undefined && !seenIds.has( id ))
+                {
+                    seenIds.add( id );
+                    queueIds.push( id );
+                }
             }
 
             for( let qi = 0; qi < queueIds.length; qi++ )
             {
                 const id = queueIds[ qi ]!;
 
-                for( const cid of this.#boxStore.scanCtx.retainedChildIdsByParentId.get( id ) ?? []){ queueIds.push( cid ) }
+                for( const cid of this.#boxStore.scanCtx.retainedChildIdsByParentId.get( id ) ?? [])
+                {
+                    if( !seenIds.has( cid ))
+                    {
+                        seenIds.add( cid );
+                        queueIds.push( cid );
+                    }
+                }
 
                 upsertsById.delete( id );
 
@@ -1274,7 +1331,8 @@ export class DomObserverBridge
         return Boolean(
             this.#dirtyEls.size
             || this.#needsSweep
-            || this.#hadChildRemoval
+            || this.#needFullRemovedSweep
+            || this.#removedCandidates.size > 0
             || this.#dispatcher.needsPostTruncKf
             || this.#boxStore.rootStyleDirty
             || this.#motion.hasPendingWork()
@@ -1294,9 +1352,20 @@ export class DomObserverBridge
         this.#hover.drainHoverQueues( nowTs, backpressured );
     }
 
+    #hasScrollHydrationWork(): boolean
+    {
+        return Boolean(
+            this.#dirtyEls.size
+            || this.#boxStore.scanCtx.pendingExpandElements.size
+            || this.#needsSweep
+            || this.#pendingLeadDormancy.size
+            || this.#nestedLeadProbe.size
+        );
+    }
+
     scheduleIdleWork = (): void =>
     {
-        if( !this.#hooks.isRecording() || this.#isScrolling ){ return }
+        if( !this.#hooks.isRecording() || ( this.#isScrolling && !this.#hasScrollHydrationWork())){ return }
 
         if( this.#cancelIdle ){ return }
 
@@ -1304,12 +1373,17 @@ export class DomObserverBridge
         {
             this.#cancelIdle = null;
 
-            if( this.#hooks.isRecording() && !this.#isScrolling )
+            if( this.#hooks.isRecording() && ( !this.#isScrolling || this.#hasScrollHydrationWork()))
             {
-                const capBudget = this.#isUnderLongTaskBackpressure() ? max( 1, min( 1.5, this.#idleSliceBudgetMs )) : this.#idleSliceBudgetMs;
+                const scrolling = this.#isScrolling;
+                const capBudget = this.#isUnderLongTaskBackpressure()
+                    ? max( 1, min( 1.5, this.#idleSliceBudgetMs ))
+                    : ( scrolling ? max( 1, min( 2, this.#idleSliceBudgetMs )) : this.#idleSliceBudgetMs );
                 this.runDirtyPass(
                     this.#dispatcher.now(),
-                    deadline ? max( 1, min( capBudget, deadline.timeRemaining() || capBudget )) : capBudget
+                    deadline ? max( 1, min( capBudget, deadline.timeRemaining() || capBudget )) : capBudget,
+                    Infinity,
+                    !scrolling
                 );
             }
         };
@@ -1393,7 +1467,7 @@ export class DomObserverBridge
 
         let patch: ReplayPatchEvent | null = null;
 
-        if(( forceSweep || this.#dirtyEls.size > 0 || this.#hadChildRemoval ) && !this.#dispatcher.tryHealPostTruncation())
+        if(( forceSweep || this.#dirtyEls.size > 0 || this.#needFullRemovedSweep || this.#removedCandidates.size > 0 ) && !this.#dispatcher.tryHealPostTruncation())
         {
             this.#boxStore.refreshScanOptions();
             const startMs                 = performance.now();
@@ -1451,7 +1525,7 @@ export class DomObserverBridge
         {
             this.#microTargets.add( target );
 
-            if( !focusOnly || !this.#boxStore.scanCtx.visitedElements.has( target )){ this.#microFocusOnly = false }
+            if( !focusOnly || ( target.isConnected && !this.#boxStore.scanCtx.visitedElements.has( target ))){ this.#microFocusOnly = false }
         }
         else if( keepStamp )
         {
@@ -1464,7 +1538,11 @@ export class DomObserverBridge
 
         if( this.#cancelMicro ){ return }
 
-        if( !keepStamp ){ this.#microOriginTs = this.#dispatcher.now() }
+        if( !keepStamp )
+        {
+            this.#microOriginTs = this.#dispatcher.now();
+            this.#microSpills   = 0;
+        }
 
         const token = ++this.#microToken;
         const fire  = (): void =>
@@ -1478,16 +1556,23 @@ export class DomObserverBridge
 
             this.#drainPendingObservers( false );
 
-            const root  = this.#boxStore.root;
-            const seeds = new Set<Element>( this.#microTargets.size > 0 ? this.#microTargets : ( root ? [ root ] : []));
-            const fOnly = this.#microFocusOnly;
+            const root       = this.#boxStore.root;
+            const seeds      = new Set<Element>( this.#microTargets.size > 0 ? this.#microTargets : ( root ? [ root ] : []));
+            const fOnly      = this.#microFocusOnly;
+            const spillCount = this.#microSpills;
             this.#clearMicro();
 
             if( this.#dispatcher.tryHealPostTruncation()){ return }
 
-            this.#drainDeferredQueues( this.#microOriginTs, false );
+            const nowTs         = this.#dispatcher.now();
+            const floorTs       = max( 0, this.#lookahead.lastResetSnapTs );
+            const stampTs       = max( floorTs, nowTs - this.#microOriginTs > MAX_MICRO_STAMP_AGE_MS ? nowTs : this.#microOriginTs );
+            this.#microOriginTs = stampTs;
+
+            this.#drainDeferredQueues( stampTs, false );
             this.#subtreeInvalidatedEls = new WeakSet();
             let spilled                 = false;
+            const canKeepSpilling       = spillCount < MAX_MICRO_SPILL_SLICES && ( nowTs - stampTs ) < MAX_MICRO_STAMP_AGE_MS;
 
             if( !fOnly )
             {
@@ -1495,10 +1580,14 @@ export class DomObserverBridge
                 {
                     if( seeds.size >= DEFAULT_MICRO_CHECKPOINT_MAX_NODES )
                     {
-                        this.#microTargets.add( el );
-                        spilled = true;
+                        if( canKeepSpilling )
+                        {
+                            this.#microTargets.add( el );
+                            spilled = true;
+                            continue;
+                        }
 
-                        continue;
+                        break;
                     }
 
                     seeds.add( el );
@@ -1516,24 +1605,37 @@ export class DomObserverBridge
                     DEFAULT_IDLE_SLICE_BUDGET_MS
                 );
 
-                if( res.remainingNodes === 0 )
+                const overflow = new Set<Element>( res.overflowElements );
+
+                for( const el of seeds )
                 {
-                    for( const el of seeds ){ this.#dirtyEls.delete( el ) }
+                    if( res.remainingNodes === 0 || !overflow.has( el )){ this.#dirtyEls.delete( el ) }
                 }
 
                 for( const el of res.overflowElements )
                 {
                     if( !this.#boxStore.isConnectedInRoot( el )){ continue }
 
-                    this.#microTargets.add( el );
-                    spilled = true;
+                    if( canKeepSpilling )
+                    {
+                        this.#microTargets.add( el );
+                        spilled = true;
+                    }
+                    else
+                    {
+                        this.#dirtyEls.add( el );
+                    }
                 }
 
-                // The slice budget stays, but every slice of this insert keeps the mutation's timestamp
-                this.#applyIncrementalScanResult([ res ], this.#microOriginTs, false );
+                // The slice budget stays, but every slice of this insert keeps the mutation's timestamp within the micro window
+                this.#applyIncrementalScanResult([ res ], stampTs, false );
                 this.#clearStyleFlags( true );
 
-                if( spilled ){ this.scheduleMicroCheckpoint( null, fOnly, true ) }
+                if( spilled )
+                {
+                    this.#microSpills = spillCount + 1;
+                    this.scheduleMicroCheckpoint( null, fOnly, true );
+                }
                 else if( this.hasNonLoopIdleWork()){ this.scheduleIdleWork() }
             }
             catch
@@ -1783,7 +1885,19 @@ export class DomObserverBridge
     {
         if( !this.#hooks.isRecording()){ return }
 
-        let schedule = false;
+        let schedule     = false;
+        const leavingIds = new Set<number>();
+
+        for( const entry of entries )
+        {
+            const eid = this.#boxStore.peekNodeId( entry.target );
+
+            if( eid !== undefined )
+            {
+                if( entry.isIntersecting ){ leavingIds.delete( eid ) }
+                else { leavingIds.add( eid ) }
+            }
+        }
 
         for( const entry of entries )
         {
@@ -1798,8 +1912,27 @@ export class DomObserverBridge
                     && !this.#boxStore.hiddenIds.has( id )
                     && !this.#boxStore.ancHiddenIds.has( id )
                     && !this.#boxStore.dormantIds.has( id )
+                    && !this.#motion.hasInFlightMotion( id )
                 )
                 {
+                    let hasVisibleChild = false;
+
+                    for( const cid of this.#boxStore.scanCtx.retainedChildIdsByParentId.get( id ) ?? [])
+                    {
+                        if(
+                            !this.#boxStore.scanCtx.pseudoHostById.has( cid )
+                            && this.#boxStore.visibleIds.has( cid )
+                            && !leavingIds.has( cid )
+                        )
+                        {
+                            hasVisibleChild = true;
+
+                            break;
+                        }
+                    }
+
+                    if( hasVisibleChild ){ continue }
+
                     // Document IO clips at nested scrollers with 0px margin: let the idle slice decide against the scroller's lead band
                     if( this.#boxStore.hasScrollableKnownAncestor( target ))
                     {
@@ -1908,10 +2041,11 @@ export class DomObserverBridge
     {
         if( !this.#hooks.isRecording()){ return }
 
-        const nowTs                             = this.#dispatcher.now();
-        let dirty                               = false;
-        let microAdds                           = 0;
-        const root                              = this.#boxStore.root;
+        const nowTs                                 = this.#dispatcher.now();
+        let dirty                                   = false;
+        let microAdds                               = 0;
+        let removedMicroTarget: Element | null      = null;
+        const root                                  = this.#boxStore.root;
         const sameTurn: Array<[ Element, Element ]> = [];
         const expandSub                         = ( el: Element ): void =>
         {
@@ -2016,10 +2150,13 @@ export class DomObserverBridge
                         if( rem.nodeType === 1 )
                         {
                             anyElRemoved = true;
+                            const remEl  = rem as Element;
+
+                            if( !removedMicroTarget && !remEl.isConnected ){ removedMicroTarget = remEl }
 
                             if( !this.#needFullRemovedSweep )
                             {
-                                const stack = [ rem as Element ];
+                                const stack = [ remEl ];
                                 let cnt     = 0;
 
                                 while( stack.length > 0 )
@@ -2033,7 +2170,12 @@ export class DomObserverBridge
                                         break;
                                     }
 
-                                    if( this.#boxStore.hasNodeId( cur )){ this.#removedCandidates.add( cur ) }
+                                    if( this.#boxStore.hasNodeId( cur ))
+                                    {
+                                        this.#removedCandidates.add( cur );
+
+                                        if( !cur.isConnected ){ removedMicroTarget = cur }
+                                    }
 
                                     for( const c of childElementsOf( cur )){ stack.push( c ) }
                                 }
@@ -2090,9 +2232,12 @@ export class DomObserverBridge
             }
             else if( rec.type === 'attributes' && isTargetEl && targetInRoot && targetEl )
             {
+                const inFlightStyle = rec.attributeName === 'style'
+                    && this.#motion.hasInFlightMotion( this.#boxStore.peekNodeId( targetEl ) ?? -1 )
+                    && isPureMotionStyleDiff( rec.oldValue, targetEl.getAttribute( 'style' ));
                 this.markElementStyleDirty( targetEl );
 
-                if( targetEl.firstElementChild )
+                if( targetEl.firstElementChild && !inFlightStyle )
                 {
                     expandSub( targetEl );
 
@@ -2171,6 +2316,11 @@ export class DomObserverBridge
                 }, 16 );
                 this.#sameTurnTimers.add( t );
             }
+        }
+
+        if( removedMicroTarget && ( this.#needFullRemovedSweep || this.#removedCandidates.size > 0 ))
+        {
+            this.scheduleMicroCheckpoint( removedMicroTarget, true );
         }
 
         if( dirty ){ this.scheduleIdleWork() }
@@ -2279,6 +2429,39 @@ export class DomObserverBridge
 
         const removals: number[]       = [];
         const newlyHidden: VisualBox[] = [];
+        const skippedIds               = new Set<number>();
+        const pseudoHostById           = this.#boxStore.scanCtx.pseudoHostById;
+
+        for( const [ bid, bel ] of scanned.elementById )
+        {
+            if( !this.#boxStore.isConnectedInRoot( bel )){ skippedIds.add( bid ) }
+        }
+
+        if( skippedIds.size > 0 )
+        {
+            for( const [ pid, hostId ] of pseudoHostById )
+            {
+                if( skippedIds.has( hostId )){ skippedIds.add( pid ) }
+            }
+        }
+
+        const liveBoxes = skippedIds.size > 0
+            ? scanned.boxes.filter(( box ) =>
+            {
+                if(
+                    skippedIds.has( box.id )
+                    || ( box.parentId !== undefined && skippedIds.has( box.parentId ))
+                    || skippedIds.has( pseudoHostById.get( box.id ) ?? -1 )
+                )
+                {
+                    skippedIds.add( box.id );
+
+                    return false;
+                }
+
+                return true;
+            })
+            : scanned.boxes;
 
         if( preserveDormant )
         {
@@ -2286,7 +2469,13 @@ export class DomObserverBridge
 
             for( const prevId of fromIter( this.#boxStore.knownBoxes.keys()))
             {
-                if( !this.#boxStore.knownBoxes.has( prevId ) || scanned.elementById.has( prevId ) || scanned.pseudoIds.has( prevId )){ continue }
+                if(
+                    !this.#boxStore.knownBoxes.has( prevId )
+                    || ( !skippedIds.has( prevId ) && ( scanned.elementById.has( prevId ) || scanned.pseudoIds.has( prevId )))
+                )
+                {
+                    continue;
+                }
 
                 const wasHidden = this.#boxStore.hiddenIds.has( prevId );
                 this.#boxStore.reconcileUnscannedBox( prevId, nowTs, hidCache, removals );
@@ -2302,13 +2491,21 @@ export class DomObserverBridge
             this.#boxStore.clearSnapshotState();
         }
 
+        for( const sid of skippedIds )
+        {
+            if( !this.#boxStore.knownBoxes.has( sid ) && this.#boxStore.scanCtx.boxById.has( sid ))
+            {
+                this.#boxStore.evictKnownBox( sid );
+            }
+        }
+
         this.#boxStore.visibleIds.clear();
         this.#motion.clearLastMotionEnd();
-        this.#hadChildList = this.#hadChildRemoval = this.#needsSweep = this.#needFullRemovedSweep = false;
+        this.#hadChildList = this.#needsSweep = this.#needFullRemovedSweep = false;
         this.#removedCandidates.clear();
         this.#lastScrollByTarget.set( 0, [ geom.scrollX, geom.scrollY ]);
 
-        for( const box of scanned.boxes )
+        for( const box of liveBoxes )
         {
             const el = scanned.elementById.get( box.id );
 
@@ -2358,7 +2555,7 @@ export class DomObserverBridge
 
         for( const cid of fromIter( this.#boxStore.inheritedCache.keys()))
         {
-            if( !scanned.elementById.has( cid ) && !this.#boxStore.isConnectedInRoot( this.#boxStore.knownElements.get( cid )))
+            if( ( !scanned.elementById.has( cid ) || skippedIds.has( cid )) && !this.#boxStore.isConnectedInRoot( this.#boxStore.knownElements.get( cid )))
             {
                 this.#boxStore.inheritedCache.delete( cid );
             }
@@ -2371,7 +2568,11 @@ export class DomObserverBridge
             if( !this.#boxStore.knownElements.has( id ) && el?.isConnected ){ this.#boxStore.setKnownElement( id, el ) }
         }
 
-        this.#ingestDiscoveredAnimatedAndHovered( scanned.animatedElements, scanned.hoverTaintedElements, nowTs );
+        this.#ingestDiscoveredAnimatedAndHovered(
+            skippedIds.size > 0 ? scanned.animatedElements.filter(( aEl ) => this.#boxStore.isConnectedInRoot( aEl )) : scanned.animatedElements,
+            skippedIds.size > 0 ? scanned.hoverTaintedElements.filter(( hEl ) => this.#boxStore.isConnectedInRoot( hEl )) : scanned.hoverTaintedElements,
+            nowTs
+        );
 
         this.#hooks.setScanNodeCounts( scanned.totalDomNodes, scanned.skippedNodes );
         const pageBg = [ document.body, document.documentElement ]
@@ -2386,7 +2587,7 @@ export class DomObserverBridge
             timestamp     : nowTs,
             ...geom,
             background    : pageBg,
-            boxes         : newlyHidden.length > 0 ? [ ...scanned.boxes, ...newlyHidden ] : scanned.boxes,
+            boxes         : newlyHidden.length > 0 ? [ ...liveBoxes, ...newlyHidden ] : liveBoxes,
             totalDomNodes : scanned.totalDomNodes,
             skippedNodes  : scanned.skippedNodes,
             ...( preserveDormant ? { preserveDormant : true } : {}),
@@ -2426,10 +2627,24 @@ export class DomObserverBridge
         {
             if( !this.#hooks.isRecording() || !isActiveBoot()){ return }
 
-            const prevDirty = fromIter( this.#dirtyEls );
+            const prevDirty    = fromIter( this.#dirtyEls );
+            const prevRemoved  = fromIter( this.#removedCandidates );
+            const prevNeedFull = this.#needFullRemovedSweep;
             this.commitScannedViewport( prep, scanned );
 
             for( const el of prevDirty ){ if( el.isConnected ){ this.#dirtyEls.add( el ) } }
+
+            if( prevNeedFull ){ this.#needFullRemovedSweep = true }
+
+            for( const el of prevRemoved )
+            {
+                const id = this.#boxStore.peekNodeId( el );
+
+                if( !this.#boxStore.isConnectedInRoot( el ) && id !== undefined && this.#boxStore.knownBoxes.has( id ))
+                {
+                    this.#removedCandidates.add( el );
+                }
+            }
 
             if( this.#dirtyEls.size > 0 || this.hasNonLoopIdleWork()){ this.scheduleIdleWork() }
         });

@@ -27,13 +27,14 @@ import
     from '../constants';
 import { ReplayRecorder, readTransitionDelayMs } from '../recorder';
 import { resolveEffectiveStyleRecord } from '../scanner';
-import { foldEventsToState } from '../state-folder';
+import { cloneReplayEvent, foldEventsToState } from '../state-folder';
 import { measureUtf8Bytes } from '../transport';
 import type
 {
     ReplayAnimationEvent,
     ReplayClickEvent,
     ReplayErrorEvent,
+    ReplayEvent,
     ReplayFlawEvent,
     ReplayFlushMeta,
     ReplayHoverEvent,
@@ -9260,6 +9261,579 @@ describe( 'ReplayRecorder orchestration (U6)', () =>
             expect( Array.from( folded.boxes.values()).some(( b ) => b.text === 'ShadowUpdated' )).toBe( true );
             expect( mockVv.removeEventListener ).toHaveBeenCalled();
             Object.defineProperty( window, 'visualViewport', { value : undefined, configurable : true });
+        });
+
+        it( 'evicts a dismissed fixed <form role="dialog"> asynchronously even while scrolling and keeps container color', async () =>
+        {
+            vi.useFakeTimers();
+            const idleMock = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+
+            document.body.innerHTML = `
+                <div id="stage" data-js="stage" style="color: rgb(6, 10, 28);">
+                    <main id="content" style="height: 1600px;">Page</main>
+                    <form id="cookie-form" role="dialog" style="position: fixed; bottom: 12px; left: 384px; background-color: rgb(11, 19, 51); color: rgb(255, 255, 255);">
+                        <p id="cookie-title">Cookies</p>
+                        <button id="cookie-reject" type="button">Reject</button>
+                    </form>
+                </div>
+            `;
+            const stage      = document.getElementById( 'stage' )!;
+            const content    = document.getElementById( 'content' )!;
+            const cookieForm = document.getElementById( 'cookie-form' )!;
+            const titleEl    = document.getElementById( 'cookie-title' )!;
+            const rejectBtn  = document.getElementById( 'cookie-reject' )!;
+
+            mockElementLayout( stage, { left : 0, top : 0, width : 1280, height : 1600 });
+            mockElementLayout( content, { left : 0, top : 0, width : 1280, height : 1600 });
+            mockElementLayout( cookieForm, { left : 384, top : 519, width : 512, height : 269 });
+            mockElementLayout( titleEl, { left : 401, top : 536, width : 478, height : 24 });
+            mockElementLayout( rejectBtn, { left : 401, top : 721, width : 155, height : 50 });
+
+            const recorder = new ReplayRecorder({ root : document.body });
+            activeRecorder = recorder;
+            recorder.start();
+            vi.advanceTimersByTime( 20 );
+
+            const initialSnap = decodeReplayFrame( recorder.exportRecording()).events[ 0 ] as ReplaySnapshotEvent;
+            const formBox     = initialSnap.boxes.find(( b ) => b.tag === 'form' );
+            const titleBox    = initialSnap.boxes.find(( b ) => b.text === 'Cookies' );
+            const rejectBox   = initialSnap.boxes.find(( b ) => b.text === 'Reject' );
+
+            expect( formBox ).toBeDefined();
+            expect( titleBox ).toBeDefined();
+            expect( rejectBox ).toBeDefined();
+
+            Object.defineProperty( window, 'scrollY', { value : 200, configurable : true, writable : true });
+            window.dispatchEvent( new Event( 'scroll' ));
+            rejectBtn.dispatchEvent( new MouseEvent( 'click', { bubbles : true, clientX : 440, clientY : 740 }));
+            vi.advanceTimersByTime( 30 );
+            cookieForm.remove();
+            await flushMicrotasks();
+            vi.advanceTimersByTime( 250 );
+            idleMock.flushAll({ timeRemainingMs : 30 });
+
+            const decoded    = decodeReplayFrame( recorder.stop());
+            activeRecorder   = null;
+            const folded     = foldEventsToState( null, decoded.events, Number.POSITIVE_INFINITY );
+            const formStyle  = resolveEffectiveStyleRecord( formBox!.styleId, decoded.styles );
+            const removedIds = decoded.events
+                .filter(( ev ): ev is ReplayPatchEvent => ev.type === REPLAY_EVENT_TYPE.PATCH )
+                .flatMap(( ev ) => ev.removals );
+
+            expect( formStyle.color ).toBe( 'rgb(255, 255, 255)' );
+            expect( removedIds ).toContain( formBox!.id );
+            expect( removedIds ).toContain( titleBox!.id );
+            expect( removedIds ).toContain( rejectBox!.id );
+            expect( folded.boxes.has( formBox!.id )).toBe( false );
+            expect( folded.boxes.has( titleBox!.id )).toBe( false );
+            expect( folded.boxes.has( rejectBox!.id )).toBe( false );
+        });
+
+        it( 'sweeps removed <li> cards inside a JS-animated track even when #dirtyEls is drained by in-flight motion', async () =>
+        {
+            vi.useFakeTimers();
+            const workerMock = installMockWorker( 'instant' );
+            cleanups.push(() => workerMock.restore());
+            const idleMock   = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+
+            document.body.innerHTML = `
+                <div id="places" style="position: relative; overflow: hidden;">
+                    <ul id="track" style="position: relative; overflow: visible; transform: translate3d(-100px, 0px, 0px);">
+                        <li id="card-1" style="position: absolute; left: 0px; top: 0px; transform: translate3d(0px, 0px, 0px); background-color: rgb(11, 19, 51); color: rgb(255, 255, 255);">UK</li>
+                        <li id="card-2" style="position: absolute; left: 0px; top: 0px; transform: translate3d(272px, 0px, 0px); background-color: rgb(11, 19, 51); color: rgb(255, 255, 255);">Germany</li>
+                    </ul>
+                </div>
+            `;
+            const places = document.getElementById( 'places' )!;
+            const track  = document.getElementById( 'track' )!;
+            const card1  = document.getElementById( 'card-1' )!;
+            const card2  = document.getElementById( 'card-2' )!;
+
+            mockElementLayout( places, { left : 0, top : 100, width : 1162, height : 456 });
+            mockElementLayout( track, { left : 353, top : 124, width : 1162, height : 408 });
+            mockElementLayout( card1, { left : 353, top : 124, width : 256, height : 408 });
+            mockElementLayout( card2, { left : 625, top : 124, width : 256, height : 408 });
+
+            const recorder = new ReplayRecorder({ root : document.body });
+            activeRecorder = recorder;
+            recorder.start();
+            vi.advanceTimersByTime( 20 );
+
+            const snap     = decodeReplayFrame( recorder.exportRecording()).events[ 0 ] as ReplaySnapshotEvent;
+            const card1Box = snap.boxes.find(( b ) => b.text === 'UK' );
+            const card2Box = snap.boxes.find(( b ) => b.text === 'Germany' );
+
+            expect( card1Box ).toBeDefined();
+            expect( card2Box ).toBeDefined();
+
+            for( let i = 1; i <= 3; i++ )
+            {
+                const shift = -100 - i * 40;
+                track.style.transform = `translate3d(${shift}px, 0px, 0px)`;
+                mockElementLayout( track, { left : 453 + shift, top : 124, width : 1162, height : 408 });
+                mockElementLayout( card1, { left : 453 + shift, top : 124, width : 256, height : 408 });
+                mockElementLayout( card2, { left : 725 + shift, top : 124, width : 256, height : 408 });
+                await flushMicrotasks();
+                vi.advanceTimersByTime( 25 );
+            }
+
+            idleMock.flushAll({ timeRemainingMs : 30 });
+
+            card1.remove();
+            track.style.transform = 'translate3d(-320px, 0px, 0px)';
+            mockElementLayout( track, { left : 133, top : 124, width : 1162, height : 408 });
+            mockElementLayout( card2, { left : 405, top : 124, width : 256, height : 408 });
+            await flushMicrotasks();
+            vi.advanceTimersByTime( 60 );
+            idleMock.flushAll({ timeRemainingMs : 30 });
+
+            const decoded    = decodeReplayFrame( recorder.stop());
+            activeRecorder   = null;
+            const folded     = foldEventsToState( null, decoded.events, Number.POSITIVE_INFINITY );
+            const removedIds = decoded.events
+                .filter(( ev ): ev is ReplayPatchEvent => ev.type === REPLAY_EVENT_TYPE.PATCH )
+                .flatMap(( ev ) => ev.removals );
+
+            expect( removedIds ).toContain( card1Box!.id );
+            expect( folded.boxes.has( card1Box!.id )).toBe( false );
+            expect( folded.boxes.has( card2Box!.id )).toBe( true );
+        });
+
+        it( 'keeps offscreen non-clipping transformed tracks retained as parents of visible child cards across full and incremental scans', async () =>
+        {
+            vi.useFakeTimers();
+            const idleMock = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+
+            document.body.innerHTML = `
+                <div id="places-off" style="position: relative; overflow: hidden;">
+                    <ul id="track-off" style="position: relative; overflow: visible; transform: translate3d(-2200px, 0px, 0px);">
+                        <li id="card-vis" style="position: absolute; left: 0px; top: 0px; transform: translate3d(1904px, 0px, 0px); background-color: rgb(11, 19, 51); color: rgb(255, 255, 255);">India</li>
+                    </ul>
+                </div>
+            `;
+            const places   = document.getElementById( 'places-off' )!;
+            const trackOff = document.getElementById( 'track-off' )!;
+            const cardVis  = document.getElementById( 'card-vis' )!;
+
+            mockElementLayout( places, { left : 0, top : 200, width : 1280, height : 456 });
+            mockElementLayout( trackOff, { left : -1800, top : 224, width : 1000, height : 408 });
+            mockElementLayout( cardVis, { left : 104, top : 224, width : 256, height : 408 });
+
+            const recorder = new ReplayRecorder({ root : document.body, viewportMarginPx : 120 });
+            activeRecorder = recorder;
+            recorder.start();
+            vi.advanceTimersByTime( 20 );
+
+            const snap        = decodeReplayFrame( recorder.exportRecording()).events[ 0 ] as ReplaySnapshotEvent;
+            const trackOffBox = snap.boxes.find(( b ) => b.tag === 'ul' );
+            const cardVisBox  = snap.boxes.find(( b ) => b.text === 'India' );
+
+            expect( trackOffBox ).toBeDefined();
+            expect( cardVisBox ).toBeDefined();
+            expect( cardVisBox!.parentId ).toBe( trackOffBox!.id );
+
+            trackOff.setAttribute( 'data-tick', '1' );
+            cardVis.textContent = 'India Updated';
+            await flushMicrotasks();
+            vi.advanceTimersByTime( 60 );
+            idleMock.flushAll({ timeRemainingMs : 30 });
+
+            const decoded      = decodeReplayFrame( recorder.stop());
+            activeRecorder     = null;
+            const folded       = foldEventsToState( null, decoded.events, Number.POSITIVE_INFINITY );
+            const finalCardBox = folded.boxes.get( cardVisBox!.id );
+
+            expect( folded.boxes.has( trackOffBox!.id )).toBe( true );
+            expect( finalCardBox?.parentId ).toBe( trackOffBox!.id );
+            expect( finalCardBox?.text ).toBe( 'India Updated' );
+        });
+
+        it( 'preserves descendant white color when a pure-motion transform style mutates on an in-flight container', async () =>
+        {
+            vi.useFakeTimers();
+            const workerMock = installMockWorker( 'instant' );
+            cleanups.push(() => workerMock.restore());
+            const idleMock   = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+
+            document.body.innerHTML = `
+                <form id="dialog-motion" role="dialog" style="position: fixed; background-color: rgb(11, 19, 51); color: rgb(255, 255, 255); transform: translate3d(0px, 0px, 0px);">
+                    <p id="dialog-heading">Cookies</p>
+                    <button id="dialog-btn" type="button" style="color: rgb(255, 255, 255);">Reject</button>
+                </form>
+            `;
+            const form = document.getElementById( 'dialog-motion' )!;
+            const p    = document.getElementById( 'dialog-heading' )!;
+            const btn  = document.getElementById( 'dialog-btn' )!;
+
+            mockElementLayout( form, { left : 300, top : 300, width : 400, height : 200 });
+            mockElementLayout( p, { left : 316, top : 316, width : 360, height : 24 });
+            mockElementLayout( btn, { left : 316, top : 360, width : 120, height : 40 });
+
+            const recorder = new ReplayRecorder({ root : document.body });
+            activeRecorder = recorder;
+            recorder.start();
+            vi.advanceTimersByTime( 20 );
+
+            const snap       = decodeReplayFrame( recorder.exportRecording()).events[ 0 ] as ReplaySnapshotEvent;
+            const formBox    = snap.boxes.find(( b ) => b.tag === 'form' )!;
+            const headingBox = snap.boxes.find(( b ) => b.text === 'Cookies' )!;
+
+            for( let i = 1; i <= 3; i++ )
+            {
+                form.style.transform = `translate3d(${i * 10}px, 0px, 0px)`;
+                mockElementLayout( form, { left : 300 + i * 10, top : 300, width : 400, height : 200 });
+                await flushMicrotasks();
+                vi.advanceTimersByTime( 25 );
+            }
+
+            form.setAttribute( 'data-state', 'open' );
+            await flushMicrotasks();
+            vi.advanceTimersByTime( 60 );
+            idleMock.flushAll({ timeRemainingMs : 30 });
+
+            const decoded        = decodeReplayFrame( recorder.stop());
+            activeRecorder       = null;
+            const folded         = foldEventsToState( null, decoded.events, Number.POSITIVE_INFINITY );
+            const finalFormBox   = folded.boxes.get( formBox.id )!;
+            const finalFormStyle = resolveEffectiveStyleRecord( finalFormBox.styleId, decoded.styles );
+            const finalHeadStyle = resolveEffectiveStyleRecord( folded.boxes.get( headingBox.id )!.styleId, decoded.styles );
+
+            expect( finalFormStyle.color ).toBe( 'rgb(255, 255, 255)' );
+            expect( finalHeadStyle.color ?? finalFormStyle.color ).toBe( 'rgb(255, 255, 255)' );
+        });
+
+        it( 'does not resurrect a display:none <form role="dialog"> when hover-tainted elements receive mouseout after or during hide', async () =>
+        {
+            vi.useFakeTimers();
+            const workerMock = installMockWorker( 'instant' );
+            cleanups.push(() => workerMock.restore());
+            const idleMock   = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+
+            for( const flushBetweenHideAndMouseout of [ true, false ] )
+            {
+                document.body.innerHTML = `
+                    <main id="backdrop-main" style="height: 800px; background-color: rgb(6, 10, 28);">Content</main>
+                    <form id="cookie-consent" role="dialog" style="position: fixed; bottom: 12px; left: 384px; background-color: rgb(11, 19, 51); color: rgb(255, 255, 255);">
+                        <p id="consent-title">Cookies</p>
+                        <button id="consent-accept" type="button" style="background-color: rgb(41, 82, 255); color: rgb(255, 255, 255); box-shadow: 0 12px 30px rgba(0, 0, 0, 0.8);">Accept all</button>
+                    </form>
+                `;
+
+                const mainEl     = document.getElementById( 'backdrop-main' )!;
+                const cookieForm = document.getElementById( 'cookie-consent' )!;
+                const titleEl    = document.getElementById( 'consent-title' )!;
+                const acceptBtn  = document.getElementById( 'consent-accept' )!;
+
+                mockElementLayout( mainEl, { left : 0, top : 0, width : 1280, height : 800 });
+                mockElementLayout( cookieForm, { left : 384, top : 519, width : 512, height : 269 });
+                mockElementLayout( titleEl, { left : 401, top : 536, width : 478, height : 24 });
+                mockElementLayout( acceptBtn, { left : 725, top : 721, width : 153, height : 50 });
+
+                const hoveredSet = new Set<Element>();
+                const origMatches = Element.prototype.matches;
+                const matchesSpy  = vi.spyOn( Element.prototype, 'matches' ).mockImplementation( function( this: Element, selector: string )
+                {
+                    if( selector === ':hover' ){ return hoveredSet.has( this ) }
+
+                    return origMatches.call( this, selector );
+                });
+
+                const realGetComputedStyle = window.getComputedStyle.bind( window );
+                const compSpy              = vi.spyOn( window, 'getComputedStyle' ).mockImplementation(( el: Element, pseudo?: string | null ) =>
+                {
+                    const base = realGetComputedStyle( el, pseudo );
+
+                    if(( el === acceptBtn || el === cookieForm ) && hoveredSet.has( el ))
+                    {
+                        return new Proxy( base, {
+                            get( target, prop, receiver )
+                            {
+                                if( prop === 'boxShadow' ){ return el === acceptBtn ? '0 18px 40px rgba(0, 0, 0, 0.95)' : '0 25px 50px rgba(0, 0, 0, 0.9)' }
+
+                                const val = Reflect.get( target, prop, receiver );
+
+                                return typeof val === 'function' ? val.bind( target ) : val;
+                            }
+                        });
+                    }
+
+                    return base;
+                });
+
+                const recorder = new ReplayRecorder({ root : document.body });
+                activeRecorder = recorder;
+                recorder.start();
+                vi.advanceTimersByTime( 20 );
+
+                const initialSnap = decodeReplayFrame( recorder.exportRecording()).events[ 0 ] as ReplaySnapshotEvent;
+                const formBox     = initialSnap.boxes.find(( b ) => b.tag === 'form' )!;
+                const btnBox      = initialSnap.boxes.find(( b ) => b.text === 'Accept all' )!;
+
+                expect( formBox ).toBeDefined();
+                expect( btnBox ).toBeDefined();
+
+                hoveredSet.add( cookieForm );
+                hoveredSet.add( acceptBtn );
+                window.dispatchEvent( new MouseEvent( 'mousemove', { bubbles : true, clientX : 760, clientY : 740 }));
+                acceptBtn.dispatchEvent( new MouseEvent( 'mouseover', { bubbles : true, clientX : 760, clientY : 740 }));
+                vi.advanceTimersByTime( 60 );
+                idleMock.flushAll({ timeRemainingMs : 30 });
+
+                // Re-scan while still :hover so hoverTainted includes both cookieForm and acceptBtn
+                acceptBtn.setAttribute( 'data-hovered', '1' );
+                await flushMicrotasks();
+                vi.advanceTimersByTime( 60 );
+                idleMock.flushAll({ timeRemainingMs : 30 });
+
+                acceptBtn.dispatchEvent( new MouseEvent( 'click', { bubbles : true, clientX : 760, clientY : 740 }));
+                cookieForm.style.display = 'none';
+                mockElementLayout( cookieForm, { left : 0, top : 0, width : 0, height : 0 });
+                mockElementLayout( titleEl, { left : 0, top : 0, width : 0, height : 0 });
+                mockElementLayout( acceptBtn, { left : 0, top : 0, width : 0, height : 0 });
+
+                if( flushBetweenHideAndMouseout )
+                {
+                    await flushMicrotasks();
+                    vi.advanceTimersByTime( 60 );
+                    idleMock.flushAll({ timeRemainingMs : 30 });
+                }
+
+                hoveredSet.delete( cookieForm );
+                hoveredSet.delete( acceptBtn );
+                hoveredSet.add( mainEl );
+                acceptBtn.dispatchEvent( new MouseEvent( 'mouseout', { bubbles : true, relatedTarget : mainEl, clientX : 760, clientY : 740 }));
+                await flushMicrotasks();
+                vi.advanceTimersByTime( 250 );
+                idleMock.flushAll({ timeRemainingMs : 30 });
+
+                const decoded = decodeReplayFrame( recorder.stop());
+                activeRecorder = null;
+                matchesSpy.mockRestore();
+                compSpy.mockRestore();
+
+                const hideIdx = decoded.events.findIndex(( ev ) => ev.type === REPLAY_EVENT_TYPE.PATCH && Boolean( ev.hiddenIds?.includes( formBox.id )));
+
+                expect( hideIdx ).toBeGreaterThanOrEqual( 0 );
+
+                const postHideUpserts = decoded.events
+                    .slice( hideIdx + 1 )
+                    .filter(( ev ): ev is ReplayPatchEvent => ev.type === REPLAY_EVENT_TYPE.PATCH )
+                    .flatMap(( ev ) => ev.upserts )
+                    .filter(( box ) => ( box.id === formBox.id || box.id === btnBox.id ) && !box.hidden );
+
+                expect( postHideUpserts ).toEqual([]);
+
+                const folded = foldEventsToState( null, decoded.events, Number.POSITIVE_INFINITY );
+
+                expect( folded.boxes.get( formBox.id )?.hidden ).toBe( true );
+            }
+        });
+
+        it( 'caps micro-checkpoint spill chains so #microOriginTs never back-dates later scrolled sections before intermediate keyframes', async () =>
+        {
+            vi.useFakeTimers();
+            const workerMock = installMockWorker( 'instant' );
+            cleanups.push(() => workerMock.restore());
+            const idleMock   = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+
+            document.body.innerHTML = `
+                <div id="spill-root" style="width: 1200px; height: 2000px; background-color: rgb(255, 255, 255);">
+                    <button id="spill-trigger" type="button" style="background-color: rgb(15, 23, 42); color: rgb(255, 255, 255);">Trigger</button>
+                    <div id="spill-list" style="background-color: rgb(241, 245, 249);"></div>
+                    <section id="late-section" style="display: none; background-color: rgb(255, 255, 255);">
+                        <div id="late-wrap" style="background-color: rgb(248, 250, 252);">
+                            <h2 id="late-heading" style="color: rgb(6, 10, 28);">The RAMP Advantage</h2>
+                        </div>
+                    </section>
+                </div>
+            `;
+
+            const rootEl      = document.getElementById( 'spill-root' )!;
+            const triggerBtn  = document.getElementById( 'spill-trigger' )!;
+            const spillList   = document.getElementById( 'spill-list' )!;
+            const lateSection = document.getElementById( 'late-section' )!;
+            const lateWrap    = document.getElementById( 'late-wrap' )!;
+            const lateHeading = document.getElementById( 'late-heading' )!;
+
+            mockElementLayout( rootEl, { left : 0, top : 0, width : 1200, height : 2000 });
+            mockElementLayout( triggerBtn, { left : 20, top : 20, width : 120, height : 40 });
+            mockElementLayout( spillList, { left : 20, top : 80, width : 600, height : 600 });
+
+            const chunks: ReplayRecording[] = [];
+            const recorder = new ReplayRecorder({
+                root            : document.body,
+                chunkIntervalMs : 500,
+                onFlush         : ( chunk ) => { chunks.push( chunk ) },
+                keyframeBudget  :
+                {
+                    maxBoxDeltas  : 20,
+                    minCooldownMs : 400
+                }
+            });
+            activeRecorder = recorder;
+            recorder.start();
+            vi.advanceTimersByTime( 20 );
+
+            // Overflow micro-checkpoint (> 48 nodes) while mutations keep dirtyEls populated across 2.5s
+            for( let i = 1; i <= 80; i++ )
+            {
+                const row       = document.createElement( 'div' );
+                row.textContent = `Row ${i}`;
+                row.setAttribute( 'style', 'background-color: rgb(226, 232, 240); color: rgb(15, 23, 42);' );
+                mockElementLayout( row, { left : 20, top : 80 + i * 6, width : 200, height : 5 });
+                spillList.appendChild( row );
+            }
+
+            triggerBtn.dispatchEvent( new MouseEvent( 'click', { bubbles : true, clientX : 40, clientY : 40 }));
+            await flushMicrotasks();
+
+            for( let step = 0; step < 50; step++ )
+            {
+                vi.advanceTimersByTime( 50 );
+                await flushMicrotasks();
+            }
+
+            idleMock.flushAll({ timeRemainingMs : 30 });
+            await recorder.flushChunk();
+
+            // Advance past another chunk/keyframe window, then reveal the lower section
+            vi.advanceTimersByTime( 600 );
+            lateSection.style.display = 'block';
+            mockElementLayout( lateSection, { left : 0, top : 900, width : 1200, height : 500 });
+            mockElementLayout( lateWrap, { left : 40, top : 940, width : 1120, height : 420 });
+            mockElementLayout( lateHeading, { left : 40, top : 950, width : 600, height : 48 });
+
+            const subP       = document.createElement( 'p' );
+            subP.textContent = 'Unified platform subtitle';
+            subP.setAttribute( 'style', 'color: rgb(51, 65, 85);' );
+            mockElementLayout( subP, { left : 40, top : 1010, width : 600, height : 24 });
+            lateWrap.appendChild( subP );
+
+            await flushMicrotasks();
+            vi.advanceTimersByTime( 80 );
+            idleMock.flushAll({ timeRemainingMs : 30 });
+            recorder.stop();
+            activeRecorder = null;
+
+            const ctx       = createReplayDecodeContext();
+            const allEvents : ReplayEvent[] = [];
+
+            for( const chunk of chunks )
+            {
+                for( const frame of ingestContiguousReplayFrame( chunk, ctx ))
+                {
+                    const off = frame.sessionOffsetMs ?? 0;
+
+                    for( const ev of frame.events )
+                    {
+                        allEvents.push( cloneReplayEvent( ev, -off ));
+                    }
+                }
+            }
+
+            allEvents.sort(( a, b ) => a.timestamp - b.timestamp );
+            const folded  = foldEventsToState( null, allEvents, Number.POSITIVE_INFINITY );
+            const heading = [ ...folded.boxes.values() ].find(( b ) => b.text === 'The RAMP Advantage' );
+            const subBox  = [ ...folded.boxes.values() ].find(( b ) => b.text === 'Unified platform subtitle' );
+            const orphans = [ ...folded.boxes.values() ].filter(( b ) => b.parentId !== undefined && !folded.boxes.has( b.parentId ));
+
+            expect( orphans ).toEqual([]);
+            expect( heading ).toBeDefined();
+            expect( subBox ).toBeDefined();
+
+            const lastResetSnapTs = Math.max(
+                0,
+                ...allEvents
+                    .filter(( ev ): ev is ReplaySnapshotEvent => ev.type === REPLAY_EVENT_TYPE.SNAPSHOT && !ev.preserveDormant )
+                    .map(( ev ) => ev.timestamp )
+            );
+            const lateMountTs = allEvents
+                .filter(( ev ): ev is ReplayPatchEvent => ev.type === REPLAY_EVENT_TYPE.PATCH )
+                .filter(( ev ) => ev.upserts.some(( b ) => b.id === heading!.id || b.id === subBox!.id ))
+                .map(( ev ) => ev.timestamp );
+
+            expect( lateMountTs.every(( ts ) => ts >= lastResetSnapTs || ts >= 2500 )).toBe( true );
+        });
+
+        it( 'hydrates newly revealed sections during continuous fast scrolling before scrollend fires', async () =>
+        {
+            vi.useFakeTimers();
+            const workerMock = installMockWorker( 'instant' );
+            cleanups.push(() => workerMock.restore());
+            const ioMock = installMockIntersectionObserver();
+            cleanups.push(() => ioMock.restore());
+            const idleMock = installMockIdleCallback();
+            cleanups.push(() => idleMock.restore());
+
+            Object.defineProperty( window, 'innerWidth', { value : 800, configurable : true });
+            Object.defineProperty( window, 'innerHeight', { value : 600, configurable : true });
+            Object.defineProperty( window, 'scrollX', { value : 0, configurable : true, writable : true });
+            Object.defineProperty( window, 'scrollY', { value : 0, configurable : true, writable : true });
+
+            document.body.innerHTML = `
+                <div id="above" style="background-color: rgb(30, 41, 59);">Above Section</div>
+                <div id="mid" style="background-color: rgb(37, 99, 235);">Mid Section</div>
+                <div id="bottom" style="background-color: rgb(22, 163, 74);">Bottom Section</div>
+            `;
+            const above  = document.getElementById( 'above' ) as HTMLElement;
+            const mid    = document.getElementById( 'mid' ) as HTMLElement;
+            const bottom = document.getElementById( 'bottom' ) as HTMLElement;
+            mockElementLayout( above, { left : 0, top : 0, width : 400, height : 80 });
+            mockElementLayout( mid, { left : 0, top : 2000, width : 400, height : 120 });
+            mockElementLayout( bottom, { left : 0, top : 4000, width : 400, height : 120 });
+
+            const recorder = new ReplayRecorder({ root : document.body, scrollThrottleMs : 120, viewportMarginPx : 200 });
+            activeRecorder = recorder;
+            recorder.start();
+            await flushMicrotasks();
+
+            const io = ioMock.instances[ 0 ]!;
+            io.trigger( above, true );
+            io.trigger( mid, false );
+            io.trigger( bottom, false );
+            idleMock.flushAll();
+
+            // First continuous scroll step: #mid enters view while #isScrolling becomes true (no scrollend)
+            vi.advanceTimersByTime( 80 );
+            Object.defineProperty( window, 'scrollY', { value : 1900, configurable : true, writable : true });
+            mockElementLayout( above, { left : 0, top : -1900, width : 400, height : 80 });
+            mockElementLayout( mid, { left : 0, top : 100, width : 400, height : 120 });
+            mockElementLayout( bottom, { left : 0, top : 2100, width : 400, height : 120 });
+            window.dispatchEvent( new Event( 'scroll' ));
+            io.trigger( above, false );
+            io.trigger( mid, true );
+            idleMock.flushAll();
+
+            // Second continuous scroll step 80ms later (< 150ms resume timeout, so #isScrolling stayed true): #mid already left view
+            vi.advanceTimersByTime( 80 );
+            Object.defineProperty( window, 'scrollY', { value : 3900, configurable : true, writable : true });
+            mockElementLayout( above, { left : 0, top : -3900, width : 400, height : 80 });
+            mockElementLayout( mid, { left : 0, top : -1900, width : 400, height : 120 });
+            mockElementLayout( bottom, { left : 0, top : 100, width : 400, height : 120 });
+            window.dispatchEvent( new Event( 'scroll' ));
+            io.trigger( mid, false );
+            io.trigger( bottom, true );
+            idleMock.flushAll();
+
+            vi.advanceTimersByTime( 200 );
+            idleMock.flushAll();
+
+            const events    = decodeReplayFrame( recorder.exportRecording()).events;
+            const midPatch  = events.find(( ev ): ev is ReplayPatchEvent => ev.type === REPLAY_EVENT_TYPE.PATCH && ev.upserts.some(( b ) => b.text === 'Mid Section' ));
+            const pastScroll = events.find(( ev ) => ev.type === REPLAY_EVENT_TYPE.SCROLL && ev.scrollY === 3900 );
+
+            expect( midPatch ).toBeDefined();
+            expect( pastScroll ).toBeDefined();
+            expect( midPatch!.timestamp ).toBeLessThan( pastScroll!.timestamp );
+
+            recorder.stop();
+            activeRecorder = null;
         });
     });
 });
