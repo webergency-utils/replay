@@ -7352,4 +7352,95 @@ describe( 'ReplayPlayer (U6 Protocol v3 Video Stage & Scrubber Pins)', () =>
         expect( seenInputs ).not.toContain( inlinePng );
         expect( seenInputs ).not.toContain( inlineFont );
     });
+
+    it( 'preserves offscreen transformed and animated ancestors of visible child boxes in the stage DOM', async () =>
+    {
+        const host      = document.createElement( 'div' );
+        document.body.appendChild( host );
+        const recording = createRecording(
+        [
+            {
+                type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                timestamp     : 0,
+                viewportW     : 1024,
+                viewportH     : 768,
+                scrollX       : 0,
+                scrollY       : 0,
+                background    : '#ffffff',
+                boxes         :
+                [
+                    createBox({ id : 1, tag : 'ul', x : 453, y : 200, w : 1162, h : 408, styleId : 1, order : 0 }),
+                    createBox({ id : 2, tag : 'li', parentId : 1, x : 0, y : 0, w : 256, h : 408, styleId : 2, text : 'India', order : 1 })
+                ],
+                totalDomNodes : 4,
+                skippedNodes  : 2
+            }
+        ],
+        {
+            styles :
+            {
+                1 : { transform : 'translate3d(-2200px, 0px, 0px)' },
+                2 : { transform : 'translate3d(1904px, 0px, 0px)', bg : 'rgb(11, 19, 51)', color : 'rgb(255, 255, 255)' }
+            }
+        });
+
+        const player = createPlayer( host, recording, { controls : false });
+        activePlayers.push( player );
+        await player.ready;
+
+        const trackEl = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement | null;
+        const cardEl  = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLElement | null;
+
+        expect( trackEl ).not.toBeNull();
+        expect( cardEl ).not.toBeNull();
+        expect( cardEl!.parentElement ).toBe( trackEl );
+    });
+
+    it( 'emits unconditional button color inheritance in scoped styles even when rootStyle is omitted', async () =>
+    {
+        const host      = document.createElement( 'div' );
+        document.body.appendChild( host );
+        const recording = createRecording(
+        [
+            {
+                type          : REPLAY_EVENT_TYPE.SNAPSHOT,
+                timestamp     : 0,
+                viewportW     : 1024,
+                viewportH     : 768,
+                scrollX       : 0,
+                scrollY       : 0,
+                background    : '#ffffff',
+                boxes         :
+                [
+                    createBox({ id : 1, tag : 'form', fixed : true, x : 256, y : 400, w : 512, h : 200, styleId : 1, order : 0 }),
+                    createBox({ id : 2, tag : 'p', parentId : 1, x : 16, y : 16, w : 480, h : 24, styleId : 0, text : 'Cookies', order : 1 }),
+                    createBox({ id : 3, tag : 'button', parentId : 1, x : 16, y : 120, w : 140, h : 44, styleId : 0, text : 'Reject', order : 2 })
+                ],
+                totalDomNodes : 5,
+                skippedNodes  : 2
+            }
+        ],
+        {
+            styles :
+            {
+                1 : { bg : 'rgb(11, 19, 51)', color : 'rgb(255, 255, 255)' }
+            }
+        });
+
+        const player = createPlayer( host, recording, { controls : false });
+        activePlayers.push( player );
+        await player.ready;
+
+        const scopedCss = player.shadowRoot.querySelector( 'style[data-replay-scoped-styles="1"]' )?.textContent ?? '';
+        const formEl    = player.shadowRoot.querySelector( '[data-box-id="1"]' ) as HTMLElement | null;
+        const pEl       = player.shadowRoot.querySelector( '[data-box-id="2"]' ) as HTMLElement | null;
+        const btnEl     = player.shadowRoot.querySelector( '[data-box-id="3"]' ) as HTMLElement | null;
+
+        expect( scopedCss ).toMatch( /:where\([^)]*button,[^)]*\)\{color:inherit;/ );
+        expect( formEl ).not.toBeNull();
+        expect( pEl ).not.toBeNull();
+        expect( btnEl ).not.toBeNull();
+        expect( readShadowComputedStyle( formEl! ).color ).toBe( 'rgb(255, 255, 255)' );
+        expect( readShadowComputedStyle( btnEl! ).color ).toBe( 'inherit' );
+    });
 });

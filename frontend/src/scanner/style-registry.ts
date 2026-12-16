@@ -528,6 +528,10 @@ export function extractVisualStyle(
             setProp( 'verticalAlign', computed.verticalAlign, 'baseline' );
         }
     }
+    else if( hasRetainedChildren && computed.color && !areInheritableValuesEquivalent( 'color', computed.color, inheritedContext?.color ))
+    {
+        record.color = computed.color;
+    }
 
     setProp( 'alignSelf', computed.alignSelf, 'auto', 'normal' );
 

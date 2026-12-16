@@ -34,6 +34,7 @@ import
     invertTransformRect,
     isFixedPos,
     isInRootOrShadow,
+    isNonNone,
     isNonVisibleOverflow,
     isStickyPos,
     isTopLayerElement,
@@ -43,6 +44,7 @@ import
     measureElement,
     memo,
     parentElementOrHost,
+    readCombinedTransform,
     readComputed,
     tagOf,
     tryReadIframeBody
@@ -1058,27 +1060,40 @@ export function evaluateIncrementalElement(
 
     if( !hasArea )
     {
-        if( inVp && !isMediaLeaf ){ options.onElementHydrated?.( element ) }
+        const clips                     = isNonVisibleOverflow( computed );
+        const offscreenTransformWrapper = !clips
+            && !isScanLeaf
+            && !isZeroOpacity( computed )
+            && untransformed.width > 0
+            && untransformed.height > 0
+            && isNonNone( readCombinedTransform( computed ));
+        const keepTransformedParent     = offscreenTransformWrapper && (
+            ( context.retainedChildIdsByParentId.get( id )?.size ?? 0 ) > 0
+            || collectDirectRetainedUnderUnretained( element, retainedParentEl ? getNodeId( retainedParentEl ) : null, id, context ).length > 0
+        );
 
-        const clips = isNonVisibleOverflow( computed );
-
-        if( clips ){ sweepSubtreeBoxes( element, context, caches, true ) }
-        else if( boxById.has( id )){ unretainCurrent() }
-
-        if( clips )
+        if( !keepTransformedParent )
         {
-            if( childElementsOf( element ).length > 0 && !isScanLeaf )
+            if( inVp && !isMediaLeaf ){ options.onElementHydrated?.( element ) }
+
+            if( clips ){ sweepSubtreeBoxes( element, context, caches, true ) }
+            else if( boxById.has( id )){ unretainCurrent() }
+
+            if( clips )
             {
-                pendingExpandElements.add( element );
-                probeRootFixed( element, options.ignoreSelector, getStyle, onDiscoverChild, !establishesPositionedContainingBlock( computed ));
+                if( childElementsOf( element ).length > 0 && !isScanLeaf )
+                {
+                    pendingExpandElements.add( element );
+                    probeRootFixed( element, options.ignoreSelector, getStyle, onDiscoverChild, !establishesPositionedContainingBlock( computed ));
+                }
             }
-        }
-        else
-        {
-            expandChildrenIfNeeded();
-        }
+            else
+            {
+                expandChildrenIfNeeded();
+            }
 
-        return;
+            return;
+        }
     }
 
     options.onElementHydrated?.( element );
@@ -1718,7 +1733,17 @@ function stepViewportElement(
         if( hasArea || ( inVp && !isMediaLeaf )){ options.onElementHydrated?.( element ) }
     }
 
-    if( !visible || !hasArea )
+    const offscreenTransformWrapper = visible
+        && !hasArea
+        && !isScanLeaf
+        && !isZeroOpacity( computed )
+        && !isNonVisibleOverflow( computed )
+        && untransformed.width > 0
+        && untransformed.height > 0
+        && isNonNone( readCombinedTransform( computed ))
+        && childElementsOf( element ).length > 0;
+
+    if( !visible || ( !hasArea && !offscreenTransformWrapper ))
     {
         if( !hasArea && isNonVisibleOverflow( computed ))
         {
@@ -1742,7 +1767,7 @@ function stepViewportElement(
         return true;
     }
 
-    const directRetain = shouldRetainElement( element, computed, options, getStyle );
+    const directRetain = !offscreenTransformWrapper && shouldRetainElement( element, computed, options, getStyle );
 
     if( !directRetain && isZeroOpacity( computed ))
     {
@@ -1752,7 +1777,7 @@ function stepViewportElement(
     }
 
     const probeWrapper = !directRetain && childElementsOf( element ).length > 0
-        && (( !retainedParent && ( isFixedPos( computed ) || isTopLayerElement( element ))) || isStickyPos( computed ));
+        && ( offscreenTransformWrapper || ( !retainedParent && ( isFixedPos( computed ) || isTopLayerElement( element ))) || isStickyPos( computed ));
 
     if( !directRetain && !probeWrapper )
     {

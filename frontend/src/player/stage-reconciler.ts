@@ -440,6 +440,37 @@ export class StageReconciler
             if( isVisible( box )){ visibleIds.add( id ) }
         }
 
+        const mustKeepAnc = ( anc: VisualBox ): boolean =>
+        {
+            if( animsByTarget.has( anc.id )){ return true }
+
+            const st = resolveActiveStyle( anc );
+
+            return Boolean(
+                ( st.transform && st.transform !== 'none' )
+                || ( st.opacity !== undefined && parseFloat( st.opacity ) < 1 )
+                || ( st.filter && st.filter !== 'none' )
+                || ( st.clipPath && st.clipPath !== 'none' )
+                || ( st.mixBlendMode && st.mixBlendMode !== 'normal' )
+            );
+        };
+
+        for( const id of toArr( visibleIds ))
+        {
+            const box = state.boxes.get( id );
+
+            if( !box ){ continue }
+
+            walkAnc( box, ( anc ) =>
+            {
+                if( isSelfHidden( anc )){ return true }
+
+                if( !visibleIds.has( anc.id ) && mustKeepAnc( anc )){ visibleIds.add( anc.id ) }
+
+                return false;
+            });
+        }
+
         const detachVisibleKids = ( host: HTMLElement ): void =>
         {
             for( const c of toArr( host.children ))
@@ -544,8 +575,9 @@ export class StageReconciler
                     return true;
                 }
 
-                localX        += anc.x - ( anc.scrollLeft ?? 0 );
-                localY        += anc.y - ( anc.scrollTop ?? 0 );
+                const ancGeo   = resolveLocalGeo( anc );
+                localX        += ancGeo[ 0 ] - ( anc.scrollLeft ?? 0 );
+                localY        += ancGeo[ 1 ] - ( anc.scrollTop ?? 0 );
                 effectiveFixed = effectiveFixed || Boolean( anc.fixed );
 
                 return false;

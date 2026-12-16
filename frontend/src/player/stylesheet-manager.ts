@@ -235,13 +235,7 @@ export class StageStylesheetManager
         this.#renderedRootDecls = rootDecls;
         const lines             = [ this.#scopedSheetHead ];
 
-        if( rootDecls )
-        {
-            lines.push(
-                `:where(${this.#stageSel}){${rootDecls}}`,
-                `:where(${'button,input,textarea,select'.replace( /[a-z]+/g, `${this.#stageSel} $&` )}){${'color font line-height letter-spacing text-transform text-align'.replace( /\S+/g, '$&:inherit;' )}}`
-            );
-        }
+        if( rootDecls ){ lines.push( `:where(${this.#stageSel}){${rootDecls}}` ) }
 
         if( this.#scopedSheetTail ){ lines.push( this.#scopedSheetTail ) }
 

@@ -131,6 +131,7 @@ export const CHROME_CSS
     + '?>.c3{left:0;top:0;width:22px;height:22px;z-index:2147483640;transform:translate3d(-100px,-100px,0)}'
     + ':where(?,? *),@ [~banner],@ [~tooltip],@ .c1{pointer-events:none}'
     + ':where(? [data-box-id]){box-sizing:border-box;margin:0;padding:0;border:0;`0 0;appearance:none}'
+    + ':where(? button,? input,? textarea,? select){color:inherit;font:inherit;line-height:inherit;letter-spacing:inherit;text-transform:inherit;text-align:inherit}'
     + ':where(? ul,? ol,? li){list-style:none}'
     + ':where(? [~inline="1"]){position:static;left:auto;top:auto;width:auto;height:auto;display:inline}'
     + ':where(? [~inline="1"][~s="1"]){display:inline-block;flex-shrink:0}'
