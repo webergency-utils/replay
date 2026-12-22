@@ -36,7 +36,7 @@ export class ReplayModels extends AbstractModels
     async ensureIndexes( retentionDays: number ): Promise<void>
     {
         await Promise.all([
-            this.sessions.ensureIndexes(),
+            this.sessions.ensureIndexes( retentionDays ),
             this.chunks.ensureIndexes( retentionDays )
         ]);
     }
@@ -130,7 +130,7 @@ const CONTROLLER_NAME = 'ReplayController';
 
 const REPLAY_ROUTES: ReadonlyArray<{
     methodName : keyof ReplayController
-    httpMethod : 'GET' | 'POST'
+    httpMethod : 'GET' | 'HEAD' | 'POST'
     path       : string
     cors?      : CorsOptions
     security?  : Record<string, unknown>
@@ -146,6 +146,20 @@ const REPLAY_ROUTES: ReadonlyArray<{
     {
         methodName : 'getAsset',
         httpMethod : 'GET',
+        path       : '/assets/js/*filePath',
+        cors       :
+        {
+            origin  : '*',
+            methods : [ 'GET', 'HEAD', 'OPTIONS' ]
+        },
+        security   :
+        {
+            corp : 'cross-origin'
+        }
+    },
+    {
+        methodName : 'getAsset',
+        httpMethod : 'HEAD',
         path       : '/assets/js/*filePath',
         cors       :
         {
@@ -206,13 +220,10 @@ export function createReplayServer( cfg: ServerConfig, models: ReplayModels ): S
         });
     }
 
-    server.on( 'shutdown', () =>
+    server.on( 'shutdown', () => models.close().catch(( err: unknown ) =>
     {
-        void models.close().catch(( err: unknown ) =>
-        {
-            console.error( 'Failed to close MongoDB client during shutdown:', err );
-        });
-    });
+        console.error( 'Failed to close MongoDB client during shutdown:', err );
+    }));
 
     return server;
 }

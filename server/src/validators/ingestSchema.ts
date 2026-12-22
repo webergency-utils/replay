@@ -190,11 +190,11 @@ const NETWORK_REQUEST_SCHEMA: JsonSchema =
     {
         ts         : { type : 'number', minimum : 0 },
         method     : { type : 'string', minLength : 1, maxLength : 32 },
-        url        : { type : 'string' },
+        url        : { type : 'string', maxLength : 4096 },
         status     : { type : 'number', minimum : 0 },
         durationMs : { type : 'number', minimum : 0 },
         ok         : { type : 'boolean' },
-        error      : { type : 'string' }
+        error      : { type : 'string', maxLength : 1024 }
     },
     additionalProperties : false
 };
@@ -207,8 +207,8 @@ const CONSOLE_ENTRY_SCHEMA: JsonSchema =
     {
         ts      : { type : 'number', minimum : 0 },
         level   : { type : 'string', enum : [ 'log', 'info', 'warn', 'error', 'debug' ] },
-        message : { type : 'string' },
-        args    : { type : 'array', items : { type : 'string' } }
+        message : { type : 'string', maxLength : 4096 },
+        args    : { type : 'array', maxItems : 50, items : { type : 'string', maxLength : 2048 } }
     },
     additionalProperties : false
 };
@@ -248,9 +248,9 @@ const SESSION_START_SCHEMA: JsonSchema =
         userId     : { type : [ 'string', 'null' ] },
         metadata   : { type : 'object', additionalProperties : true },
         startedAt  : { type : 'number', minimum : 0 },
-        url        : { type : 'string' },
-        referrer   : { type : 'string' },
-        title      : { type : 'string' },
+        url        : { type : 'string', maxLength : 4096 },
+        referrer   : { type : 'string', maxLength : 4096 },
+        title      : { type : 'string', maxLength : 1024 },
         browser    : BROWSER_SCHEMA,
         device     : DEVICE_SCHEMA,
         screen     : SCREEN_SCHEMA,
@@ -268,9 +268,9 @@ const SESSION_PAGE_SCHEMA: JsonSchema =
         projectKey : NON_EMPTY_STRING_SCHEMA,
         sessionId  : NON_EMPTY_STRING_SCHEMA,
         timestamp  : { type : 'number', minimum : 0 },
-        fromUrl    : { type : 'string' },
-        toUrl      : { type : 'string' },
-        title      : { type : 'string' },
+        fromUrl    : { type : 'string', maxLength : 4096 },
+        toUrl      : { type : 'string', maxLength : 4096 },
+        title      : { type : 'string', maxLength : 1024 },
         viewport   : VIEWPORT_SCHEMA,
         trigger    : { type : 'string', enum : [ 'pushState', 'replaceState', 'popstate', 'hashchange', 'navigation', 'initial' ] }
     },
@@ -304,12 +304,12 @@ const SESSION_CHUNK_SCHEMA: JsonSchema =
         sessionId   : NON_EMPTY_STRING_SCHEMA,
         frameNumber : { type : 'integer', minimum : 0 },
         sentAt      : { type : 'number', minimum : 0 },
-        url         : { type : 'string' },
+        url         : { type : 'string', maxLength : 4096 },
         viewport    : VIEWPORT_SCHEMA,
         dpr         : { type : 'number', minimum : 0 },
         chunk       : CHUNK_OBJECT_SCHEMA,
-        requests    : { type : 'array', items : NETWORK_REQUEST_SCHEMA },
-        consoleLogs : { type : 'array', items : CONSOLE_ENTRY_SCHEMA }
+        requests    : { type : 'array', maxItems : 500, items : NETWORK_REQUEST_SCHEMA },
+        consoleLogs : { type : 'array', maxItems : 500, items : CONSOLE_ENTRY_SCHEMA }
     },
     additionalProperties : false
 };
@@ -325,14 +325,14 @@ const SESSION_END_SCHEMA: JsonSchema =
         endedAt     : { type : 'number', minimum : 0 },
         durationMs  : { type : 'number', minimum : 0 },
         reason      : { type : 'string', minLength : 1, maxLength : 64 },
-        url         : { type : 'string' },
+        url         : { type : 'string', maxLength : 4096 },
         viewport    : VIEWPORT_SCHEMA,
         dpr         : { type : 'number', minimum : 0 },
         frameNumber : { type : 'integer', minimum : 0 },
         chunk       : CHUNK_OBJECT_SCHEMA,
-        chunks      : { type : 'array', items : CHUNK_OBJECT_SCHEMA },
-        requests    : { type : 'array', items : NETWORK_REQUEST_SCHEMA },
-        consoleLogs : { type : 'array', items : CONSOLE_ENTRY_SCHEMA }
+        chunks      : { type : 'array', maxItems : 50, items : CHUNK_OBJECT_SCHEMA },
+        requests    : { type : 'array', maxItems : 500, items : NETWORK_REQUEST_SCHEMA },
+        consoleLogs : { type : 'array', maxItems : 500, items : CONSOLE_ENTRY_SCHEMA }
     },
     additionalProperties : false
 };

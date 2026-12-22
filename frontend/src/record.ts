@@ -430,6 +430,9 @@ export class Record
     #pageHidden  = false;
     #uChunks     : PendingChunkCapture[] = [];
     #sChunks     : PendingChunkCapture[] = [];
+    #pendReqs    : RecordedNetworkRequest[] = [];
+    #pendLogs    : RecordedConsoleEntry[] = [];
+    #identDirty  = false;
     #inFlight    = new Set<Promise<void>>();
     #saveTimer   : ReturnType<typeof setTimeout> | null = null;
     #savedFn     : number | undefined = undefined;
@@ -496,6 +499,8 @@ export class Record
         this.#recFirst   = false;
         this.#uChunks    = [];
         this.#sChunks    = [];
+        this.#pendReqs   = [];
+        this.#pendLogs   = [];
         this.#savedFn    = undefined;
 
         const projectKey       = config.projectKey.trim();
@@ -588,6 +593,8 @@ export class Record
         this.#recFirst   = this.#cfg.startStrategy === 'immediate';
         this.#uChunks    = [];
         this.#sChunks    = [];
+        this.#pendReqs   = [];
+        this.#pendLogs   = [];
         this.#savedFn    = undefined;
         this.#p0         = now;
         this.#url        = readUrl();
@@ -623,10 +630,20 @@ export class Record
                 trigger    : 'navigation'
             });
 
+            if( this.#identDirty )
+            {
+                this.#identDirty = false;
+                void this.#ident({
+                    userId   : this.#uid,
+                    metadata : { ...this.#meta }
+                });
+            }
+
             return;
         }
 
-        this.#t0 = now;
+        this.#identDirty = false;
+        this.#t0         = now;
         this.#save( 0, true );
 
         void this.#post( '/session/start', {
@@ -654,6 +671,10 @@ export class Record
             this.#save();
             void this.#ident({ userId : this.#uid });
         }
+        else
+        {
+            this.#identDirty = true;
+        }
 
         return this;
     }
@@ -664,7 +685,7 @@ export class Record
 
         const k = key.trim();
 
-        if( !k || BLOCKED_META_KEYS.has( k )){ return this }
+        if( !k || k.startsWith( '$' ) || k.includes( '.' ) || BLOCKED_META_KEYS.has( k )){ return this }
 
         const raw = sanitizeMetaValue( value, 0, new WeakSet<object>());
         const val = raw === undefined ? null : raw;
@@ -679,6 +700,10 @@ export class Record
                 key   : k,
                 value : val
             });
+        }
+        else
+        {
+            this.#identDirty = true;
         }
 
         return this;
@@ -716,9 +741,9 @@ export class Record
         storeOp( cfg.projectKey );
         this.#unbind();
 
-        const requests    = this.#net ? this.#net.drain() : [];
+        const requests    = [ ...this.#pendReqs.splice( 0 ), ...( this.#net ? this.#net.drain() : []) ];
         this.#net?.stop();
-        const consoleLogs = this.#con ? this.#con.drain() : [];
+        const consoleLogs = [ ...this.#pendLogs.splice( 0 ), ...( this.#con ? this.#con.drain() : []) ];
 
         if( this.#recFirst || !this.#recStarted ){ this.#con?.stop() }
 
@@ -752,7 +777,7 @@ export class Record
             }
 
             const endedAt    = nowMs();
-            const stopChunks = this.#sChunks.splice( 0 );
+            const stopChunks = [ ...this.#uChunks.splice( 0 ), ...this.#sChunks.splice( 0 ) ];
 
             if( stopChunks.length > 1 )
             {
@@ -1000,8 +1025,8 @@ export class Record
 
         this.#save( fn );
 
-        const requests    = this.#net ? this.#net.drain() : [];
-        const consoleLogs = this.#con ? this.#con.drain() : [];
+        const requests    = [ ...this.#pendReqs.splice( 0 ), ...( this.#net ? this.#net.drain() : []) ];
+        const consoleLogs = [ ...this.#pendLogs.splice( 0 ), ...( this.#con ? this.#con.drain() : []) ];
         const p           = this.#post( '/session/chunk', {
             projectKey  : this.#cfg.projectKey,
             sessionId   : sid,
@@ -1013,7 +1038,20 @@ export class Record
             chunk       : chunk,
             requests    : requests,
             ...( consoleLogs.length > 0 ? { consoleLogs : consoleLogs } : {})
-        }, true, true ).finally(() =>
+        }, true, true ).catch(( err: unknown ) =>
+        {
+            if( requests.length > 0 )
+            {
+                this.#pendReqs = [ ...requests, ...this.#pendReqs ].slice( -500 );
+            }
+
+            if( consoleLogs.length > 0 )
+            {
+                this.#pendLogs = [ ...consoleLogs, ...this.#pendLogs ].slice( -500 );
+            }
+
+            throw err;
+        }).finally(() =>
         {
             this.#inFlight.delete( p );
         });
@@ -1115,8 +1153,8 @@ export class Record
 
         const endedAt = Date.now();
         const uChunks = this.#uChunks.splice( 0 );
-        const reqs    = this.#net ? this.#net.drain() : [];
-        const logs    = this.#con ? this.#con.drain() : [];
+        const reqs    = [ ...this.#pendReqs.splice( 0 ), ...( this.#net ? this.#net.drain() : []) ];
+        const logs    = [ ...this.#pendLogs.splice( 0 ), ...( this.#con ? this.#con.drain() : []) ];
 
         if( uChunks.length > 1 )
         {

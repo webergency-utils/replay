@@ -68,6 +68,7 @@ export interface ReplaySessionDBE
     pages           : SessionPageEntry[]
     startedAt       : number
     lastSeenAt      : number
+    lastSeenDate    : Date
     endedAt         : number | null
     endReason       : string | null
     durationMs      : number
@@ -244,7 +245,7 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
         });
     }
 
-    async ensureIndexes(): Promise<void>
+    async ensureIndexes( retentionDays = 0 ): Promise<void>
     {
         await this.collection.createIndex(
             { projectKey : 1, sessionId : 1 },
@@ -260,6 +261,17 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
             { projectKey : 1, userId : 1, lastSeenAt : -1 },
             { name : 'idx_project_user_last_seen' }
         );
+
+        if( retentionDays > 0 )
+        {
+            await this.collection.createIndex(
+                { lastSeenDate : 1 },
+                {
+                    expireAfterSeconds : Math.round( retentionDays * 86400 ),
+                    name               : 'ttl_session_last_seen_date'
+                }
+            );
+        }
     }
 
     async upsertStart( input: SessionStartInput ): Promise<void>
@@ -275,7 +287,8 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
                 },
                 $max :
                 {
-                    lastSeenAt : now
+                    lastSeenAt   : now,
+                    lastSeenDate : new Date( now )
                 },
                 $setOnInsert :
                 {
@@ -345,6 +358,7 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
                         screen            : { $ifNull : [ '$screen', null ] },
                         startedAt         : { $min : [ { $ifNull : [ '$startedAt', input.timestamp ] }, input.timestamp ] },
                         lastSeenAt        : { $max : [ { $ifNull : [ '$lastSeenAt', 0 ] }, input.timestamp ] },
+                        lastSeenDate      : { $toDate : { $max : [ { $ifNull : [ '$lastSeenAt', 0 ] }, input.timestamp ] } },
                         durationMs        : { $ifNull : [ '$durationMs', 0 ] },
                         chunkCount        : { $ifNull : [ '$chunkCount', 0 ] },
                         requestCount      : { $ifNull : [ '$requestCount', 0 ] },
@@ -436,7 +450,8 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
         {
             $max :
             {
-                lastSeenAt : input.updatedAt
+                lastSeenAt   : input.updatedAt,
+                lastSeenDate : new Date( input.updatedAt )
             },
             $setOnInsert : setOnInsert
         };
@@ -490,6 +505,7 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
             pages             : { $ifNull : [ '$pages', [] ] },
             startedAt         : { $min : [ { $ifNull : [ '$startedAt', input.seenAt ] }, input.seenAt ] },
             lastSeenAt        : { $max : [ { $ifNull : [ '$lastSeenAt', 0 ] }, input.seenAt ] },
+            lastSeenDate      : { $toDate : { $max : [ { $ifNull : [ '$lastSeenAt', 0 ] }, input.seenAt ] } },
             durationMs        : { $ifNull : [ '$durationMs', 0 ] },
             endedAt           : { $cond : [ isNewer, null, { $ifNull : [ '$endedAt', null ] } ] },
             endReason         : { $cond : [ isNewer, null, { $ifNull : [ '$endReason', null ] } ] },
@@ -536,6 +552,7 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
             pages             : { $ifNull : [ '$pages', [] ] },
             startedAt         : { $ifNull : [ '$startedAt', Math.max( 0, input.endedAt - input.durationMs ) ] },
             lastSeenAt        : { $max : [ { $ifNull : [ '$lastSeenAt', 0 ] }, input.endedAt ] },
+            lastSeenDate      : { $toDate : { $max : [ { $ifNull : [ '$lastSeenAt', 0 ] }, input.endedAt ] } },
             endedAt           : { $max : [ { $ifNull : [ '$endedAt', 0 ] }, input.endedAt ] },
             durationMs        : { $max : [ { $ifNull : [ '$durationMs', 0 ] }, input.durationMs ] },
             endReason         : { $cond : [ isNewerOrUnset, input.reason, '$endReason' ] },

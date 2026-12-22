@@ -1,4 +1,5 @@
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gunzip, gzip } from 'node:zlib';
 import
 {
     AbstractModel,
@@ -104,6 +105,8 @@ const CHUNK_COLLECTION_NAME = 'replay_chunks';
 const SECONDS_PER_DAY       = 86400;
 const MONGO_DUPLICATE_KEY   = 11000;
 const MAX_PLAYBACK_GUNZIP   = 32 * 1024 * 1024;
+const gzipAsync             = promisify( gzip );
+const gunzipAsync           = promisify( gunzip );
 
 function extractChunkBuffer( value: Binary | Buffer ): Buffer
 {
@@ -112,12 +115,12 @@ function extractChunkBuffer( value: Binary | Buffer ): Buffer
     return Buffer.from( value.buffer.buffer, value.buffer.byteOffset, value.length());
 }
 
-function toChunkDTO( dbe: ReplayChunkDBE, decode = false ): ReplayChunkDTO
+function toChunkDTO( dbe: ReplayChunkDBE ): ReplayChunkDTO
 {
-    const gzBuffer = extractChunkBuffer( dbe.chunkGz );
+    const isResidual = dbe.frameNumber === 0;
+    const gzBuffer   = extractChunkBuffer( dbe.chunkGz );
 
-    const dto: ReplayChunkDTO =
-    {
+    return {
         id              : String( dbe._id ),
         projectKey      : dbe.projectKey,
         sessionId       : dbe.sessionId,
@@ -126,18 +129,24 @@ function toChunkDTO( dbe: ReplayChunkDBE, decode = false ): ReplayChunkDTO
         viewport        : dbe.viewport ?? { w : 0, h : 0 },
         dpr             : dbe.dpr ?? 1,
         chunkEncoding   : 'gzip',
-        chunkGzBase64   : gzBuffer.toString('base64'),
+        chunkGzBase64   : isResidual ? '' : gzBuffer.toString('base64'),
         rawBytes        : dbe.rawBytes,
         compressedBytes : dbe.compressedBytes,
         requests        : dbe.requests ?? [],
         consoleLogs     : dbe.consoleLogs ?? [],
         createdAt       : dbe.createdAt instanceof Date ? dbe.createdAt.toISOString() : String( dbe.createdAt )
     };
+}
 
-    if( decode )
+async function toChunkDTOAsync( dbe: ReplayChunkDBE, decode = false ): Promise<ReplayChunkDTO>
+{
+    const dto = toChunkDTO( dbe );
+
+    if( decode && dbe.frameNumber !== 0 )
     {
-        const rawJson = gunzipSync( gzBuffer, { maxOutputLength : MAX_PLAYBACK_GUNZIP }).toString('utf8');
-        dto.chunk     = JSON.parse( rawJson ) as Record<string, unknown>;
+        const gzBuffer = extractChunkBuffer( dbe.chunkGz );
+        const rawJson  = ( await gunzipAsync( gzBuffer, { maxOutputLength : MAX_PLAYBACK_GUNZIP })).toString('utf8');
+        dto.chunk      = JSON.parse( rawJson ) as Record<string, unknown>;
     }
 
     return dto;
@@ -161,7 +170,7 @@ export class ChunkModel extends AbstractModel<ReplayChunkDBE, ReplayChunkDTO, Ch
         super( models, collection, {
             converters :
             {
-                dto : { converter : ( dbe: ReplayChunkDBE ) => toChunkDTO( dbe, false ) },
+                dto : { converter : ( dbe: ReplayChunkDBE ) => toChunkDTO( dbe ) },
                 dbe : { converter : ( dbe: ReplayChunkDBE ) => dbe }
             }
         });
@@ -190,7 +199,7 @@ export class ChunkModel extends AbstractModel<ReplayChunkDBE, ReplayChunkDTO, Ch
     {
         const serialized = JSON.stringify( input.chunk );
         const rawBuffer  = Buffer.from( serialized, 'utf8' );
-        const gzBuffer   = gzipSync( rawBuffer );
+        const gzBuffer   = await gzipAsync( rawBuffer );
 
         const doc: Omit<ReplayChunkDBE, '_id'> =
         {
@@ -245,7 +254,7 @@ export class ChunkModel extends AbstractModel<ReplayChunkDBE, ReplayChunkDTO, Ch
             .sort({ frameNumber : 1 })
             .toArray();
 
-        return docs.map(( dbe ) => toChunkDTO( dbe, decode ));
+        return Promise.all( docs.map(( dbe ) => toChunkDTOAsync( dbe, decode )));
     }
 
     async appendOrInsertResidual( input: ResidualInsertInput ): Promise<void>
