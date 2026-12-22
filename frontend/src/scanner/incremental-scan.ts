@@ -1410,6 +1410,8 @@ function yieldMainThread(): Promise<void>
             ch.port1.onmessage = () =>
             {
                 ch.port1.onmessage = null;
+                ch.port1.close();
+                ch.port2.close();
                 resolve();
             };
             ch.port2.postMessage( null );

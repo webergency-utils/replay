@@ -22,7 +22,7 @@ const EASING_PRESETS: Record<string, string> =
     'ease-in-out' : '0.42,0,0.58,1'
 };
 
-const CSS_COLOR_LITERAL_RE = /^(?:#[0-9a-f]{3,8}$|transparent$|light-dark\(|(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color(?:-mix)?)\()/i;
+const CSS_COLOR_LITERAL_RE = /^(?:#[0-9a-f]{3,8}$|transparent$|light-dark\([^;{}<>]*\)$|(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color(?:-mix)?)\([^;{}<>]*\)$)/i;
 
 function solveCubicBezier( x1: number, y1: number, x2: number, y2: number, x: number ): number
 {

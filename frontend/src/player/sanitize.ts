@@ -720,8 +720,8 @@ export function sanitizeSvgElement( rawSvg: string, svgIdPrefix = '' ): SVGSVGEl
 
     try
     {
-        const xmlSvg = rawSvg.replace( /^(\s*<svg\b)([^>]*)/i, ( _f, open: string, attrs: string ) =>
-            `${open}${attrs}${/\bxmlns\s*=/i.test( attrs ) ? '' : ` xmlns="${SVG_NS}"`}${/\bxlink:/i.test( rawSvg ) && !/\bxmlns:xlink\s*=/i.test( attrs ) ? ` xmlns:xlink="${XLINK_NS}"` : ''}`
+        const xmlSvg = rawSvg.replace( /^(\s*<svg\b)([^>]*?)(\/?)>/i, ( _f, open: string, attrs: string, slash: string ) =>
+            `${open}${attrs}${/\bxmlns\s*=/i.test( attrs ) ? '' : ` xmlns="${SVG_NS}"`}${/\bxlink:/i.test( rawSvg ) && !/\bxmlns:xlink\s*=/i.test( attrs ) ? ` xmlns:xlink="${XLINK_NS}"` : ''}${slash}>`
         );
         const xmlDoc             = parser.parseFromString( xmlSvg, 'image/svg+xml' );
         const xmlRoot            = !xmlDoc.querySelector( 'parsererror' ) && xmlDoc.documentElement;

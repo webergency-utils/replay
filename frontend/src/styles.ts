@@ -330,7 +330,7 @@ function sanitizeSvgDataUrl( rawUrl: string ): string
             ? ( el.getAttribute( 'attributeName' ) ?? '' ).trim().toLowerCase()
             : '';
 
-        if( animTarget && ( animTarget.startsWith( 'on' ) || SVG_URL_ATTR_RE.test( animTarget )))
+        if( animTarget && ( animTarget.startsWith( 'on' ) || animTarget === 'style' || animTarget === 'formaction' || animTarget.startsWith( 'xlink:' ) || SVG_URL_ATTR_RE.test( animTarget )))
         {
             el.remove();
 

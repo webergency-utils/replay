@@ -397,8 +397,20 @@ export class PlayerControlsUI
         toggleCls( this.#scaleBtnEl, 'on', this.#scaleMode === 'actual' );
 
         const speedStr = String( snap.speed );
+        const sel      = this.#speedSelectEl!;
 
-        if( this.#speedSelectEl!.value !== speedStr ){ this.#speedSelectEl!.value = speedStr }
+        if( sel.value !== speedStr )
+        {
+            if( !Array.from( sel.options ).some(( o ) => o.value === speedStr ))
+            {
+                const opt       = document.createElement( 'option' );
+                opt.value       = speedStr;
+                opt.textContent = `${speedStr}x`;
+                sel.appendChild( opt );
+            }
+
+            sel.value = speedStr;
+        }
 
         setTxt( this.#fullscreenBtnEl!, this.#isFullscreen ? '✕ Exit Fullscreen' : '⛶ Fullscreen' );
 

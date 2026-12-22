@@ -263,9 +263,7 @@ export function getDirectText(
 
     if( keepWs ){ return /\S/.test( text ) || text.includes( INLINE_PLACEHOLDER ) ? text : '' }
 
-    return keepLine
-        ? text.replace( / {2,}/g, ' ' ).replace( / ?\n ?/g, '\n' ).trim()
-        : text.replace( / {2,}/g, ' ' ).replace( / ?\n ?/g, '\n' ).trim();
+    return text.replace( / {2,}/g, ' ' ).replace( / ?\n ?/g, '\n' ).trim();
 }
 
 export function readBoxText(

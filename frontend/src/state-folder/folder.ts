@@ -359,7 +359,7 @@ export function applyBoxMutationEvent(
 
         for( const move of ev.moves )
         {
-            cancelAnimationsForTarget( inFlightAnimations, move.id );
+            cancelAnimationsForTarget( inFlightAnimations, move.id, true );
             let existing = boxes.get( move.id );
 
             if( existing )

@@ -361,7 +361,9 @@ export class DomObserverBridge
             this.#nestedLeadProbe,
             this.#nestedLeadHeld,
             this.#lastInputByTarget,
-            this.#removedCandidates
+            this.#removedCandidates,
+            this.#pendingScroll,
+            this.#lastScrollWallByTarget
         ]);
     }
 
@@ -1140,6 +1142,7 @@ export class DomObserverBridge
 
             if( el )
             {
+                const prevEl = this.#boxStore.knownElements.get( box.id );
                 this.#boxStore.setKnownElement( box.id, el );
 
                 try
@@ -1155,6 +1158,9 @@ export class DomObserverBridge
                 }
                 catch
                 {
+                    if( prevEl ){ this.#boxStore.setKnownElement( box.id, prevEl ) }
+                    else { this.#boxStore.knownElements.delete( box.id ) }
+
                     continue;
                 }
             }
@@ -3412,6 +3418,8 @@ export class DomObserverBridge
 
                 const cur     = readWindowScroll();
                 const wall    = Date.now();
+                this.#hover.onScroll( wall );
+                this.#flawDetector.notifyScroll();
                 this.#pendingScroll.set( 0, [ null, this.#dispatcher.now(), undefined, cur.scrollX, cur.scrollY ]);
                 const elapsed = wall - ( this.#lastScrollWallByTarget.get( 0 ) ?? -Infinity );
 

@@ -1,5 +1,5 @@
 import { estimateCompactStyleBytes } from './codec';
-import { DEFAULT_LOOKAHEAD_WINDOW_MS, DEFAULT_SCROLL_THROTTLE_MS } from './constants';
+import { DEFAULT_LOOKAHEAD_WINDOW_MS } from './constants';
 import { FlawDetector } from './flaws';
 import type { NormalizeReplayErrorInput } from './flaws';
 import { readComputed } from './scanner';
@@ -56,7 +56,6 @@ export class ReplayRecorder
         this.#mode              = options.mode ?? ( ringBufferMs && ringBufferMs > 0 ? MODE_RING : 'continuous' );
         const rawLookahead      = options.lookaheadWindowMs;
         const lookaheadWindowMs = rawLookahead !== undefined && isFin( rawLookahead ) ? max( 0, rawLookahead ) : DEFAULT_LOOKAHEAD_WINDOW_MS;
-        const scrollThrottleMs  = options.scrollThrottleMs ?? DEFAULT_SCROLL_THROTTLE_MS;
         const noAnimSelector    = options.noAnimSelector ?? '';
 
         this.#boxStore = new RecorderBoxStore( options, {
@@ -291,8 +290,6 @@ export class ReplayRecorder
                 captureAutoError  : ( source, extra ) => this.#captureAutoError( source, extra )
             }
         );
-
-        void scrollThrottleMs;
     }
 
     get isRecording(): boolean { return this.#isRecording }

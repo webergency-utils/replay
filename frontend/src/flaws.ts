@@ -780,7 +780,7 @@ export class FlawDetector
 
         if( !lookup ){ return false }
 
-        const resolve   = ( id: number ): VisualStyleRecord | undefined => ( id === 0 ? ( lookup( 0 ) ?? {}) : lookup( id ));
+        const resolve   = ( id: number ): VisualStyleRecord | undefined => lookup( id );
         const nextStyle = resolve( upsertedBox.styleId );
 
         if( !nextStyle ){ return false }

@@ -476,7 +476,7 @@ export class ChunkDispatcher
             this.#nextFrame        = 1;
             this.#unconfirmed      = [];
             this.#needsPostTruncKf = true;
-            const snap             = batch[ 0 ]?.type === T_SNAP ? null : this.#hooks.getSettledSnapshot();
+            const snap             = batch[ 0 ]?.type === T_SNAP && !batch[ 0 ].preserveDormant ? null : this.#hooks.getSettledSnapshot();
 
             if( snap )
             {

@@ -71,7 +71,7 @@ const V1_DIST_ESM_MIN_BYTES    = 229542;
 const V1_DIST_GLOBAL_MIN_BYTES = 230043;
 const V1_RECORDER_ONLY_MIN_GZ  = 47871;
 
-const MAX_RECORDER_ONLY_MIN_GZ_GROWTH = 41 * 1024; // + Phase R1, R2 & R3 modular recorder split
+const MAX_RECORDER_ONLY_MIN_GZ_GROWTH = 42 * 1024; // + Phase R1, R2 & R3 modular recorder split + H/M/L fixes
 const MAX_V3_ESM_MIN_BYTES            = V1_DIST_ESM_MIN_BYTES + 122000; // + Record facade SDK, Phase R1, R2 & R3 modular split + H1-H6 & M1-M15 fixes
 const MAX_V3_GLOBAL_MIN_BYTES         = V1_DIST_GLOBAL_MIN_BYTES + 122000; // + Record facade SDK, Phase R1, R2 & R3 modular split + H1-H6 & M1-M15 fixes
 const MAX_V3_ESM_MIN_GZ_BYTES         = 124800; // + Record facade SDK, Phase R1, R2 & R3 modular split + H1-H6 & M1-M15 fixes

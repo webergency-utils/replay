@@ -117,7 +117,9 @@ export class HoverController
             this.#pendingHover,
             this.#pendingHoverRec,
             this.#pendingHoverChain,
-            this.#hoverTainted
+            this.#hoverTainted,
+            this.#scrollTaintedUntil,
+            this.#scrollHoverFirstIds
         ]);
     }
 

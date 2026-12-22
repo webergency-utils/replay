@@ -1,6 +1,7 @@
 import { REPLAY_FLAW_KIND, REPLAY_FLAW_PRIORITY, SAFE_STAGE_TAGS } from '../constants';
 import { isWarpingTransform, parseTransformTranslateOffsets } from '../internal/transform-math';
 import { interpolateAnimationKeyframeAt } from '../state-folder';
+import { sortKeyframesIfNeeded } from '../state-folder/easing-color';
 import type { ResolveAssetUrlOptions } from '../styles';
 import type
 {
@@ -1282,7 +1283,7 @@ export class StageReconciler
         {
             if( isNew )
             {
-                const waapiFrames: Keyframe[] = anim.keyframes.map(( kf ) =>
+                const waapiFrames: Keyframe[] = sortKeyframesIfNeeded( anim.keyframes ).map(( kf ) =>
                 {
                     const frame: Keyframe = { offset : kf.offset };
 

@@ -144,7 +144,7 @@ export class StageStylesheetManager
                 {
                     cloned.ext = isArr( cloned.ext )
                         ? cloned.ext.map(( baseId ) => baseId > 0 ? baseId + styleIdOffset : baseId )
-                        : cloned.ext + styleIdOffset;
+                        : ( cloned.ext > 0 ? cloned.ext + styleIdOffset : cloned.ext );
                 }
 
                 const existing = this.#mergedStyles[ remappedId ];
@@ -153,10 +153,8 @@ export class StageStylesheetManager
                 {
                     this.#mergedStyles[ remappedId ] = cloned;
                     this.#maxMergedStyleId           = max( this.#maxMergedStyleId, remappedId );
-
-                    if( existing ){ this.#invalidateEffectiveStyleDependents( remappedId ) }
-
-                    this.#stylesDirty = true;
+                    this.#invalidateEffectiveStyleDependents( remappedId );
+                    this.#stylesDirty                = true;
                 }
             }
         }
