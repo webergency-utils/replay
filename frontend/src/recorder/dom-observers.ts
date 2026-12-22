@@ -1115,7 +1115,7 @@ export class DomObserverBridge
         const shownIds: number[]                = [];
         const scrollResets: ReplayScrollEvent[] = [];
 
-        const hidCache       = new Map<Element, boolean>();
+        const hidCache       = new Map<Element, number>();
         const shiftedParents = new Set<number | null>();
 
         for( const prevId of removedSet )
@@ -1500,6 +1500,8 @@ export class DomObserverBridge
                 catch
                 {
                     processed += 1;
+
+                    break;
                 }
             }
 
@@ -2465,7 +2467,7 @@ export class DomObserverBridge
 
         if( preserveDormant )
         {
-            const hidCache = new Map<Element, boolean>();
+            const hidCache = new Map<Element, number>();
 
             for( const prevId of fromIter( this.#boxStore.knownBoxes.keys()))
             {
@@ -2647,6 +2649,9 @@ export class DomObserverBridge
             }
 
             if( this.#dirtyEls.size > 0 || this.hasNonLoopIdleWork()){ this.scheduleIdleWork() }
+        }).catch(( err ) =>
+        {
+            if( this.#hooks.isRecording() && isActiveBoot()){ console.warn( '[replay] bootSliced failed:', err ) }
         });
     }
 

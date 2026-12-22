@@ -259,6 +259,15 @@ export class LookaheadPipeline
 
                     if( sep >= 0 && Number( key.slice( sep + 1 )) < minTs ){ this.#flawContinuations.delete( key ) }
                 }
+
+                while( this.#flawContinuations.size > 128 )
+                {
+                    const oldest = this.#flawContinuations.keys().next().value;
+
+                    if( oldest === undefined ){ break }
+
+                    this.#flawContinuations.delete( oldest );
+                }
             }
         }
 
@@ -1149,27 +1158,32 @@ export class LookaheadPipeline
         }
         else
         {
-            const head = this.#events[ 0 ];
+            const head             = this.#events[ 0 ];
+            let stored: ReplayEvent | null = event;
 
             // CSS loops settle at loop end stamped with their start: never let them (or any late event) precede a trimmed head snapshot
             if( head?.type === T_SNAP && event.timestamp < head.timestamp )
             {
                 if( event.type !== T_ANIM )
                 {
-                    insertReplayEventSorted( this.#events, { ...event, timestamp : head.timestamp } as ReplayEvent );
+                    stored = { ...event, timestamp : head.timestamp } as ReplayEvent;
                 }
                 else if( event.timestamp + max( 0, event.duration ) > head.timestamp )
                 {
-                    insertReplayEventSorted( this.#events, sliceAnimationAtCutoff( event, head.timestamp ));
+                    stored = sliceAnimationAtCutoff( event, head.timestamp );
+                }
+                else
+                {
+                    stored = null;
                 }
             }
-            else
-            {
-                insertReplayEventSorted( this.#events, event );
-            }
 
-            insertReplayEventSorted( this.#pendingChunk, event );
-            this.#eventsByteSum += estimateCompactEventBytes( event );
+            if( stored )
+            {
+                insertReplayEventSorted( this.#events, stored );
+                insertReplayEventSorted( this.#pendingChunk, stored );
+                this.#eventsByteSum += estimateCompactEventBytes( stored );
+            }
             const endTs          = event.type === T_ANIM ? event.timestamp + max( 0, event.duration ) : event.timestamp;
 
             if( endTs > this.#latestTs ){ this.#latestTs = endTs }

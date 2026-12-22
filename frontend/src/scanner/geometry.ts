@@ -223,7 +223,9 @@ export function readPseudoComputed( element: Element, selector: string ): CSSSty
 {
     try
     {
-        return window.getComputedStyle( element, selector ) ?? null;
+        const view = element.ownerDocument?.defaultView ?? window;
+
+        return view.getComputedStyle( element, selector ) ?? null;
     }
     catch
     {

@@ -12,6 +12,7 @@ import
     createComputedStyleCache,
     csvSet,
     fromIter,
+    isInRootOrShadow,
     low,
     memo,
     parentElementOrHost,
@@ -90,7 +91,7 @@ export function resolveLazyEventSelector(
 ): string | undefined
 {
     const ok = ( e: Element | null ): e is Element =>
-        Boolean( e && ( !options?.root || options.root.contains( e )) && !isIgnoredNode( e, options?.ignoreSelector ));
+        Boolean( e && ( !options?.root || isInRootOrShadow( options.root, e )) && !isIgnoredNode( e, options?.ignoreSelector ));
 
     if( !ok( target )){ return undefined }
 

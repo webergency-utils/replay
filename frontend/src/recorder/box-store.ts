@@ -12,6 +12,7 @@ import
     StyleRegistry,
     childElementsOf,
     createIncrementalScanContext,
+    createsFixedContainingBlock,
     extractRootInheritedStyle,
     getElementRect,
     isIgnoredNode,
@@ -398,14 +399,10 @@ export class RecorderBoxStore
             }
             else if( cur.firstElementChild )
             {
-                for( const inp of fromIter( cur.getElementsByTagName( 'input' )))
-                {
-                    if( isPasswordInput( inp )){ this.#everPasswordNodeIds.add( this.getNodeId( inp )) }
-                }
-
                 for( const c of fromIter( cur.children ))
                 {
                     if( c.shadowRoot || tagOfEl( c ) === 'iframe' || c.firstElementChild ){ stack.push( c ) }
+                    else if( isPasswordInput( c )){ this.#everPasswordNodeIds.add( this.getNodeId( c )) }
                 }
             }
         }
@@ -748,7 +745,7 @@ export class RecorderBoxStore
     reconcileUnscannedBox(
         prevId: number,
         nowTs: number,
-        hidCache: Map<Element, boolean>,
+        hidCache: Map<Element, number>,
         removals: number[],
         hidOut?: number[],
         preRect?: DOMRect
@@ -782,20 +779,39 @@ export class RecorderBoxStore
 
         try
         {
+            let isFixedEscaped = Boolean( prevBox?.fixed );
+
             for( let cur: Element | null = el; cur && cur !== this.#root && cur !== document.documentElement; cur = parentElementOrHost( cur ))
             {
-                let hid = hidCache.get( cur );
+                let flags = hidCache.get( cur );
 
-                if( hid === undefined )
+                if( flags === undefined )
                 {
                     const c = readComputed( cur );
-                    hid     = Boolean( c && (
-                        !isVisibleComputed( c )
-                        || isZeroOpacity( c )
-                        || ( isNonVisibleOverflow( c ) && (( r ) => r.width <= 0 || r.height <= 0 )( getElementRect( cur )))
-                    ));
-                    hidCache.set( cur, hid );
+                    flags   = 0;
+
+                    if( c )
+                    {
+                        if( c.display === 'none' || isZeroOpacity( c )){ flags |= 1 }
+
+                        if( c.visibility === 'hidden' || c.visibility === 'collapse' ){ flags |= 2 }
+
+                        if( isNonVisibleOverflow( c ) && (( r ) => r.width <= 0 || r.height <= 0 )( getElementRect( cur ))){ flags |= 4 }
+
+                        if( createsFixedContainingBlock( c )){ flags |= 8 }
+                    }
+
+                    hidCache.set( cur, flags );
                 }
+
+                if( isFixedEscaped && cur !== el && ( flags & 8 ) !== 0 )
+                {
+                    isFixedEscaped = false;
+                }
+
+                const hid = ( flags & 1 ) !== 0
+                    || ( cur === el && ( flags & 2 ) !== 0 )
+                    || (( flags & 4 ) !== 0 && !isFixedEscaped );
 
                 if( hid )
                 {

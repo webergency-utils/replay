@@ -735,27 +735,50 @@ export class MotionTracker
             {
                 if( first[ rawK ] === last[ rawK ]){ continue }
 
-                for( const [ dst, raw ] of [ [ base, first[ rawK ] ], [ cur, last[ rawK ] ] ] as const )
+                if( rawK in WAAPI_PROP_MAP )
                 {
-                    if( typeof raw !== 'string' || !raw ){ continue }
-
-                    if( rawK in WAAPI_PROP_MAP )
+                    for( const [ dst, raw ] of [ [ base, first[ rawK ] ], [ cur, last[ rawK ] ] ] as const )
                     {
+                        if( typeof raw !== 'string' || !raw ){ continue }
+
                         ( dst as Record<string, unknown> )[ mapped ] = mapped === 'transform'
                             ? normTf( rawK === 'transform' ? raw : readCombinedTransform({ [ rawK ] : raw } as unknown as CSSStyleDeclaration ))
                             : raw;
                     }
-                    else
+                }
+                else
+                {
+                    const isH  = rawK === 'width' || rawK === 'left';
+                    const pEl  = el.parentElement;
+                    const pBox = box.parentId !== undefined ? this.#hooks.getKnownBox( box.parentId ) : undefined;
+                    const toPx = ( raw: unknown ): number | undefined =>
                     {
-                        const n    = parseFloat( raw );
-                        const isH  = rawK === 'width' || rawK === 'left';
-                        const pEl  = el.parentElement;
-                        const pBox = box.parentId !== undefined ? this.#hooks.getKnownBox( box.parentId ) : undefined;
-                        const ref  = raw.endsWith( '%' )
+                        if( typeof raw !== 'string' || !raw ){ return undefined }
+
+                        const n   = parseFloat( raw );
+                        const ref = raw.endsWith( '%' )
                             ? (( isH ? pEl?.clientWidth : pEl?.clientHeight ) || ( isH ? pBox?.w : pBox?.h ) || 0 ) / 100
                             : ( raw.endsWith( 'px' ) || n === 0 ? 1 : 0 );
 
-                        if( isFin( n ) && ref > 0 ){ ( dst as Record<string, unknown> )[ mapped ] = ceil( n * ref - 1e-4 ) || 0 }
+                        return isFin( n ) && ref > 0 ? n * ref : undefined;
+                    };
+                    const firstPx = toPx( first[ rawK ]);
+                    const lastPx  = toPx( last[ rawK ]);
+
+                    if( rawK === 'left' || rawK === 'top' )
+                    {
+                        if( firstPx !== undefined && lastPx !== undefined )
+                        {
+                            const anchor                                = rawK === 'left' ? box.x : box.y;
+                            ( base as Record<string, unknown> )[ mapped ] = anchor;
+                            ( cur as Record<string, unknown> )[ mapped ]  = ceil( anchor + ( lastPx - firstPx ) - 1e-4 ) || 0;
+                        }
+                    }
+                    else
+                    {
+                        if( firstPx !== undefined ){ ( base as Record<string, unknown> )[ mapped ] = ceil( firstPx - 1e-4 ) || 0 }
+
+                        if( lastPx !== undefined ){ ( cur as Record<string, unknown> )[ mapped ] = ceil( lastPx - 1e-4 ) || 0 }
                     }
                 }
             }
@@ -1309,10 +1332,23 @@ export class MotionTracker
 
                 if( !knownBox )
                 {
-                    this.#hooks.addDirtyEl( el );
+                    const misses = ( entry[ 7 ] ?? 0 ) + 1;
+                    entry[ 7 ]   = misses;
+
+                    if( misses >= 12 )
+                    {
+                        this.#activeAnims.delete( el );
+                    }
+                    else if( nowTs - entry[ 2 ] >= 240 )
+                    {
+                        entry[ 2 ] = nowTs;
+                        this.#hooks.addDirtyEl( el );
+                    }
 
                     continue;
                 }
+
+                if( entry[ 7 ]){ entry[ 7 ] = 0 }
 
                 let emitWaapi = true;
 

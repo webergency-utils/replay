@@ -85,6 +85,8 @@ function tryCanvasEncode( canvas: HTMLCanvasElement, maxInlineAssetBytes: number
     }
 }
 
+const INLINE_IMG_CACHE = /* @__PURE__ */ new WeakMap<HTMLImageElement, [ string, number, number, number, string | undefined ]>();
+
 function captureCanvasPngDataUrl(
     canvas: HTMLCanvasElement,
     maxInlineAssetBytes: number,
@@ -368,9 +370,23 @@ export function makePopulatedBox(
             if( tag === 'img' )
             {
                 const imgEl   = element as HTMLImageElement;
-                const inlined = options.inlineSmallAssets && imgEl.complete && imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0
-                    ? captureCanvasPngDataUrl( objAssign( document.createElement( 'canvas' ), { width : imgEl.naturalWidth, height : imgEl.naturalHeight }), env[ 5 ], imgEl )
-                    : undefined;
+                let inlined: string | undefined;
+
+                if( options.inlineSmallAssets && imgEl.complete && imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0 )
+                {
+                    const imgKey = imgEl.currentSrc || imgEl.getAttribute( 'src' ) || imgEl.src || '';
+                    const cached = INLINE_IMG_CACHE.get( imgEl );
+
+                    if( cached && cached[ 0 ] === imgKey && cached[ 1 ] === env[ 5 ] && cached[ 2 ] === imgEl.naturalWidth && cached[ 3 ] === imgEl.naturalHeight )
+                    {
+                        inlined = cached[ 4 ];
+                    }
+                    else
+                    {
+                        inlined = captureCanvasPngDataUrl( objAssign( document.createElement( 'canvas' ), { width : imgEl.naturalWidth, height : imgEl.naturalHeight }), env[ 5 ], imgEl );
+                        INLINE_IMG_CACHE.set( imgEl, [ imgKey, env[ 5 ], imgEl.naturalWidth, imgEl.naturalHeight, inlined ]);
+                    }
+                }
                 const pic     = imgEl.parentElement;
                 const srcEl   = pic && tagOf( pic ) === 'picture'
                     ? fromIter( pic.children ).find(( c ) =>

@@ -32,6 +32,7 @@ export type
 export
 {
     childElementsOf,
+    createsFixedContainingBlock,
     frameElementOf,
     getElementRect,
     hasActiveAnimation,
