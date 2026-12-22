@@ -49,10 +49,7 @@ export async function handleGetSession( req: ServerRequest, deps: SessionsRouteD
 
     const query = validateSessionDetailQuery( req.query );
 
-    if( query.projectKey !== undefined )
-    {
-        assertProjectKeyAllowed( query.projectKey, deps.config.allowedProjectKeys );
-    }
+    assertProjectKeyAllowed( query.projectKey, deps.config.allowedProjectKeys );
 
     const session = await deps.sessions.findBySessionId( sessionId, query.projectKey );
 
@@ -60,8 +57,6 @@ export async function handleGetSession( req: ServerRequest, deps: SessionsRouteD
     {
         throw new NotFoundError( `Session not found: ${ sessionId }` );
     }
-
-    assertProjectKeyAllowed( session.projectKey, deps.config.allowedProjectKeys );
 
     const chunks = await deps.chunks.listBySession( session.projectKey, session.sessionId, query.decode );
 

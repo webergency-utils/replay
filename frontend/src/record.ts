@@ -101,6 +101,7 @@ type PersistedSessionState
     =
         {
             sessionId       : string
+            tabId           : string
             startedAt       : number
             lastActivityAt  : number
             lastFrameNumber : number
@@ -122,6 +123,7 @@ const SAVE_DEBOUNCE_MS           = 500;
 const MAX_KEEPALIVE_BYTES        = 65536;
 const MAX_END_URL_CHARS          = 2048;
 const SESSION_STORAGE_PREFIX     = '__webergency_replay_session__:';
+const WINDOW_TAB_RE              = /__wrep_tab:([a-zA-Z0-9_-]+)__/;
 const JSON_MIME                  = 'application/json';
 const BEACON_MIME                = 'text/plain;charset=UTF-8';
 const BLOCKED_META_KEYS          = /* @__PURE__ */ new Set<string>([ '__proto__', 'constructor', 'prototype' ]);
@@ -310,7 +312,29 @@ export function normalizeEndPoint( rawEndPoint: string ): string
     }
 }
 
-function readPersisted( projectKey: string ): PersistedSessionState | null
+function getOrCreateTabId(): string
+{
+    if( typeof window === 'undefined' ){ return 'default' }
+
+    try
+    {
+        const cur = window.name || '';
+        const m   = WINDOW_TAB_RE.exec( cur );
+
+        if( m?.[ 1 ] ){ return m[ 1 ] }
+
+        const id    = generateSessionId().replace( /[^a-zA-Z0-9_-]/g, '' );
+        window.name = cur ? `${ cur } __wrep_tab:${ id }__` : `__wrep_tab:${ id }__`;
+
+        return id;
+    }
+    catch
+    {
+        return 'default';
+    }
+}
+
+function readPersisted( projectKey: string, tabId: string ): PersistedSessionState | null
 {
     try
     {
@@ -320,6 +344,7 @@ function readPersisted( projectKey: string ): PersistedSessionState | null
         if(
             !p || typeof p !== 'object' || isArr( p )
             || typeof p.sessionId !== 'string' || !p.sessionId
+            || p.tabId !== tabId
             || !isNum( p.startedAt ) || !isNum( p.lastActivityAt ) || !isNum( p.lastFrameNumber ) || p.lastFrameNumber < 0
             || typeof p.lastUrl !== 'string'
         )
@@ -339,6 +364,7 @@ function readPersisted( projectKey: string ): PersistedSessionState | null
 
         return {
             sessionId       : p.sessionId,
+            tabId           : tabId,
             startedAt       : p.startedAt,
             lastActivityAt  : p.lastActivityAt,
             lastFrameNumber : Math.floor( p.lastFrameNumber ),
@@ -380,6 +406,7 @@ function getFetchFn(): typeof fetch | null
 export class Record
 {
     #cfg         : NormalizedConfig | null = null;
+    #tabId       = '';
     #rec         : ReplayRecorder | null = null;
     #net         : NetworkRecorder | null = null;
     #con         : ConsoleRecorder | null = null;
@@ -501,7 +528,8 @@ export class Record
             onError          : config.onError
         };
 
-        const stored = persistSession ? readPersisted( projectKey ) : null;
+        this.#tabId  = persistSession ? getOrCreateTabId() : '';
+        const stored = persistSession ? readPersisted( projectKey, this.#tabId ) : null;
 
         if( stored && ( Date.now() - stored.lastActivityAt ) <= sessionTimeoutMs )
         {
@@ -881,6 +909,7 @@ export class Record
 
         storeOp( this.#cfg.projectKey, {
             sessionId       : this.getSessionID(),
+            tabId           : this.#tabId,
             startedAt       : this.#t0 || Date.now(),
             lastActivityAt  : Date.now(),
             lastFrameNumber : this.#savedFn ?? ( this.#off + this.#seq ),

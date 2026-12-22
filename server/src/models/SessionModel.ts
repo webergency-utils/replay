@@ -71,38 +71,40 @@ export interface ReplaySessionDBE
     endedAt         : number | null
     endReason       : string | null
     durationMs      : number
-    chunkCount      : number
-    requestCount    : number
-    consoleLogCount : number
-    errorCount      : number
-    flawCount       : number
+    chunkCount        : number
+    requestCount      : number
+    consoleLogCount   : number
+    consoleErrorCount : number
+    errorCount        : number
+    flawCount         : number
 }
 
 export interface ReplaySessionDTO
 {
-    id              : string
-    projectKey      : string
-    sessionId       : string
-    userId          : string | null
-    metadata        : Record<string, unknown>
-    url             : string
-    referrer        : string
-    title           : string
-    browser         : SessionBrowserInfo | null
-    device          : SessionDeviceInfo | null
-    screen          : SessionScreenInfo | null
-    viewport        : SessionViewportInfo | null
-    pages           : SessionPageEntry[]
-    startedAt       : number
-    lastSeenAt      : number
-    endedAt         : number | null
-    endReason       : string | null
-    durationMs      : number
-    chunkCount      : number
-    requestCount    : number
-    consoleLogCount : number
-    errorCount      : number
-    flawCount       : number
+    id                : string
+    projectKey        : string
+    sessionId         : string
+    userId            : string | null
+    metadata          : Record<string, unknown>
+    url               : string
+    referrer          : string
+    title             : string
+    browser           : SessionBrowserInfo | null
+    device            : SessionDeviceInfo | null
+    screen            : SessionScreenInfo | null
+    viewport          : SessionViewportInfo | null
+    pages             : SessionPageEntry[]
+    startedAt         : number
+    lastSeenAt        : number
+    endedAt           : number | null
+    endReason         : string | null
+    durationMs        : number
+    chunkCount        : number
+    requestCount      : number
+    consoleLogCount   : number
+    consoleErrorCount : number
+    errorCount        : number
+    flawCount         : number
 }
 
 export interface SessionStartInput
@@ -209,11 +211,12 @@ function toSessionDTO( dbe: ReplaySessionDBE ): ReplaySessionDTO
         endedAt         : dbe.endedAt ?? null,
         endReason       : dbe.endReason ?? null,
         durationMs      : dbe.durationMs ?? 0,
-        chunkCount      : dbe.chunkCount ?? 0,
-        requestCount    : dbe.requestCount ?? 0,
-        consoleLogCount : dbe.consoleLogCount ?? 0,
-        errorCount      : dbe.errorCount ?? 0,
-        flawCount       : dbe.flawCount ?? 0
+        chunkCount        : dbe.chunkCount ?? 0,
+        requestCount      : dbe.requestCount ?? 0,
+        consoleLogCount   : dbe.consoleLogCount ?? 0,
+        consoleErrorCount : dbe.consoleErrorCount ?? 0,
+        errorCount        : dbe.errorCount ?? 0,
+        flawCount         : dbe.flawCount ?? 0
     };
 }
 
@@ -266,18 +269,6 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
         await this.collection.updateOne(
             { projectKey : input.projectKey, sessionId : input.sessionId },
             {
-                $set :
-                {
-                    userId   : input.userId,
-                    metadata : input.metadata,
-                    url      : input.url,
-                    referrer : input.referrer,
-                    title    : input.title,
-                    browser  : input.browser,
-                    device   : input.device,
-                    screen   : input.screen,
-                    viewport : input.viewport
-                },
                 $min :
                 {
                     startedAt : input.startedAt
@@ -288,18 +279,28 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
                 },
                 $setOnInsert :
                 {
-                    _id             : await this.id(),
-                    projectKey      : input.projectKey,
-                    sessionId       : input.sessionId,
-                    pages           : [],
-                    endedAt         : null,
-                    endReason       : null,
-                    durationMs      : 0,
-                    chunkCount      : 0,
-                    requestCount    : 0,
-                    consoleLogCount : 0,
-                    errorCount      : 0,
-                    flawCount       : 0
+                    _id               : await this.id(),
+                    projectKey        : input.projectKey,
+                    sessionId         : input.sessionId,
+                    userId            : input.userId,
+                    metadata          : input.metadata,
+                    url               : input.url,
+                    referrer          : input.referrer,
+                    title             : input.title,
+                    browser           : input.browser,
+                    device            : input.device,
+                    screen            : input.screen,
+                    viewport          : input.viewport,
+                    pages             : [],
+                    endedAt           : null,
+                    endReason         : null,
+                    durationMs        : 0,
+                    chunkCount        : 0,
+                    requestCount      : 0,
+                    consoleLogCount   : 0,
+                    consoleErrorCount : 0,
+                    errorCount        : 0,
+                    flawCount         : 0
                 }
             },
             { upsert : true }
@@ -318,45 +319,48 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
             trigger   : input.trigger
         };
 
+        const reopen =
+        {
+            $and :
+            [
+                { $ne : [ { $ifNull : [ '$endedAt', null ] }, null ] },
+                { $gt : [ input.timestamp, '$endedAt' ] }
+            ]
+        };
+
         await this.collection.updateOne(
             { projectKey : input.projectKey, sessionId : input.sessionId },
-            {
-                $set :
+            [
                 {
-                    url       : input.toUrl,
-                    title     : input.title,
-                    viewport  : input.viewport,
-                    endedAt   : null,
-                    endReason : null
-                },
-                $push :
-                {
-                    pages : pageEntry
-                },
-                $max :
-                {
-                    lastSeenAt : input.timestamp
-                },
-                $setOnInsert :
-                {
-                    _id             : await this.id(),
-                    projectKey      : input.projectKey,
-                    sessionId       : input.sessionId,
-                    userId          : null,
-                    metadata        : {},
-                    referrer        : '',
-                    browser         : null,
-                    device          : null,
-                    screen          : null,
-                    startedAt       : input.timestamp,
-                    durationMs      : 0,
-                    chunkCount      : 0,
-                    requestCount    : 0,
-                    consoleLogCount : 0,
-                    errorCount      : 0,
-                    flawCount       : 0
+                    $set :
+                    {
+                        _id               : { $ifNull : [ '$_id', await this.id() ] },
+                        projectKey        : input.projectKey,
+                        sessionId         : input.sessionId,
+                        userId            : { $ifNull : [ '$userId', null ] },
+                        metadata          : { $ifNull : [ '$metadata', {} ] },
+                        referrer          : { $ifNull : [ '$referrer', '' ] },
+                        browser           : { $ifNull : [ '$browser', null ] },
+                        device            : { $ifNull : [ '$device', null ] },
+                        screen            : { $ifNull : [ '$screen', null ] },
+                        startedAt         : { $min : [ { $ifNull : [ '$startedAt', input.timestamp ] }, input.timestamp ] },
+                        lastSeenAt        : { $max : [ { $ifNull : [ '$lastSeenAt', 0 ] }, input.timestamp ] },
+                        durationMs        : { $ifNull : [ '$durationMs', 0 ] },
+                        chunkCount        : { $ifNull : [ '$chunkCount', 0 ] },
+                        requestCount      : { $ifNull : [ '$requestCount', 0 ] },
+                        consoleLogCount   : { $ifNull : [ '$consoleLogCount', 0 ] },
+                        consoleErrorCount : { $ifNull : [ '$consoleErrorCount', 0 ] },
+                        errorCount        : { $ifNull : [ '$errorCount', 0 ] },
+                        flawCount         : { $ifNull : [ '$flawCount', 0 ] },
+                        url               : input.toUrl,
+                        title             : input.title,
+                        viewport          : input.viewport,
+                        endedAt           : { $cond : [ reopen, null, { $ifNull : [ '$endedAt', null ] } ] },
+                        endReason         : { $cond : [ reopen, null, { $ifNull : [ '$endReason', null ] } ] },
+                        pages             : { $concatArrays : [ { $ifNull : [ '$pages', [] ] }, [ pageEntry ] ] }
+                    }
                 }
-            },
+            ],
             { upsert : true }
         );
     }
@@ -410,11 +414,12 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
             endedAt         : null,
             endReason       : null,
             durationMs      : 0,
-            chunkCount      : 0,
-            requestCount    : 0,
-            consoleLogCount : 0,
-            errorCount      : 0,
-            flawCount       : 0
+            chunkCount        : 0,
+            requestCount      : 0,
+            consoleLogCount   : 0,
+            consoleErrorCount : 0,
+            errorCount        : 0,
+            flawCount         : 0
         };
 
         if( input.userId === undefined )
@@ -450,22 +455,6 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
 
     async recordChunkStats( input: SessionChunkStatsInput ): Promise<void>
     {
-        const setFields: Partial<ReplaySessionDBE> =
-        {
-            endedAt   : null,
-            endReason : null
-        };
-
-        if( input.url !== undefined )
-        {
-            setFields.url = input.url;
-        }
-
-        if( input.viewport !== undefined )
-        {
-            setFields.viewport = input.viewport;
-        }
-
         const consoleLogs     = input.consoleLogs ?? [];
         let consoleErrorCount = 0;
 
@@ -477,101 +466,92 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
             }
         }
 
-        const updateDoc: Record<string, unknown> =
+        const isNewer =
         {
-            $set : setFields,
-            $max :
-            {
-                lastSeenAt : input.seenAt
-            },
-            $inc :
-            {
-                chunkCount      : input.chunkInc,
-                requestCount    : input.requestInc,
-                consoleLogCount : consoleLogs.length,
-                errorCount      : input.errorInc + consoleErrorCount,
-                flawCount       : input.flawInc
-            },
-            $setOnInsert :
-            {
-                _id        : await this.id(),
-                projectKey : input.projectKey,
-                sessionId  : input.sessionId,
-                userId     : null,
-                metadata   : {},
-                referrer   : '',
-                title      : '',
-                browser    : null,
-                device     : null,
-                screen     : null,
-                pages      : [],
-                startedAt  : input.seenAt,
-                durationMs : 0
-            }
+            $or :
+            [
+                { $eq : [ { $ifNull : [ '$endedAt', null ] }, null ] },
+                { $gt : [ input.seenAt, '$endedAt' ] }
+            ]
+        };
+
+        const setStage: Record<string, unknown> =
+        {
+            _id               : { $ifNull : [ '$_id', await this.id() ] },
+            projectKey        : input.projectKey,
+            sessionId         : input.sessionId,
+            userId            : { $ifNull : [ '$userId', null ] },
+            metadata          : { $ifNull : [ '$metadata', {} ] },
+            referrer          : { $ifNull : [ '$referrer', '' ] },
+            title             : { $ifNull : [ '$title', '' ] },
+            browser           : { $ifNull : [ '$browser', null ] },
+            device            : { $ifNull : [ '$device', null ] },
+            screen            : { $ifNull : [ '$screen', null ] },
+            pages             : { $ifNull : [ '$pages', [] ] },
+            startedAt         : { $min : [ { $ifNull : [ '$startedAt', input.seenAt ] }, input.seenAt ] },
+            lastSeenAt        : { $max : [ { $ifNull : [ '$lastSeenAt', 0 ] }, input.seenAt ] },
+            durationMs        : { $ifNull : [ '$durationMs', 0 ] },
+            endedAt           : { $cond : [ isNewer, null, { $ifNull : [ '$endedAt', null ] } ] },
+            endReason         : { $cond : [ isNewer, null, { $ifNull : [ '$endReason', null ] } ] },
+            chunkCount        : { $add : [ { $ifNull : [ '$chunkCount', 0 ] }, input.chunkInc ] },
+            requestCount      : { $add : [ { $ifNull : [ '$requestCount', 0 ] }, input.requestInc ] },
+            consoleLogCount   : { $add : [ { $ifNull : [ '$consoleLogCount', 0 ] }, consoleLogs.length ] },
+            consoleErrorCount : { $add : [ { $ifNull : [ '$consoleErrorCount', 0 ] }, consoleErrorCount ] },
+            errorCount        : { $add : [ { $ifNull : [ '$errorCount', 0 ] }, input.errorInc ] },
+            flawCount         : { $add : [ { $ifNull : [ '$flawCount', 0 ] }, input.flawInc ] },
+            url               : input.url !== undefined ? { $cond : [ isNewer, input.url, { $ifNull : [ '$url', '' ] } ] } : { $ifNull : [ '$url', '' ] },
+            viewport          : input.viewport !== undefined ? { $cond : [ isNewer, input.viewport, { $ifNull : [ '$viewport', null ] } ] } : { $ifNull : [ '$viewport', null ] }
         };
 
         await this.collection.updateOne(
             { projectKey : input.projectKey, sessionId : input.sessionId },
-            updateDoc,
+            [ { $set : setStage } ],
             { upsert : true }
         );
     }
 
     async markEnded( input: SessionEndInput ): Promise<void>
     {
-        const setFields: Partial<ReplaySessionDBE> =
+        const isNewerOrUnset =
         {
-            endedAt    : input.endedAt,
-            endReason  : input.reason,
-            durationMs : input.durationMs
+            $or :
+            [
+                { $eq : [ { $ifNull : [ '$endedAt', null ] }, null ] },
+                { $gte : [ input.endedAt, '$endedAt' ] }
+            ]
         };
 
-        if( input.url !== undefined && input.url !== '' )
+        const setStage: Record<string, unknown> =
         {
-            setFields.url = input.url;
-        }
-
-        if( input.viewport !== undefined )
-        {
-            setFields.viewport = input.viewport;
-        }
-
-        const setOnInsert: Record<string, unknown> =
-        {
-            _id             : await this.id(),
-            projectKey      : input.projectKey,
-            sessionId       : input.sessionId,
-            userId          : null,
-            metadata        : {},
-            referrer        : '',
-            title           : '',
-            browser         : null,
-            device          : null,
-            screen          : null,
-            pages           : [],
-            startedAt       : Math.max( 0, input.endedAt - input.durationMs ),
-            chunkCount      : 0,
-            requestCount    : 0,
-            consoleLogCount : 0,
-            errorCount      : 0,
-            flawCount       : 0
+            _id               : { $ifNull : [ '$_id', await this.id() ] },
+            projectKey        : input.projectKey,
+            sessionId         : input.sessionId,
+            userId            : { $ifNull : [ '$userId', null ] },
+            metadata          : { $ifNull : [ '$metadata', {} ] },
+            referrer          : { $ifNull : [ '$referrer', '' ] },
+            title             : { $ifNull : [ '$title', '' ] },
+            browser           : { $ifNull : [ '$browser', null ] },
+            device            : { $ifNull : [ '$device', null ] },
+            screen            : { $ifNull : [ '$screen', null ] },
+            pages             : { $ifNull : [ '$pages', [] ] },
+            startedAt         : { $ifNull : [ '$startedAt', Math.max( 0, input.endedAt - input.durationMs ) ] },
+            lastSeenAt        : { $max : [ { $ifNull : [ '$lastSeenAt', 0 ] }, input.endedAt ] },
+            endedAt           : { $max : [ { $ifNull : [ '$endedAt', 0 ] }, input.endedAt ] },
+            durationMs        : { $max : [ { $ifNull : [ '$durationMs', 0 ] }, input.durationMs ] },
+            endReason         : { $cond : [ isNewerOrUnset, input.reason, '$endReason' ] },
+            chunkCount        : { $ifNull : [ '$chunkCount', 0 ] },
+            requestCount      : { $ifNull : [ '$requestCount', 0 ] },
+            consoleLogCount   : { $ifNull : [ '$consoleLogCount', 0 ] },
+            consoleErrorCount : { $ifNull : [ '$consoleErrorCount', 0 ] },
+            errorCount        : { $ifNull : [ '$errorCount', 0 ] },
+            flawCount         : { $ifNull : [ '$flawCount', 0 ] },
+            url               : ( input.url !== undefined && input.url !== '' ) ? { $cond : [ isNewerOrUnset, input.url, { $ifNull : [ '$url', '' ] } ] } : { $ifNull : [ '$url', '' ] },
+            viewport          : input.viewport !== undefined ? { $cond : [ isNewerOrUnset, input.viewport, { $ifNull : [ '$viewport', null ] } ] } : { $ifNull : [ '$viewport', null ] }
         };
-
-        if( setFields.url === undefined )
-        {
-            setOnInsert.url = '';
-        }
 
         await this.collection.updateOne(
             { projectKey : input.projectKey, sessionId : input.sessionId },
-            {
-                $set : setFields,
-                $max :
-                {
-                    lastSeenAt : input.endedAt
-                },
-                $setOnInsert : setOnInsert
-            },
+            [ { $set : setStage } ],
             { upsert : true }
         );
     }

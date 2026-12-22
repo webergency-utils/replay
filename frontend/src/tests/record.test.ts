@@ -1797,6 +1797,59 @@ describe( 'Record facade SDK', () =>
             el.remove();
         }
     });
+
+    it( 'isolates cloned sessionStorage across concurrent tabs when window.name is empty while preserving same-tab reload continuity', async () =>
+    {
+        vi.useFakeTimers();
+        const fetchCap = installFetchCapture();
+        const rec1     = new ReplayRecord();
+        const rec2     = new ReplayRecord();
+        const rec3     = new ReplayRecord();
+
+        try
+        {
+            window.name = 'host-app';
+            rec1.init({
+                projectKey    : 'pk_multitab',
+                endPoint      : 'https://api.example.com/api/replay',
+                startStrategy : 'immediate'
+            });
+            rec1.start();
+            const sid1      = rec1.getSessionID();
+            const tab1Name  = window.name;
+            expect( tab1Name ).toContain( 'host-app' );
+
+            // Simulate opening a new tab without noopener (sessionStorage cloned, window.name empty)
+            window.name = '';
+            rec2.init({
+                projectKey    : 'pk_multitab',
+                endPoint      : 'https://api.example.com/api/replay',
+                startStrategy : 'immediate'
+            });
+            rec2.start();
+            const sid2 = rec2.getSessionID();
+            expect( sid2 ).not.toBe( sid1 );
+
+            // Simulate reload inside tab 2 (window.name preserved)
+            const tab2Name = window.name;
+            window.name    = tab2Name;
+            rec3.init({
+                projectKey    : 'pk_multitab',
+                endPoint      : 'https://api.example.com/api/replay',
+                startStrategy : 'immediate'
+            });
+            rec3.start();
+            expect( rec3.getSessionID()).toBe( sid2 );
+        }
+        finally
+        {
+            await rec1.stop();
+            await rec2.stop();
+            await rec3.stop();
+            window.name = '';
+            fetchCap.restore();
+        }
+    });
 });
 
 describe( 'ConsoleRecorder', () =>

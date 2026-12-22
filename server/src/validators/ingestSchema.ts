@@ -99,8 +99,8 @@ export interface SessionsListQuery
 
 export interface SessionDetailQuery
 {
-    projectKey? : string
-    decode      : boolean
+    projectKey : string
+    decode     : boolean
 }
 
 export interface ChunkSignalCounts
@@ -354,6 +354,7 @@ const SESSIONS_LIST_QUERY_SCHEMA: JsonSchema =
 const SESSION_DETAIL_QUERY_SCHEMA: JsonSchema =
 {
     type       : 'object',
+    required   : [ 'projectKey' ],
     properties :
     {
         projectKey : NON_EMPTY_STRING_SCHEMA,
@@ -529,8 +530,8 @@ export function validateSessionDetailQuery( query: Record<string, string> ): Ses
     }
 
     const validated = validateWithSchema<{
-        projectKey? : string
-        decode    ? : string
+        projectKey : string
+        decode   ? : string
     }>( SESSION_DETAIL_QUERY_SCHEMA, normalized );
 
     return {
@@ -663,11 +664,6 @@ export function countChunkSignals( chunk: Record<string, unknown> ): ChunkSignal
                 flawCount += 1;
             }
         }
-    }
-
-    if( errorCount === 0 && Array.isArray( chunk.st ) && typeof chunk.st[ 5 ] === 'number' && chunk.st[ 5 ] > 0 )
-    {
-        errorCount = Math.floor( chunk.st[ 5 ] );
     }
 
     return {
