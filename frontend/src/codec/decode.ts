@@ -718,6 +718,35 @@ export function decodeReplayFrame(
     return decoded;
 }
 
+function retireAndResetSession(
+    context: ReplayDecodeContext,
+    retired: Set<string> | undefined,
+    nextSid: string | undefined
+): void
+{
+    const oldSid = context.sessionId!;
+
+    if( !retired )
+    {
+        retired = new Set();
+        retiredSessionsByCtx.set( context, retired );
+    }
+
+    if( retired.size >= 64 )
+    {
+        const oldest = retired.values().next().value;
+
+        if( oldest !== undefined ){ retired.delete( oldest ) }
+    }
+
+    retired.add( oldSid );
+
+    if( nextSid !== undefined ){ stagedSessionsByCtx.get( context )?.delete( nextSid ) }
+
+    clearContextData( context );
+    context.sessionId = nextSid;
+}
+
 export function ingestContiguousReplayFrame(
     frame: ReplayRecording | string | Uint8Array,
     decodeContext: ReplayDecodeContext,
@@ -743,11 +772,7 @@ export function ingestContiguousReplayFrame(
 
         const decoded = decodeReplayFrame( validated );
 
-        if( isSessionChange )
-        {
-            ingested.clear();
-            decodeContext.sessionId = validated.sid;
-        }
+        if( isSessionChange ){ retireAndResetSession( decodeContext, retiredSessions, validated.sid ) }
         else if( decodeContext.sessionId == null && validated.sid !== undefined )
         {
             decodeContext.sessionId = validated.sid;
@@ -853,28 +878,7 @@ export function ingestContiguousReplayFrame(
 
     if( isSessionChange )
     {
-        const oldSid = decodeContext.sessionId!;
-        let retired  = retiredSessions;
-
-        if( !retired )
-        {
-            retired = new Set();
-            retiredSessionsByCtx.set( decodeContext, retired );
-        }
-
-        if( retired.size >= 64 )
-        {
-            const oldestRetired = retired.values().next().value;
-
-            if( oldestRetired !== undefined ){ retired.delete( oldestRetired ) }
-        }
-
-        retired.add( oldSid );
-
-        if( validated.sid !== undefined ){ stagedMap?.delete( validated.sid ) }
-
-        clearContextData( decodeContext );
-        decodeContext.sessionId = validated.sid;
+        retireAndResetSession( decodeContext, retiredSessions, validated.sid );
         stagedForId?.forEach(( rec, stagedFn ) =>
         {
             if( stagedFn > curFn ){ pending.set( stagedFn, rec ) }

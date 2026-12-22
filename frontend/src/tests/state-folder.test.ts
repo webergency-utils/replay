@@ -2570,4 +2570,20 @@ describe( 'state-folder (U4)', () =>
         // Gap 200 -> 600 is 400ms (> 160ms): holds at 200ms position
         expect( idleFold.scrollY ).toBe( 100 );
     });
+
+    it( 'adopts the first snapshot as anchor and evicts expired events even when a non-snapshot event arrives earlier', () =>
+    {
+        // Arrange
+        const ring = new RollingRingBuffer( 1000 );
+
+        // Act
+        ring.push({ type : REPLAY_EVENT_TYPE.POINTER, timestamp : 10, x : 5, y : 5 });
+        ring.push( createSnapshot( 100, [ createBox({ id : 1 }) ]) );
+        ring.push({ type : REPLAY_EVENT_TYPE.POINTER, timestamp : 200, x : 10, y : 10 });
+        ring.push({ type : REPLAY_EVENT_TYPE.POINTER, timestamp : 2500, x : 20, y : 20 });
+
+        // Assert
+        expect( ring.sessionOffsetMs ).toBeGreaterThanOrEqual( 1500 );
+        expect( ring.eventCount ).toBeLessThan( 4 );
+    });
 });

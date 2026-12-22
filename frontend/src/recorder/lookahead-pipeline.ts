@@ -1322,11 +1322,19 @@ export class LookaheadPipeline
 
                         if( anims.length === 0 && estBytes([ candidate ], allStyles ) < estBytes( deltas.map(( x ) => x[ 0 ]), allStyles ))
                         {
+                            const after: StagedTuple[] = [];
+
                             for( const item of cur )
                             {
-                                if( item[ 0 ].type !== T_PATCH && item[ 0 ].type !== T_ANIM ){ this.commitSettledItem( item ) }
+                                if( item[ 0 ].type !== T_PATCH && item[ 0 ].type !== T_ANIM )
+                                {
+                                    if( item[ 0 ].timestamp > tEnd ){ after.push( item ) }
+                                    else { this.commitSettledItem( item ) }
+                                }
                                 else if( item === lastDelta ){ this.commitSettledItem([ candidate ]) }
                             }
+
+                            for( const item of after ){ this.commitSettledItem( item ) }
 
                             return;
                         }

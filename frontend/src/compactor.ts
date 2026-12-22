@@ -316,13 +316,15 @@ export function createCompactorKernel( seed?: CompactorKernelSnapshot | null ): 
 
     function wrapAngleDelta( delta: number, inclusiveNeg180: boolean ): number
     {
-        let d = delta;
+        if( !isFin( delta )){ return 0 }
 
-        while( d > 180 ){ d -= 360 }
+        const rem = delta % 360;
 
-        while( inclusiveNeg180 ? d < -180 : d <= -180 ){ d += 360 }
+        if( rem > 180 ){ return rem - 360 }
 
-        return d;
+        if( inclusiveNeg180 ? rem < -180 : rem <= -180 ){ return rem + 360 }
+
+        return rem;
     }
 
     function scanTransformFns( raw: string | undefined, strict: boolean ): ParsedTransformFn[] | null

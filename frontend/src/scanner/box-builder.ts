@@ -542,7 +542,7 @@ function synthesizeHoverShorthands( computed: CSSStyleDeclaration, overrides: Re
 
 export function sampleElementHoverStyle( element: Element, context: IncrementalScanContext ): number
 {
-    if( !element.isConnected || !context.root.contains( element )){ return 0 }
+    if( !element.isConnected || !isInRootOrShadow( context.root, element )){ return 0 }
 
     const computed = readComputed( element );
 

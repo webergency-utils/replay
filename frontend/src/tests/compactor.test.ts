@@ -1805,4 +1805,21 @@ describe( 'Zero-Closure Motion Compactor Kernel & Inline Worker Bridge (U3)', ()
         expect([ 'gzip', 'identity' ]).toContain( resFallback.encoding );
         expect( resFallback.rawBytes ).toBe( 16 );
     });
+
+    it( 'handles extreme scientific-notation rotation angles without hanging wrapAngleDelta', () =>
+    {
+        // Arrange
+        const kernel = createCompactorKernel();
+
+        // Act
+        kernel.ingest([
+            { kind : 'sample', targetId : 99, timestamp : 0, transform : 'rotate(0deg)' },
+            { kind : 'sample', targetId : 99, timestamp : 100, transform : 'rotate(1e20deg)' },
+            { kind : 'sample', targetId : 99, timestamp : 200, transform : 'rotate(-1e20deg)' }
+        ], 200, 1 );
+        const settled = kernel.settleUpTo( 400 );
+
+        // Assert
+        expect( settled.events.length ).toBeGreaterThanOrEqual( 1 );
+    });
 });

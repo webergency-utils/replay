@@ -348,22 +348,31 @@ export function redactMetaValue( val: unknown, depth: number, seen: WeakSet<obje
 {
     if( typeof val === 'string' ){ return maskText( val ) }
 
-    if( depth <= 0 || !val || typeof val !== 'object' ){ return val }
+    if( !val || typeof val !== 'object' ){ return val }
+
+    if( depth <= 0 ){ return '[Truncated]' }
 
     if( seen.has( val )){ return '[Circular]' }
 
     seen.add( val );
 
-    if( Array.isArray( val )){ return val.map(( item ) => redactMetaValue( item, depth - 1, seen )) }
-
-    const out: Record<string, unknown> = {};
-
-    for( const k of objKeys( val as Record<string, unknown> ))
+    try
     {
-        out[ k ] = redactMetaValue(( val as Record<string, unknown> )[ k ], depth - 1, seen );
-    }
+        if( Array.isArray( val )){ return val.map(( item ) => redactMetaValue( item, depth - 1, seen )) }
 
-    return out;
+        const out: Record<string, unknown> = {};
+
+        for( const k of objKeys( val as Record<string, unknown> ))
+        {
+            out[ k ] = redactMetaValue(( val as Record<string, unknown> )[ k ], depth - 1, seen );
+        }
+
+        return out;
+    }
+    finally
+    {
+        seen.delete( val );
+    }
 }
 
 // Keep the error class and the frames (functions + file:line:col) for debugging; redact everything the message could have interpolated

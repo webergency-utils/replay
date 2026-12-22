@@ -244,9 +244,23 @@ function createRingBufferCore( rawWindowMs: number )
             latestSkipped  = cloned.skippedNodes;
         }
 
-        if( anchor === null && cloned.type === T_SNAP && cloned.timestamp <= ( events[ 0 ]?.timestamp ?? Infinity ))
+        if( anchor === null && cloned.type === T_SNAP )
         {
+            const hadEarlier = events.length > 0 && cloned.timestamp > events[ 0 ]!.timestamp;
             setAnchor( cloned );
+
+            if( hadEarlier )
+            {
+                const keep: ReplayEvent[] = [];
+
+                for( const ev of events )
+                {
+                    if( ev.timestamp >= cloned.timestamp ){ keep.push( ev ) }
+                    else { adjustQueued( ev, -1 ) }
+                }
+
+                events = keep;
+            }
 
             return;
         }

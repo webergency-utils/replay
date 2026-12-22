@@ -3214,5 +3214,46 @@ describe( 'codec module (v3 9-slot box tuple codec, loop/input tail metadata, se
             expect( legacyDecoded.styles[ 1 ]?.maskImage ).toBeUndefined();
             expect( legacyDecoded.styles[ 1 ]?.placeholderColor ).toBeUndefined();
         });
+
+        it( 'clears stale continuous dictionary/pending state and retires old session when switching to a ring-buffer frame', () =>
+        {
+            // Arrange
+            const ctx  = createReplayDecodeContext();
+            const dict = createSessionDictionaryState();
+            const f1   = encodeReplayFrame( createSampleDecodedFrame({
+                sessionId   : 'sess-cont-old',
+                mode        : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                frameNumber : 1,
+                rootStyle   : { color : 'rgb(10, 20, 30)' }
+            }), dict );
+            const f3 = encodeReplayFrame( createSampleDecodedFrame({
+                sessionId   : 'sess-cont-old',
+                mode        : REPLAY_CAPTURE_MODE.CONTINUOUS,
+                frameNumber : 3
+            }), dict );
+            const ringFrame = encodeReplayFrame( createSampleDecodedFrame({
+                sessionId   : 'sess-ring-new',
+                mode        : REPLAY_CAPTURE_MODE.RING_BUFFER,
+                frameNumber : 1
+            }) );
+
+            // Act
+            const first = ingestContiguousReplayFrame( f1, ctx );
+            const parked = ingestContiguousReplayFrame( f3, ctx );
+            const switched = ingestContiguousReplayFrame( ringFrame, ctx );
+            const staleAfterSwitch = ingestContiguousReplayFrame( f3, ctx );
+
+            // Assert
+            expect( first ).toHaveLength( 1 );
+            expect( parked ).toHaveLength( 0 );
+            expect( ctx.pendingFrames.size ).toBe( 0 );
+            expect( ctx.strings ).toEqual([]);
+            expect( ctx.styles ).toEqual({});
+            expect( ctx.rootStyle ).toBeUndefined();
+            expect( ctx.nextExpectedFrameNumber ).toBe( 1 );
+            expect( ctx.sessionId ).toBe( 'sess-ring-new' );
+            expect( switched ).toHaveLength( 1 );
+            expect( staleAfterSwitch ).toHaveLength( 0 );
+        });
     });
 });

@@ -27,6 +27,7 @@ import
     from '../constants';
 import { ReplayRecorder, readTransitionDelayMs } from '../recorder';
 import { resolveEffectiveStyleRecord } from '../scanner';
+import { redactMetaValue } from '../recorder/error-redactor';
 import { cloneReplayEvent, foldEventsToState } from '../state-folder';
 import { measureUtf8Bytes } from '../transport';
 import type
@@ -9834,6 +9835,24 @@ describe( 'ReplayRecorder orchestration (U6)', () =>
 
             recorder.stop();
             activeRecorder = null;
+        });
+
+        it( 'truncates objects deeper than redactMetaValue depth limit and preserves shared non-circular DAG references', () =>
+        {
+            // Arrange
+            const shared = { secret : '123-45-6789' };
+            const deep   = { a : { b : { c : { d : { ssn : '999-99-9999' } } } }, first : shared, second : shared };
+
+            // Act
+            const redacted = redactMetaValue( deep, 4, new WeakSet<object>()) as Record<string, unknown>;
+
+            // Assert
+            const lvl4 = (((( redacted.a as Record<string, unknown> ).b as Record<string, unknown> ).c as Record<string, unknown> ).d );
+            expect( lvl4 ).toBe( '[Truncated]' );
+            expect( JSON.stringify( redacted )).not.toContain( '999-99-9999' );
+            expect( JSON.stringify( redacted )).not.toContain( '123-45-6789' );
+            expect( redacted.first ).toEqual({ secret : '••••••••' });
+            expect( redacted.second ).toEqual({ secret : '••••••••' });
         });
     });
 });
