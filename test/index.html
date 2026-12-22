@@ -690,6 +690,11 @@
                 <input id="cfg-user-filter" class="bar-input" type="text" placeholder="(optional filter)" style="width: 135px;" />
             </label>
 
+            <label class="bar-field">
+                assetBaseUrl
+                <input id="cfg-asset-base-url" class="bar-input" type="text" placeholder="(optional origin)" style="width: 170px;" />
+            </label>
+
             <button id="btn-refresh-sessions" class="btn btn-primary" type="button">
                 ↻ Refresh Sessions
             </button>
@@ -786,13 +791,15 @@
     <script type="module">
         import {
             ReplayPlayer,
+            createReplayDecodeContext,
             decompressReplayFrame,
-            decodeReplayFrame
+            ingestContiguousReplayFrame
         } from '../frontend/dist/index.js';
 
         const cfgProjectKeyEl = document.getElementById('cfg-project-key');
         const cfgEndpointEl = document.getElementById('cfg-endpoint');
         const cfgUserFilterEl = document.getElementById('cfg-user-filter');
+        const cfgAssetBaseUrlEl = document.getElementById('cfg-asset-base-url');
         const btnRefresh = document.getElementById('btn-refresh-sessions');
 
         const sessionsCountEl = document.getElementById('sessions-count');
@@ -1410,42 +1417,44 @@
                 renderRequestsTable(allRequests, session.startedAt);
                 renderConsoleTable(allConsoleLogs, session.startedAt);
 
-                const binaryChunks = chunks
+                const chunkEntries = chunks
                     .filter((c) => typeof c.chunkGzBase64 === 'string' && c.chunkGzBase64.length > 0)
-                    .map((c) => base64ToUint8Array(c.chunkGzBase64));
+                    .map((c) => ({ chunk: c, bytes: base64ToUint8Array(c.chunkGzBase64) }));
+                const binaryChunks = chunkEntries.map((entry) => entry.bytes);
 
-                if (!binaryChunks.length) {
+                if (!chunkEntries.length) {
                     metaChunksPre.textContent = '0 binary chunks stored for this session.';
                     activeChunksLabelEl.textContent = '0 chunks';
                     setStageMessage('No chunks recorded for this session yet.');
                     return;
                 }
 
-                // Decode chunk summaries for inspection
+                // Decode chunk summaries for inspection using a shared decode context
                 let totalEvents = 0;
                 let totalGzBytes = 0;
                 let totalRawBytes = 0;
                 const frameSummaries = [];
+                const decodeCtx = createReplayDecodeContext();
 
-                for (let i = 0; i < binaryChunks.length; i++) {
-                    const gzBytes = binaryChunks[i];
+                for (let i = 0; i < chunkEntries.length; i++) {
+                    const { chunk, bytes: gzBytes } = chunkEntries[i];
                     totalGzBytes += gzBytes.byteLength;
-                    totalRawBytes += chunks[i]?.rawBytes ?? 0;
+                    totalRawBytes += chunk?.rawBytes ?? 0;
 
                     try {
                         const rawJson = await decompressReplayFrame(gzBytes);
-                        const decoded = decodeReplayFrame(rawJson);
+                        const decoded = ingestContiguousReplayFrame(decodeCtx, rawJson);
                         const evCount = Array.isArray(decoded.events) ? decoded.events.length : 0;
                         totalEvents += evCount;
                         frameSummaries.push({
-                            frameNumber: chunks[i]?.frameNumber ?? i + 1,
+                            frameNumber: chunk?.frameNumber ?? i + 1,
                             gzBytes: gzBytes.byteLength,
-                            rawBytes: chunks[i]?.rawBytes ?? rawJson.length,
+                            rawBytes: chunk?.rawBytes ?? rawJson.length,
                             events: evCount
                         });
                     } catch (decodeErr) {
                         frameSummaries.push({
-                            frameNumber: chunks[i]?.frameNumber ?? i + 1,
+                            frameNumber: chunk?.frameNumber ?? i + 1,
                             gzBytes: gzBytes.byteLength,
                             decodeNote: decodeErr instanceof Error ? decodeErr.message : String(decodeErr)
                         });
@@ -1453,24 +1462,26 @@
                 }
 
                 metaChunksPre.textContent = JSON.stringify({
-                    chunkCount: binaryChunks.length,
+                    chunkCount: chunkEntries.length,
                     totalEvents,
                     totalGzBytes,
                     totalRawBytes,
                     frames: frameSummaries
                 }, null, 2);
 
-                activeChunksLabelEl.textContent = `${binaryChunks.length} chunk(s) · ${totalEvents} events · ${(totalGzBytes / 1024).toFixed(1)} KB gz`;
+                activeChunksLabelEl.textContent = `${chunkEntries.length} chunk(s) · ${totalEvents} events · ${(totalGzBytes / 1024).toFixed(1)} KB gz`;
 
                 destroyActivePlayer();
                 playerStageEl.innerHTML = '';
 
+                const assetBaseUrl = cfgAssetBaseUrlEl?.value.trim() || undefined;
                 activePlayer = new ReplayPlayer(playerStageEl, binaryChunks, {
                     autoPlay: true,
                     controls: true,
                     scaleMode: 'fit',
                     sessionStartedAt: session.startedAt,
-                    userTimeZone: session.browser?.timezone
+                    userTimeZone: session.browser?.timezone,
+                    assetBaseUrl
                 });
 
                 await activePlayer.ready;

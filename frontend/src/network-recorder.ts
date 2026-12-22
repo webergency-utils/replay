@@ -39,7 +39,16 @@ const SENSITIVE_QUERY_KEYS = /* @__PURE__ */ new Set<string>([
     'apikey',
     'auth',
     'access_token',
-    'key'
+    'refresh_token',
+    'id_token',
+    'client_secret',
+    'key',
+    'sid',
+    'sessionid',
+    'session',
+    'jwt',
+    'bearer',
+    'code'
 ]);
 
 function getBaseHref(): string
@@ -66,7 +75,7 @@ function resolveUrlForMatch( rawUrl: string ): string
 
 export function sanitizeNetworkUrl( rawUrl: string ): string
 {
-    if( !rawUrl || !rawUrl.includes( '?' )){ return rawUrl }
+    if( !rawUrl || ( !rawUrl.includes( '?' ) && !rawUrl.includes( '@' ) && !rawUrl.includes( '#' ))){ return rawUrl }
 
     try
     {
@@ -75,12 +84,46 @@ export function sanitizeNetworkUrl( rawUrl: string ): string
         const parsed     = new URL( rawUrl, getBaseHref());
         let modified     = false;
 
+        if( parsed.username || parsed.password )
+        {
+            if( parsed.username ){ parsed.username = 'REDACTED' }
+
+            if( parsed.password ){ parsed.password = 'REDACTED' }
+
+            modified = true;
+        }
+
         for( const key of [ ...new Set( parsed.searchParams.keys()) ])
         {
             if( SENSITIVE_QUERY_KEYS.has( key.toLowerCase()))
             {
                 parsed.searchParams.set( key, REDACTED_VALUE );
                 modified = true;
+            }
+        }
+
+        if( parsed.hash && parsed.hash.includes( '=' ))
+        {
+            const rawHash    = parsed.hash.slice( 1 );
+            const qIdx       = rawHash.indexOf( '?' );
+            const prefix     = qIdx >= 0 ? rawHash.slice( 0, qIdx + 1 ) : '';
+            const paramStr   = qIdx >= 0 ? rawHash.slice( qIdx + 1 ) : rawHash;
+            const hashParams = new URLSearchParams( paramStr );
+            let hashModified = false;
+
+            for( const key of [ ...new Set( hashParams.keys()) ])
+            {
+                if( SENSITIVE_QUERY_KEYS.has( key.toLowerCase()))
+                {
+                    hashParams.set( key, REDACTED_VALUE );
+                    hashModified = true;
+                }
+            }
+
+            if( hashModified )
+            {
+                parsed.hash = `#${ prefix }${ hashParams.toString() }`;
+                modified    = true;
             }
         }
 
@@ -161,6 +204,7 @@ export class NetworkRecorder
     #now                 : () => number;
     #buffer              : RecordedNetworkRequest[] = [];
     #active              = false;
+    #sessionEpoch        = 0;
     #xhrMeta             = new WeakMap<XMLHttpRequest, XhrMeta>();
 
     #origFetch           : typeof fetch | null = null;
@@ -191,7 +235,8 @@ export class NetworkRecorder
     {
         if( this.#active ){ return }
 
-        this.#active = true;
+        this.#active       = true;
+        this.#sessionEpoch += 1;
         this.#patchFetch();
         this.#patchXhr();
     }
@@ -200,7 +245,8 @@ export class NetworkRecorder
     {
         if( !this.#active ){ return }
 
-        this.#active = false;
+        this.#active       = false;
+        this.#sessionEpoch += 1;
         this.#restoreFetch();
         this.#restoreXhr();
     }
@@ -266,11 +312,12 @@ export class NetworkRecorder
             const method       = extractFetchMethod( input, init );
             const sanitizedUrl = sanitizeNetworkUrl( rawUrl );
             const startTs      = self.#now();
+            const epoch        = self.#sessionEpoch;
 
             return origFetch.call( ctx, input, init ).then(
                 ( response ) =>
                 {
-                    if( self.#active )
+                    if( self.#active && self.#sessionEpoch === epoch )
                     {
                         self.#record({
                             ts         : startTs,
@@ -286,7 +333,7 @@ export class NetworkRecorder
                 },
                 ( err: unknown ) =>
                 {
-                    if( self.#active )
+                    if( self.#active && self.#sessionEpoch === epoch )
                     {
                         self.#record({
                             ts         : startTs,
@@ -367,6 +414,7 @@ export class NetworkRecorder
             {
                 const startTs      = self.#now();
                 const sanitizedUrl = sanitizeNetworkUrl( meta.url );
+                const epoch        = self.#sessionEpoch;
                 let settled        = false;
 
                 const cleanup = (): void =>
@@ -386,7 +434,7 @@ export class NetworkRecorder
                     settled = true;
                     cleanup();
 
-                    if( !self.#active ){ return }
+                    if( !self.#active || self.#sessionEpoch !== epoch ){ return }
 
                     const status = this.status || 0;
                     const isErr  = evType === 'timeout' || evType === 'abort' || evType === 'error';

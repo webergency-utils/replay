@@ -424,7 +424,7 @@ export function decodeReplayFrame(
     };
     const stagedRootStyle = frame.rs !== undefined ? unpackRootStyle( frame.rs ) : undefined;
 
-    const reqBoxStyles          = isContDelta && ( frame.m === 0 || frame.sb !== undefined || frame.sy === undefined );
+    const reqBoxStyles          = isContDelta;
     const events: ReplayEvent[] = [];
     const scrollAcc             = new Map<number, [ number, number ]>();
     const decodeBoxList         = ( raw: unknown ): VisualBox[] =>

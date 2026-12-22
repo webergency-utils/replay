@@ -771,7 +771,12 @@ export function collectFontFaceCss( opts: FontFaceSanitizeOptions = {}): string
         {
             if( rule.type === 5 )
             {
-                const css    = sanitizeFontFaceCss( rule.cssText, { baseHref : baseHref, sameOriginOnly : opts.sameOriginOnly ?? false, maxBytes : maxBytes - bytes });
+                const css    = sanitizeFontFaceCss( rule.cssText, {
+                    baseHref       : baseHref,
+                    sameOriginOnly : opts.sameOriginOnly ?? false,
+                    allowRelative  : opts.allowRelative,
+                    maxBytes       : maxBytes - bytes
+                });
                 const family = /font-family:([^;}]+)/.exec( css )?.[ 1 ];
 
                 if( !css || seen.has( css ) || ( active.size > 0 && family && !active.has( normalizeFontFamily( family )))){ continue }
@@ -785,7 +790,7 @@ export function collectFontFaceCss( opts: FontFaceSanitizeOptions = {}): string
                 const nested = ( rule as CSSImportRule ).styleSheet;
                 const media  = rule.type === 4 ? ( rule as CSSMediaRule ).media?.mediaText : '';
 
-                if( media && typeof window.matchMedia === 'function' && !window.matchMedia( media ).matches ){ continue }
+                if( media && typeof window !== 'undefined' && typeof window.matchMedia === 'function' && !window.matchMedia( media ).matches ){ continue }
 
                 if( nested?.cssRules ){ visit( nested.cssRules, nested.href ?? baseHref, depth + 1 ) }
                 else if(( rule as CSSGroupingRule ).cssRules ){ visit(( rule as CSSGroupingRule ).cssRules, baseHref, depth + 1 ) }

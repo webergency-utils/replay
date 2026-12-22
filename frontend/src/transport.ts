@@ -463,12 +463,27 @@ function runTrialShedding(
 
             for( const [ key, record ] of objEntries( working.styles ))
             {
+                const id = Number( key );
+
+                if( isFin( id ) && baseDict?.emittedStyleIds.has( id )){ continue }
+
+                let stripped = false;
+
                 if( record.bgImage?.includes( 'data:image/' ))
                 {
                     delete record.bgImage;
-                    const id = Number( key );
+                    stripped = true;
+                }
 
-                    if( isFin( id ) && !baseDict?.emittedStyleIds.has( id )){ strippedBgIds.add( id ) }
+                if( record.maskImage?.includes( 'data:image/' ))
+                {
+                    delete record.maskImage;
+                    stripped = true;
+                }
+
+                if( stripped )
+                {
+                    if( isFin( id )){ strippedBgIds.add( id ) }
 
                     mod = true;
                 }
@@ -1204,11 +1219,6 @@ function createTransportCore(
 
             if( !candidate || candidate.events.length === 0 ){ return null }
 
-            if( candidate.mode === 'ring-buffer' )
-            {
-                lastClipFlushAt = now();
-            }
-
             const shedWrap = tryInternal((): [ TrialShedTuple, string ] =>
             {
                 const res = runTrialShedding( candidate, unloadCapBytes, unloadPrerollMs, sessionDict );
@@ -1279,6 +1289,11 @@ function createTransportCore(
             const accepted = ( onFlush ? onFlushOk : true ) && ( endpoint ? networkOk : true );
 
             if( !accepted ){ return null }
+
+            if( candidate.mode === 'ring-buffer' )
+            {
+                lastClipFlushAt = now();
+            }
 
             hasDeferredFlaw = false;
 

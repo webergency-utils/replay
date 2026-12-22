@@ -179,7 +179,7 @@ export class TimelineController
             if( this.#pendingAsyncOps === 0 ){ this.#applyAppendedFrames( parsedFrames ) }
             else
             {
-                void this.#enqueueBinaryOperation( parsedFrames, this.#ingestEpoch, false, false, false ).catch(( err ) =>
+                void this.#enqueueBinaryOperation( parsedFrames, this.#ingestEpoch, false, false, false, true ).catch(( err ) =>
                 {
                     if( err !== this.#constructorError ){ throw err }
                 });
@@ -503,7 +503,7 @@ export class TimelineController
 
             if( this.#flawReel && this.#flawWindows.length > 0 )
             {
-                const rawNext = prevTime + delta;
+                const rawNext = fwd ? max( prevTime, prevTime + delta ) : min( prevTime, prevTime + delta );
                 const currWin = this.#findContainingFlawWindow( prevTime );
 
                 if( !currWin )
@@ -786,7 +786,7 @@ export class TimelineController
         const sorted     = sortReplayFrameBatch( frames );
         const firstFrame = sorted[ 0 ];
 
-        if( firstFrame && firstFrame.fn !== undefined && firstFrame.fn > 1 && firstFrame.sb === undefined )
+        if( firstFrame && firstFrame.m !== 1 && firstFrame.fn !== undefined && firstFrame.fn > 1 && firstFrame.sb === undefined )
         {
             this.#decodeContext.nextExpectedFrameNumber = firstFrame.fn;
         }
@@ -831,7 +831,8 @@ export class TimelineController
         epoch: number,
         isReset: boolean,
         autoPlayAfterLoad: boolean,
-        initLoad: boolean
+        initLoad: boolean,
+        alreadyParsed = false
     ): Promise<void>
     {
         this.#pendingAsyncOps += 1;
@@ -848,9 +849,13 @@ export class TimelineController
                     if( this.#destroyed || epoch !== this.#ingestEpoch ){ return }
 
                     frames.push(
-                        isBinaryReplayInput( item )
-                            ? await decompressReplayFrame( item )
-                            : parseReplayRecordingInput( item )
+                        alreadyParsed
+                            ? ( item as ReplayRecording )
+                            : (
+                                isBinaryReplayInput( item )
+                                    ? await decompressReplayFrame( item )
+                                    : parseReplayRecordingInput( item )
+                            )
                     );
                 }
 

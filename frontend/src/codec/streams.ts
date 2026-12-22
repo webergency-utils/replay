@@ -122,14 +122,32 @@ export async function compressReplayFrame(
         : UTF8_ENCODER.encode( typeof input === 'string' ? input : JSON.stringify( input ));
     const transform = openGzipStream( globalThis.CompressionStream, 'CompressionStream' );
     const writer    = transform.writable.getWriter();
-    const reader    = transform.readable.getReader();
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 
-    const [ , out ] = await Promise.all([
-        writer.write( raw ).then(() => writer.close()),
-        drainReader( reader )
-    ]);
+    try
+    {
+        reader = transform.readable.getReader();
 
-    return out;
+        const [ , out ] = await Promise.all([
+            writer.write( raw ).then(() => writer.close()),
+            drainReader( reader )
+        ]);
+
+        return out;
+    }
+    catch( err )
+    {
+        writer.abort( err ).catch( noop );
+        reader?.cancel( err ).catch( noop );
+
+        throw err;
+    }
+    finally
+    {
+        releaseLockSafe( writer );
+
+        if( reader ){ releaseLockSafe( reader ) }
+    }
 }
 
 async function decompressGzipSource(
