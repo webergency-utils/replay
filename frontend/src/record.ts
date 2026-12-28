@@ -108,6 +108,7 @@ type PersistedSessionState
             lastUrl         : string
             userId          : string | null
             metadata        : { [ key: string ] : unknown }
+            handoffAt     ? : number
         };
 
 type PendingChunkCapture
@@ -119,6 +120,7 @@ type PendingChunkCapture
 
 const DEFAULT_CHUNK_INTERVAL_MS  = 5000;
 const DEFAULT_SESSION_TIMEOUT_MS = 30 * 60 * 1000;
+const HANDOFF_TTL_MS             = 60000;
 const SAVE_DEBOUNCE_MS           = 500;
 const MAX_KEEPALIVE_BYTES        = 65536;
 const MAX_END_URL_CHARS          = 2048;
@@ -341,10 +343,15 @@ function readPersisted( projectKey: string, tabId: string ): PersistedSessionSta
         const raw = typeof window !== 'undefined' ? window.sessionStorage?.getItem( SESSION_STORAGE_PREFIX + projectKey ) : null;
         const p   = raw ? JSON.parse( raw ) as { [ k: string ] : unknown } : null;
 
+        if( !p || typeof p !== 'object' || isArr( p )){ return null }
+
+        const sameTab   = p.tabId === tabId;
+        const ageMs     = isNum( p.handoffAt ) && p.handoffAt > 0 ? Date.now() - p.handoffAt : Infinity;
+        const handedOff = ageMs >= -5000 && ageMs <= HANDOFF_TTL_MS;
+
         if(
-            !p || typeof p !== 'object' || isArr( p )
-            || typeof p.sessionId !== 'string' || !p.sessionId
-            || p.tabId !== tabId
+            typeof p.sessionId !== 'string' || !p.sessionId
+            || ( !sameTab && !handedOff )
             || !isNum( p.startedAt ) || !isNum( p.lastActivityAt ) || !isNum( p.lastFrameNumber ) || p.lastFrameNumber < 0
             || typeof p.lastUrl !== 'string'
         )
@@ -434,8 +441,10 @@ export class Record
     #pendLogs    : RecordedConsoleEntry[] = [];
     #identDirty  = false;
     #inFlight    = new Set<Promise<void>>();
-    #saveTimer   : ReturnType<typeof setTimeout> | null = null;
-    #savedFn     : number | undefined = undefined;
+    #saveTimer    : ReturnType<typeof setTimeout> | null = null;
+    #handoffAt    = 0;
+    #handoffTimer : ReturnType<typeof setTimeout> | null = null;
+    #savedFn      : number | undefined = undefined;
     #cancelBoot  : (() => void ) | null = null;
     #offs        : Array<() => void> = [];
     #unloadOffs  : Array<() => void> = [];
@@ -496,6 +505,8 @@ export class Record
         this.#recSid     = null;
         this.#unloaded   = false;
         this.#pageHidden = false;
+        this.#handoffAt  = 0;
+        this.#clearHandoffTimer();
         this.#recFirst   = false;
         this.#uChunks    = [];
         this.#sChunks    = [];
@@ -546,6 +557,7 @@ export class Record
             if( this.#uid === null && stored.userId !== null ){ this.#uid = stored.userId }
 
             this.#meta = { ...stored.metadata, ...this.#meta };
+            storeOp( projectKey, stored );
         }
         else
         {
@@ -589,6 +601,8 @@ export class Record
         this.#ended      = false;
         this.#unloaded   = false;
         this.#pageHidden = false;
+        this.#handoffAt  = 0;
+        this.#clearHandoffTimer();
         this.#recSid     = null;
         this.#recFirst   = this.#cfg.startStrategy === 'immediate';
         this.#uChunks    = [];
@@ -919,8 +933,19 @@ export class Record
         catch {}
     }
 
+    #clearHandoffTimer(): void
+    {
+        if( this.#handoffTimer !== null )
+        {
+            clearTimeout( this.#handoffTimer );
+            this.#handoffTimer = null;
+        }
+    }
+
     #clearSaveTimer(): void
     {
+        this.#clearHandoffTimer();
+
         if( this.#saveTimer !== null )
         {
             clearTimeout( this.#saveTimer );
@@ -940,7 +965,8 @@ export class Record
             lastFrameNumber : this.#savedFn ?? ( this.#off + this.#seq ),
             lastUrl         : this.#url || readUrl(),
             userId          : this.#uid,
-            metadata        : { ...this.#meta }
+            metadata        : { ...this.#meta },
+            ...( this.#handoffAt > 0 ? { handoffAt : this.#handoffAt } : {})
         });
     }
 
@@ -1146,6 +1172,8 @@ export class Record
         if( reason === 'pagehide' )
         {
             this.#pageHidden = true;
+            this.#handoffAt  = Date.now();
+            this.#clearHandoffTimer();
             this.#cancelPendingBoot();
         }
 
@@ -1342,6 +1370,24 @@ export class Record
 
         if( typeof window !== 'undefined' )
         {
+            addUnload( window, 'beforeunload', () =>
+            {
+                if( !this.#on || !this.#cfg ){ return }
+
+                this.#handoffAt = Date.now();
+                this.#save( undefined, true );
+                this.#clearHandoffTimer();
+                this.#handoffTimer = setTimeout(() =>
+                {
+                    this.#handoffTimer = null;
+
+                    if( !this.#pageHidden && this.#handoffAt > 0 )
+                    {
+                        this.#handoffAt = 0;
+                        this.#save( undefined, true );
+                    }
+                }, 1500 );
+            });
             addUnload( window, 'pagehide', () => this.#unload( 'pagehide' ));
             addUnload( window, 'pageshow', ( ev: Event ) =>
             {
@@ -1349,6 +1395,10 @@ export class Record
                 {
                     this.#unloaded   = false;
                     this.#pageHidden = false;
+                    this.#handoffAt  = 0;
+                    this.#clearHandoffTimer();
+
+                    if( this.#on && this.#cfg ){ this.#save( undefined, true ) }
 
                     if( this.#on && this.#cfg && !this.#recStarted ){ this.#scheduleBoot() }
                 }
@@ -1367,6 +1417,10 @@ export class Record
                 {
                     this.#unloaded   = false;
                     this.#pageHidden = false;
+                    this.#handoffAt  = 0;
+                    this.#clearHandoffTimer();
+
+                    if( this.#on && this.#cfg ){ this.#save( undefined, true ) }
 
                     if( this.#on && this.#cfg && !this.#recStarted ){ this.#scheduleBoot() }
                 }
@@ -1376,6 +1430,8 @@ export class Record
 
     #unbind(): void
     {
+        this.#clearHandoffTimer();
+
         for( const fn of this.#offs.splice( 0 )){ fn() }
 
         for( const fn of this.#unloadOffs.splice( 0 )){ fn() }

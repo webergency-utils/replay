@@ -1443,13 +1443,27 @@
 
                     try {
                         const rawJson = await decompressReplayFrame(gzBytes);
-                        const decoded = ingestContiguousReplayFrame(decodeCtx, rawJson);
-                        const evCount = Array.isArray(decoded.events) ? decoded.events.length : 0;
+
+                        if (
+                            i === 0
+                            && rawJson
+                            && rawJson.m !== 1
+                            && typeof rawJson.fn === 'number'
+                            && rawJson.fn > 1
+                            && rawJson.sb === undefined
+                        ) {
+                            decodeCtx.nextExpectedFrameNumber = rawJson.fn;
+                        }
+
+                        const drained = ingestContiguousReplayFrame(rawJson, decodeCtx);
+                        const evCount = Array.isArray(drained)
+                            ? drained.reduce((sum, f) => sum + (Array.isArray(f.events) ? f.events.length : 0), 0)
+                            : 0;
                         totalEvents += evCount;
                         frameSummaries.push({
                             frameNumber: chunk?.frameNumber ?? i + 1,
                             gzBytes: gzBytes.byteLength,
-                            rawBytes: chunk?.rawBytes ?? rawJson.length,
+                            rawBytes: chunk?.rawBytes ?? 0,
                             events: evCount
                         });
                     } catch (decodeErr) {

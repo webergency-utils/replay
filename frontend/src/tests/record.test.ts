@@ -1850,6 +1850,127 @@ describe( 'Record facade SDK', () =>
             fetchCap.restore();
         }
     });
+
+    it( 'preserves session continuity across same-tab full-load navigation when window.name is cleared after beforeunload/pagehide, consumes handoffAt, and keeps concurrent tabs isolated', async () =>
+    {
+        vi.useFakeTimers();
+        const beaconCap  = installBeaconCapture();
+        const fetchCap   = installFetchCapture();
+        const page1      = new ReplayRecord();
+        const page2      = new ReplayRecord();
+        const otherTab   = new ReplayRecord();
+        const cancelTab  = new ReplayRecord();
+        const storageKey = '__webergency_replay_session__:pk_handoff';
+        const el         = document.createElement( 'div' );
+        el.id            = 'handoff-el';
+        el.textContent   = 'Page 1';
+        document.body.appendChild( el );
+
+        try
+        {
+            // 1. Page 1 records, user clicks <a href="/stay-compliant"> firing beforeunload + pagehide
+            window.name = 'tab-one-orig';
+            page1.init({
+                projectKey    : 'pk_handoff',
+                endPoint      : 'https://api.example.com/api/replay',
+                startStrategy : 'immediate'
+            });
+            page1.start();
+            const sid1 = page1.getSessionID();
+
+            el.textContent = 'Navigating';
+            window.dispatchEvent( new Event( 'beforeunload' ));
+            window.dispatchEvent( new Event( 'pagehide' ));
+
+            const rawAfterUnload = JSON.parse( window.sessionStorage.getItem( storageKey )!) as Record<string, unknown>;
+            expect( typeof rawAfterUnload.handoffAt ).toBe( 'number' );
+            const p1EndBody = JSON.parse( beaconCap.calls[ beaconCap.calls.length - 1 ]!.bodyText ) as Record<string, unknown>;
+            const p1LastFn  = typeof p1EndBody.frameNumber === 'number' ? p1EndBody.frameNumber : 0;
+
+            // 2. Browser navigates to /stay-compliant and wipes window.name while keeping sessionStorage
+            const callsBeforePage2 = fetchCap.calls.length;
+            window.name            = '';
+            page2.init({
+                projectKey    : 'pk_handoff',
+                endPoint      : 'https://api.example.com/api/replay',
+                startStrategy : 'immediate'
+            });
+            page2.start();
+
+            expect( page2.getSessionID()).toBe( sid1 );
+
+            // handoffAt must be consumed immediately so a later cloned tab cannot reuse it
+            const rawAfterPage2 = JSON.parse( window.sessionStorage.getItem( storageKey )!) as Record<string, unknown>;
+            expect( rawAfterPage2.handoffAt ).toBeUndefined();
+
+            const page2Calls = fetchCap.calls.slice( callsBeforePage2 );
+            expect( page2Calls.some(( c ) => c.url.endsWith( '/session/start' ))).toBe( false );
+            expect( page2Calls.some(( c ) => c.url.endsWith( '/session/page' ))).toBe( true );
+
+            el.textContent = 'Page 2';
+            window.dispatchEvent( new Event( 'pagehide' ));
+            const p2EndBody = JSON.parse( beaconCap.calls[ beaconCap.calls.length - 1 ]!.bodyText ) as Record<string, unknown>;
+
+            if( typeof p2EndBody.frameNumber === 'number' )
+            {
+                expect( p2EndBody.frameNumber ).toBeGreaterThan( p1LastFn );
+            }
+
+            // Simulate page 2 staying alive (BFCache restore) to clear handoffAt for concurrent tab check
+            const pageshowEv = new Event( 'pageshow' );
+            Object.defineProperty( pageshowEv, 'persisted', { value : true });
+            window.dispatchEvent( pageshowEv );
+
+            // 3. Concurrent tab with cloned sessionStorage and empty window.name must stay isolated
+            const page2WindowName = window.name;
+            window.name           = '';
+            otherTab.init({
+                projectKey    : 'pk_handoff',
+                endPoint      : 'https://api.example.com/api/replay',
+                startStrategy : 'immediate'
+            });
+            otherTab.start();
+            expect( otherTab.getSessionID()).not.toBe( sid1 );
+            await otherTab.stop();
+
+            // 4. beforeunload without pagehide (e.g. <a download>) clears handoffAt after 1500ms
+            window.name = page2WindowName;
+            page2.init({
+                projectKey    : 'pk_handoff',
+                endPoint      : 'https://api.example.com/api/replay',
+                startStrategy : 'immediate'
+            });
+            page2.start();
+            const activeSid = page2.getSessionID();
+            window.dispatchEvent( new Event( 'beforeunload' ));
+            const duringBeforeUnload = JSON.parse( window.sessionStorage.getItem( storageKey )!) as Record<string, unknown>;
+            expect( typeof duringBeforeUnload.handoffAt ).toBe( 'number' );
+
+            vi.advanceTimersByTime( 1500 );
+            const afterExpiry = JSON.parse( window.sessionStorage.getItem( storageKey )!) as Record<string, unknown>;
+            expect( afterExpiry.handoffAt ).toBeUndefined();
+
+            window.name = '';
+            cancelTab.init({
+                projectKey    : 'pk_handoff',
+                endPoint      : 'https://api.example.com/api/replay',
+                startStrategy : 'immediate'
+            });
+            cancelTab.start();
+            expect( cancelTab.getSessionID()).not.toBe( activeSid );
+        }
+        finally
+        {
+            await page1.stop();
+            await page2.stop();
+            await otherTab.stop();
+            await cancelTab.stop();
+            window.name = '';
+            beaconCap.restore();
+            fetchCap.restore();
+            el.remove();
+        }
+    });
 });
 
 describe( 'ConsoleRecorder', () =>

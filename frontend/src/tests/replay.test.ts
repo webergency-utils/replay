@@ -74,9 +74,9 @@ const V1_RECORDER_ONLY_MIN_GZ  = 47871;
 const MAX_RECORDER_ONLY_MIN_GZ_GROWTH = 42 * 1024; // + Phase R1, R2 & R3 modular recorder split + H/M/L fixes
 const MAX_V3_ESM_MIN_BYTES            = V1_DIST_ESM_MIN_BYTES + 122000; // + Record facade SDK, Phase R1, R2 & R3 modular split + H1-H6 & M1-M15 fixes
 const MAX_V3_GLOBAL_MIN_BYTES         = V1_DIST_GLOBAL_MIN_BYTES + 122000; // + Record facade SDK, Phase R1, R2 & R3 modular split + H1-H6 & M1-M15 fixes
-const MAX_V3_ESM_MIN_GZ_BYTES         = 124800; // + Record facade SDK, Phase R1, R2 & R3 modular split + H1-H6 & M1-M15 fixes
-const MAX_V3_GLOBAL_MIN_GZ_BYTES      = 125300; // + Record facade SDK, Phase R1, R2 & R3 modular split + H1-H6 & M1-M15 fixes
-const V2_INSPECTABLE_ESM_MIN_GZ_CAP   = 124800; // updated for Phase R1, R2 & R3 modular split + H1-H6 & M1-M15 fixes
+const MAX_V3_ESM_MIN_GZ_BYTES         = 125000; // + Record facade SDK, Phase R1, R2 & R3 modular split + H1-H6, M1-M15 & handoff fixes
+const MAX_V3_GLOBAL_MIN_GZ_BYTES      = 125500; // + Record facade SDK, Phase R1, R2 & R3 modular split + H1-H6, M1-M15 & handoff fixes
+const V2_INSPECTABLE_ESM_MIN_GZ_CAP   = 125000; // updated for Phase R1, R2 & R3 modular split + H1-H6, M1-M15 & handoff fixes
 
 function assertNoPassiveBoxIdentity( box: VisualBox ): void
 {
