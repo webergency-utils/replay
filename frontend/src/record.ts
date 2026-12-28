@@ -336,7 +336,37 @@ function getOrCreateTabId(): string
     }
 }
 
-function readPersisted( projectKey: string, tabId: string ): PersistedSessionState | null
+function isDocPrerendering(): boolean
+{
+    return typeof document !== 'undefined'
+        && Boolean(( document as Document & { prerendering? : boolean }).prerendering );
+}
+
+function peekPersistedSessionId( projectKey: string, timeoutMs: number ): string | null
+{
+    try
+    {
+        const raw = typeof window !== 'undefined' ? window.sessionStorage?.getItem( SESSION_STORAGE_PREFIX + projectKey ) : null;
+        const p   = raw ? JSON.parse( raw ) as { [ k: string ] : unknown } : null;
+
+        if(
+            !p || typeof p !== 'object' || isArr( p )
+            || typeof p.sessionId !== 'string' || !p.sessionId
+            || !isNum( p.lastActivityAt ) || ( Date.now() - p.lastActivityAt ) > timeoutMs
+        )
+        {
+            return null;
+        }
+
+        return p.sessionId;
+    }
+    catch
+    {
+        return null;
+    }
+}
+
+function readPersisted( projectKey: string, tabId: string, allowPrerender = false ): PersistedSessionState | null
 {
     try
     {
@@ -351,7 +381,7 @@ function readPersisted( projectKey: string, tabId: string ): PersistedSessionSta
 
         if(
             typeof p.sessionId !== 'string' || !p.sessionId
-            || ( !sameTab && !handedOff )
+            || ( !sameTab && !handedOff && !allowPrerender )
             || !isNum( p.startedAt ) || !isNum( p.lastActivityAt ) || !isNum( p.lastFrameNumber ) || p.lastFrameNumber < 0
             || typeof p.lastUrl !== 'string'
         )
@@ -444,9 +474,12 @@ export class Record
     #saveTimer    : ReturnType<typeof setTimeout> | null = null;
     #handoffAt    = 0;
     #handoffTimer : ReturnType<typeof setTimeout> | null = null;
-    #savedFn      : number | undefined = undefined;
-    #cancelBoot  : (() => void ) | null = null;
-    #offs        : Array<() => void> = [];
+    #savedFn              : number | undefined = undefined;
+    #cancelBoot           : (() => void ) | null = null;
+    #prerenderDeferred    = false;
+    #prerenderStartQueued = false;
+    #cancelPrerender      : (() => void ) | null = null;
+    #offs                 : Array<() => void> = [];
     #unloadOffs  : Array<() => void> = [];
     #recFirst    = false;
 
@@ -466,7 +499,10 @@ export class Record
         const wasOn   = this.#on;
 
         this.#cancelPendingBoot();
+        this.#cancelPendingPrerender();
         this.#clearSaveTimer();
+        this.#prerenderDeferred    = false;
+        this.#prerenderStartQueued = false;
 
         if( this.#on )
         {
@@ -544,30 +580,19 @@ export class Record
             onError          : config.onError
         };
 
-        this.#tabId  = persistSession ? getOrCreateTabId() : '';
-        const stored = persistSession ? readPersisted( projectKey, this.#tabId ) : null;
-
-        if( stored && ( Date.now() - stored.lastActivityAt ) <= sessionTimeoutMs )
+        if( isDocPrerendering())
         {
-            this.#sid  = stored.sessionId;
-            this.#t0   = stored.startedAt;
-            this.#off  = stored.lastFrameNumber;
-            this.#from = stored.lastUrl;
-
-            if( this.#uid === null && stored.userId !== null ){ this.#uid = stored.userId }
-
-            this.#meta = { ...stored.metadata, ...this.#meta };
-            storeOp( projectKey, stored );
+            this.#prerenderDeferred = true;
+            this.#t0                = 0;
+            this.#off               = 0;
+            this.#from              = null;
+            this.#seq               = 0;
+            this.#armPrerenderListener();
         }
         else
         {
-            this.#t0   = 0;
-            this.#off  = 0;
-            this.#from = null;
+            this.#restorePersistedSession( false );
         }
-
-        this.getSessionID();
-        this.#seq = 0;
 
         this.#rec = new ReplayRecorder({
             mode             : this.#cfg.mode,
@@ -593,6 +618,23 @@ export class Record
         if( !this.#cfg || !this.#rec ){ throw new Error( 'Record.init must be called before Record.start' ) }
 
         if( this.#on || this.#stopping ){ return }
+
+        if( isDocPrerendering())
+        {
+            this.#prerenderDeferred    = true;
+            this.#prerenderStartQueued = true;
+            this.#armPrerenderListener();
+
+            return;
+        }
+
+        if( this.#prerenderDeferred )
+        {
+            this.#cancelPendingPrerender();
+            this.#prerenderDeferred    = false;
+            this.#prerenderStartQueued = false;
+            this.#restorePersistedSession( true );
+        }
 
         const now        = Date.now();
         this.#on         = true;
@@ -725,6 +767,13 @@ export class Record
 
     getSessionID(): string
     {
+        if( !this.#sid && this.#prerenderDeferred && this.#cfg?.persistSession )
+        {
+            const peeked = peekPersistedSessionId( this.#cfg.projectKey, this.#cfg.sessionTimeoutMs );
+
+            if( peeked ){ return peeked }
+        }
+
         if( !this.#sid ){ this.#sid = generateSessionId() }
 
         return this.#sid;
@@ -733,6 +782,13 @@ export class Record
     async stop(): Promise<void>
     {
         if( this.#stopPromise ){ return this.#stopPromise }
+
+        if( this.#prerenderDeferred || this.#prerenderStartQueued )
+        {
+            this.#cancelPendingPrerender();
+            this.#prerenderDeferred    = false;
+            this.#prerenderStartQueued = false;
+        }
 
         if( !this.#on || !this.#cfg || !this.#rec ){ return }
 
@@ -751,7 +807,10 @@ export class Record
         this.#sChunks  = [];
 
         this.#cancelPendingBoot();
+        this.#cancelPendingPrerender();
         this.#clearSaveTimer();
+        this.#prerenderDeferred    = false;
+        this.#prerenderStartQueued = false;
         storeOp( cfg.projectKey );
         this.#unbind();
 
@@ -894,6 +953,68 @@ export class Record
             this.#cancelBoot();
             this.#cancelBoot = null;
         }
+    }
+
+    #cancelPendingPrerender(): void
+    {
+        if( this.#cancelPrerender )
+        {
+            this.#cancelPrerender();
+            this.#cancelPrerender = null;
+        }
+    }
+
+    #restorePersistedSession( allowPrerender: boolean ): void
+    {
+        if( !this.#cfg ){ return }
+
+        const { projectKey, persistSession, sessionTimeoutMs } = this.#cfg;
+        this.#tabId  = persistSession ? getOrCreateTabId() : '';
+        const stored = persistSession ? readPersisted( projectKey, this.#tabId, allowPrerender ) : null;
+
+        if( stored && ( Date.now() - stored.lastActivityAt ) <= sessionTimeoutMs )
+        {
+            this.#sid  = stored.sessionId;
+            this.#t0   = stored.startedAt;
+            this.#off  = stored.lastFrameNumber;
+            this.#from = stored.lastUrl;
+
+            if( this.#uid === null && stored.userId !== null ){ this.#uid = stored.userId }
+
+            this.#meta = { ...stored.metadata, ...this.#meta };
+            storeOp( projectKey, stored );
+        }
+        else
+        {
+            this.#t0   = 0;
+            this.#off  = 0;
+            this.#from = null;
+        }
+
+        this.getSessionID();
+        this.#seq = 0;
+    }
+
+    #armPrerenderListener(): void
+    {
+        if( this.#cancelPrerender || typeof document === 'undefined' ){ return }
+
+        const onActivated = (): void =>
+        {
+            this.#cancelPendingPrerender();
+
+            if( !this.#prerenderDeferred || !this.#cfg || this.#stopping ){ return }
+
+            const shouldStart          = this.#prerenderStartQueued;
+            this.#prerenderDeferred    = false;
+            this.#prerenderStartQueued = false;
+            this.#restorePersistedSession( true );
+
+            if( shouldStart ){ this.start() }
+        };
+
+        document.addEventListener( 'prerenderingchange', onActivated );
+        this.#cancelPrerender = (): void => document.removeEventListener( 'prerenderingchange', onActivated );
     }
 
     #endBody(

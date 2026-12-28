@@ -1971,6 +1971,111 @@ describe( 'Record facade SDK', () =>
             el.remove();
         }
     });
+
+    it( 'defers recording and session creation during Chrome Speculation Rules prerendering (hover) and continues the active session on prerenderingchange', async () =>
+    {
+        vi.useFakeTimers();
+        const beaconCap    = installBeaconCapture();
+        const fetchCap     = installFetchCapture();
+        const page1        = new ReplayRecord();
+        const hoverRec     = new ReplayRecord();
+        const prerenderRec = new ReplayRecord();
+        const el           = document.createElement( 'div' );
+        el.id              = 'prerender-el';
+        el.textContent     = 'Home';
+        document.body.appendChild( el );
+
+        const setPrerendering = ( value: boolean ): void =>
+        {
+            Object.defineProperty( document, 'prerendering', { value : value, configurable : true });
+        };
+
+        try
+        {
+            // 1. Page 1 records normally
+            window.name = 'tab-main';
+            page1.init({
+                projectKey    : 'pk_prerender',
+                endPoint      : 'https://api.example.com/api/replay',
+                startStrategy : 'immediate'
+            });
+            page1.start();
+            const sid1 = page1.getSessionID();
+
+            const fetchCountBeforeHover  = fetchCap.calls.length;
+            const beaconCountBeforeHover = beaconCap.calls.length;
+
+            // 2. Unclicked hover prerender: document.prerendering === true, window.name === ''
+            const page1WindowName = window.name;
+            window.name           = '';
+            setPrerendering( true );
+
+            hoverRec.init({
+                projectKey    : 'pk_prerender',
+                endPoint      : 'https://api.example.com/api/replay',
+                startStrategy : 'immediate',
+                autoStart     : true
+            });
+
+            expect( hoverRec.getSessionID()).toBe( sid1 );
+            expect( fetchCap.calls.length ).toBe( fetchCountBeforeHover );
+            expect( beaconCap.calls.length ).toBe( beaconCountBeforeHover );
+
+            await hoverRec.stop();
+            expect( fetchCap.calls.length ).toBe( fetchCountBeforeHover );
+            expect( beaconCap.calls.length ).toBe( beaconCountBeforeHover );
+
+            // 3. Hovered link that IS subsequently clicked: prerender starts paused, Page 1 unloads, then prerenderingchange activates
+            prerenderRec.init({
+                projectKey    : 'pk_prerender',
+                endPoint      : 'https://api.example.com/api/replay',
+                startStrategy : 'immediate'
+            });
+            prerenderRec.start();
+
+            expect( prerenderRec.getSessionID()).toBe( sid1 );
+            expect( fetchCap.calls.length ).toBe( fetchCountBeforeHover );
+            expect( beaconCap.calls.length ).toBe( beaconCountBeforeHover );
+
+            // Page 1 unloads as user clicks the hovered link
+            window.name    = page1WindowName;
+            el.textContent = 'Leaving';
+            window.dispatchEvent( new Event( 'beforeunload' ));
+            window.dispatchEvent( new Event( 'pagehide' ));
+            const p1EndBody = JSON.parse( beaconCap.calls[ beaconCap.calls.length - 1 ]!.bodyText ) as Record<string, unknown>;
+            const p1LastFn  = typeof p1EndBody.frameNumber === 'number' ? p1EndBody.frameNumber : 0;
+
+            const fetchCountBeforeActivate = fetchCap.calls.length;
+            window.name                    = '';
+            setPrerendering( false );
+            document.dispatchEvent( new Event( 'prerenderingchange' ));
+
+            expect( prerenderRec.getSessionID()).toBe( sid1 );
+            const activationCalls = fetchCap.calls.slice( fetchCountBeforeActivate );
+            expect( activationCalls.some(( c ) => c.url.endsWith( '/session/start' ))).toBe( false );
+            expect( activationCalls.some(( c ) => c.url.endsWith( '/session/page' ))).toBe( true );
+
+            el.textContent = 'Detail page activated';
+            window.dispatchEvent( new Event( 'pagehide' ));
+            const p2EndBody = JSON.parse( beaconCap.calls[ beaconCap.calls.length - 1 ]!.bodyText ) as Record<string, unknown>;
+
+            if( typeof p2EndBody.frameNumber === 'number' )
+            {
+                expect( p2EndBody.frameNumber ).toBeGreaterThan( p1LastFn );
+            }
+        }
+        finally
+        {
+            delete ( document as Document & { prerendering? : boolean }).prerendering;
+            await page1.stop();
+            await hoverRec.stop();
+            await prerenderRec.stop();
+            window.name = '';
+            beaconCap.restore();
+            fetchCap.restore();
+            el.remove();
+        }
+    });
 });
 
 describe( 'ConsoleRecorder', () =>
