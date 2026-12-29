@@ -278,44 +278,43 @@ export class SessionModel extends AbstractModel<ReplaySessionDBE, ReplaySessionD
     {
         const now = Math.max( input.startedAt, Date.now());
 
+        const pickStr = ( field: string, fallback: string ) =>
+            ({ $cond : [ { $eq : [ { $ifNull : [ `$${ field }`, '' ] }, '' ] }, fallback, `$${ field }` ] });
+
         await this.collection.updateOne(
             { projectKey : input.projectKey, sessionId : input.sessionId },
-            {
-                $min :
+            [
                 {
-                    startedAt : input.startedAt
-                },
-                $max :
-                {
-                    lastSeenAt   : now,
-                    lastSeenDate : new Date( now )
-                },
-                $setOnInsert :
-                {
-                    _id               : await this.id(),
-                    projectKey        : input.projectKey,
-                    sessionId         : input.sessionId,
-                    userId            : input.userId,
-                    metadata          : input.metadata,
-                    url               : input.url,
-                    referrer          : input.referrer,
-                    title             : input.title,
-                    browser           : input.browser,
-                    device            : input.device,
-                    screen            : input.screen,
-                    viewport          : input.viewport,
-                    pages             : [],
-                    endedAt           : null,
-                    endReason         : null,
-                    durationMs        : 0,
-                    chunkCount        : 0,
-                    requestCount      : 0,
-                    consoleLogCount   : 0,
-                    consoleErrorCount : 0,
-                    errorCount        : 0,
-                    flawCount         : 0
+                    $set :
+                    {
+                        _id               : { $ifNull : [ '$_id', await this.id() ] },
+                        projectKey        : input.projectKey,
+                        sessionId         : input.sessionId,
+                        userId            : { $ifNull : [ '$userId', input.userId ] },
+                        metadata          : { $ifNull : [ '$metadata', input.metadata ] },
+                        url               : pickStr( 'url', input.url ),
+                        referrer          : pickStr( 'referrer', input.referrer ),
+                        title             : pickStr( 'title', input.title ),
+                        browser           : { $ifNull : [ '$browser', input.browser ] },
+                        device            : { $ifNull : [ '$device', input.device ] },
+                        screen            : { $ifNull : [ '$screen', input.screen ] },
+                        viewport          : { $ifNull : [ '$viewport', input.viewport ] },
+                        pages             : { $ifNull : [ '$pages', [] ] },
+                        startedAt         : { $min : [ { $ifNull : [ '$startedAt', input.startedAt ] }, input.startedAt ] },
+                        lastSeenAt        : { $max : [ { $ifNull : [ '$lastSeenAt', 0 ] }, now ] },
+                        lastSeenDate      : { $toDate : { $max : [ { $ifNull : [ '$lastSeenAt', 0 ] }, now ] } },
+                        endedAt           : { $ifNull : [ '$endedAt', null ] },
+                        endReason         : { $ifNull : [ '$endReason', null ] },
+                        durationMs        : { $ifNull : [ '$durationMs', 0 ] },
+                        chunkCount        : { $ifNull : [ '$chunkCount', 0 ] },
+                        requestCount      : { $ifNull : [ '$requestCount', 0 ] },
+                        consoleLogCount   : { $ifNull : [ '$consoleLogCount', 0 ] },
+                        consoleErrorCount : { $ifNull : [ '$consoleErrorCount', 0 ] },
+                        errorCount        : { $ifNull : [ '$errorCount', 0 ] },
+                        flawCount         : { $ifNull : [ '$flawCount', 0 ] }
+                    }
                 }
-            },
+            ],
             { upsert : true }
         );
     }

@@ -124,7 +124,21 @@ const HANDOFF_TTL_MS             = 60000;
 const SAVE_DEBOUNCE_MS           = 500;
 const MAX_KEEPALIVE_BYTES        = 65536;
 const MAX_END_URL_CHARS          = 2048;
+const MAX_URL_CHARS              = 4096;
+const MAX_TITLE_CHARS            = 1024;
+const MAX_META_KEY_CHARS         = 256;
+const MAX_ITEMS_PER_REQUEST      = 500;
 const SESSION_STORAGE_PREFIX     = '__webergency_replay_session__:';
+
+function clipText( value: string, maxLen: number ): string
+{
+    return value.length > maxLen ? value.slice( 0, maxLen ) : value;
+}
+
+function capItems<T>( items: T[] ): T[]
+{
+    return items.length > MAX_ITEMS_PER_REQUEST ? items.slice( -MAX_ITEMS_PER_REQUEST ) : items;
+}
 const WINDOW_TAB_RE              = /__wrep_tab:([a-zA-Z0-9_-]+)__/;
 const JSON_MIME                  = 'application/json';
 const BEACON_MIME                = 'text/plain;charset=UTF-8';
@@ -619,6 +633,16 @@ export class Record
 
         if( this.#on || this.#stopping ){ return }
 
+        if( this.#ended )
+        {
+            this.#sid   = null;
+            this.#off   = 0;
+            this.#seq   = 0;
+            this.#t0    = 0;
+            this.#from  = null;
+            this.#ended = false;
+        }
+
         if( isDocPrerendering())
         {
             this.#prerenderDeferred    = true;
@@ -653,7 +677,7 @@ export class Record
         this.#pendLogs   = [];
         this.#savedFn    = undefined;
         this.#p0         = now;
-        this.#url        = readUrl();
+        this.#url        = clipText( readUrl(), MAX_URL_CHARS );
 
         if( this.#recFirst )
         {
@@ -679,9 +703,9 @@ export class Record
                 projectKey : this.#cfg.projectKey,
                 sessionId  : this.getSessionID(),
                 timestamp  : now,
-                fromUrl    : fromUrl,
+                fromUrl    : clipText( fromUrl, MAX_URL_CHARS ),
                 toUrl      : this.#url,
-                title      : readDoc( 'title' ),
+                title      : clipText( readDoc( 'title' ), MAX_TITLE_CHARS ),
                 viewport   : readViewport(),
                 trigger    : 'navigation'
             });
@@ -709,8 +733,8 @@ export class Record
             metadata   : { ...this.#meta },
             startedAt  : now,
             url        : this.#url,
-            referrer   : readDoc( 'referrer' ),
-            title      : readDoc( 'title' ),
+            referrer   : clipText( readDoc( 'referrer' ), MAX_URL_CHARS ),
+            title      : clipText( readDoc( 'title' ), MAX_TITLE_CHARS ),
             browser    : detectBrowser(),
             device     : detectDevice(),
             screen     : readScreen(),
@@ -741,7 +765,7 @@ export class Record
 
         const k = key.trim();
 
-        if( !k || k.startsWith( '$' ) || k.includes( '.' ) || BLOCKED_META_KEYS.has( k )){ return this }
+        if( !k || k.length > MAX_META_KEY_CHARS || k.startsWith( '$' ) || k.includes( '.' ) || BLOCKED_META_KEYS.has( k )){ return this }
 
         const raw = sanitizeMetaValue( value, 0, new WeakSet<object>());
         const val = raw === undefined ? null : raw;
@@ -863,7 +887,7 @@ export class Record
                         sessionId   : this.getSessionID(),
                         frameNumber : sc.frameNumber,
                         sentAt      : endedAt,
-                        url         : this.#url || readUrl(),
+                        url         : clipText( this.#url || readUrl(), MAX_URL_CHARS ),
                         viewport    : readViewport(),
                         dpr         : readDpr(),
                         chunk       : sc.chunk,
@@ -872,9 +896,20 @@ export class Record
                 }
             }
 
+            if( this.#pendReqs.length > 0 ){ requests.push( ...this.#pendReqs.splice( 0 )) }
+
+            if( this.#pendLogs.length > 0 ){ consoleLogs.push( ...this.#pendLogs.splice( 0 )) }
+
+            if( this.#con )
+            {
+                const tailLogs = this.#con.drain();
+
+                if( tailLogs.length > 0 ){ consoleLogs.push( ...tailLogs ) }
+            }
+
             const finalChunk = stopChunks.length > 0 ? stopChunks[ stopChunks.length - 1 ]! : null;
 
-            await this.#post( '/session/end', this.#endBody( endedAt, 'stop', finalChunk, [], requests, consoleLogs ));
+            await this.#post( '/session/end', this.#endBody( endedAt, 'stop', finalChunk, [], capItems( requests ), capItems( consoleLogs )));
         }
         finally
         {
@@ -1172,14 +1207,14 @@ export class Record
 
         this.#save( fn );
 
-        const requests    = [ ...this.#pendReqs.splice( 0 ), ...( this.#net ? this.#net.drain() : []) ];
-        const consoleLogs = [ ...this.#pendLogs.splice( 0 ), ...( this.#con ? this.#con.drain() : []) ];
+        const requests    = capItems([ ...this.#pendReqs.splice( 0 ), ...( this.#net ? this.#net.drain() : []) ]);
+        const consoleLogs = capItems([ ...this.#pendLogs.splice( 0 ), ...( this.#con ? this.#con.drain() : []) ]);
         const p           = this.#post( '/session/chunk', {
             projectKey  : this.#cfg.projectKey,
             sessionId   : sid,
             frameNumber : fn,
             sentAt      : Date.now(),
-            url         : readUrl(),
+            url         : clipText( readUrl(), MAX_URL_CHARS ),
             viewport    : readViewport(),
             dpr         : readDpr(),
             chunk       : chunk,
@@ -1189,12 +1224,12 @@ export class Record
         {
             if( requests.length > 0 )
             {
-                this.#pendReqs = [ ...requests, ...this.#pendReqs ].slice( -500 );
+                this.#pendReqs = capItems([ ...requests, ...this.#pendReqs ]);
             }
 
             if( consoleLogs.length > 0 )
             {
-                this.#pendLogs = [ ...consoleLogs, ...this.#pendLogs ].slice( -500 );
+                this.#pendLogs = capItems([ ...consoleLogs, ...this.#pendLogs ]);
             }
 
             throw err;
@@ -1224,7 +1259,7 @@ export class Record
     {
         if( !this.#on || !this.#cfg ){ return }
 
-        const nextUrl = readUrl();
+        const nextUrl = clipText( readUrl(), MAX_URL_CHARS );
 
         if( nextUrl === this.#url ){ return }
 
@@ -1236,9 +1271,9 @@ export class Record
             projectKey : this.#cfg.projectKey,
             sessionId  : this.getSessionID(),
             timestamp  : Date.now(),
-            fromUrl    : fromUrl,
+            fromUrl    : clipText( fromUrl, MAX_URL_CHARS ),
             toUrl      : nextUrl,
-            title      : readDoc( 'title' ),
+            title      : clipText( readDoc( 'title' ), MAX_TITLE_CHARS ),
             viewport   : readViewport(),
             trigger    : trigger
         });
@@ -1302,24 +1337,24 @@ export class Record
 
         const endedAt = Date.now();
         const uChunks = this.#uChunks.splice( 0 );
-        const reqs    = [ ...this.#pendReqs.splice( 0 ), ...( this.#net ? this.#net.drain() : []) ];
-        const logs    = [ ...this.#pendLogs.splice( 0 ), ...( this.#con ? this.#con.drain() : []) ];
+        const reqs    = capItems([ ...this.#pendReqs.splice( 0 ), ...( this.#net ? this.#net.drain() : []) ]);
+        const logs    = capItems([ ...this.#pendLogs.splice( 0 ), ...( this.#con ? this.#con.drain() : []) ]);
 
         if( uChunks.length > 1 )
         {
-            const combined = this.#serEnd( endedAt, reason, uChunks[ 0 ]!, uChunks.slice( 1 ), reqs, logs );
+            const combined = this.#serEnd( endedAt, reason, uChunks[ 0 ]!, uChunks.slice( 1 ), reqs, logs, false );
 
-            if( measureUtf8Bytes( combined ) <= DEFAULT_UNLOAD_BEACON_CAP_BYTES )
+            if( combined !== null && measureUtf8Bytes( combined ) <= DEFAULT_UNLOAD_BEACON_CAP_BYTES )
             {
                 this.#sendUnload( '/session/end', combined );
 
                 return;
             }
 
-            const sid     = this.getSessionID();
-            const curUrl  = this.#url || readUrl();
-            const vp      = readViewport();
-            const dpr     = readDpr();
+            const sid    = this.getSessionID();
+            const curUrl = clipText( this.#url || readUrl(), MAX_URL_CHARS );
+            const vp     = readViewport();
+            const dpr    = readDpr();
 
             for( let i = 0; i < uChunks.length - 1; i++ )
             {
@@ -1339,12 +1374,12 @@ export class Record
             }
 
             const lastChunk = uChunks[ uChunks.length - 1 ]!;
-            this.#sendUnload( '/session/end', this.#serEnd( endedAt, reason, lastChunk, [], reqs, logs ));
+            this.#sendUnload( '/session/end', this.#serEnd( endedAt, reason, lastChunk, [], reqs, logs )!);
 
             return;
         }
 
-        const json = this.#serEnd( endedAt, reason, uChunks[ 0 ] ?? null, [], reqs, logs );
+        const json = this.#serEnd( endedAt, reason, uChunks[ 0 ] ?? null, [], reqs, logs )!;
         this.#sendUnload( '/session/end', json );
     }
 
@@ -1354,8 +1389,9 @@ export class Record
         uChunk: PendingChunkCapture | null,
         extraChunks: PendingChunkCapture[],
         reqs: RecordedNetworkRequest[],
-        logs: RecordedConsoleEntry[]
-    ): string
+        logs: RecordedConsoleEntry[],
+        allowDropChunks = true
+    ): string | null
     {
         const build = (
             c: PendingChunkCapture | null,
@@ -1389,6 +1425,8 @@ export class Record
 
             if( measureUtf8Bytes( json ) <= MAX_KEEPALIVE_BYTES ){ return json }
         }
+
+        if( !allowDropChunks ){ return null }
 
         json = build( uChunk, [], curR, curL, false );
 
@@ -1459,12 +1497,21 @@ export class Record
 
                 if( typeof orig !== 'function' ){ continue }
 
-                history[ m ] = function patched( data: unknown, unused: string, url?: string | URL | null ): void
+                let active    = true;
+                const patched = function patched( this: History, data: unknown, unused: string, url?: string | URL | null ): void
                 {
                     orig.call( this, data, unused, url );
-                    self.#page( m );
+
+                    if( active ){ self.#page( m ) }
                 };
-                this.#offs.push(() => { history[ m ] = orig });
+
+                history[ m ] = patched;
+                this.#offs.push(() =>
+                {
+                    active = false;
+
+                    if( history[ m ] === patched ){ history[ m ] = orig }
+                });
             }
         }
 

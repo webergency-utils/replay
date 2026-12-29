@@ -578,12 +578,46 @@ export class ChunkDispatcher
 
             const tryFlushBatch = ( batch: ReplayEvent[], fn: number, baseDict: SessionDictionaryState ): SessionDictionaryState | null =>
             {
-                const d    = cloneSessionDictionaryState( baseDict );
-                const sent = this.#transport.flushOnUnload(() => this.buildDecodedContinuousChunk( batch, fn ), d );
+                const d       = cloneSessionDictionaryState( baseDict );
+                const prevSid = d.nextStringId;
+                const sent    = this.#transport.flushOnUnload(() => this.buildDecodedContinuousChunk( batch, fn ), d );
 
-                if( sent?.tu === 1 ){ this.#needsPostTruncKf = true }
+                if( !sent ){ return null }
 
-                return sent ? d : null;
+                if( sent.tu === 1 ){ this.#needsPostTruncKf = true }
+
+                if( d.nextStringId === prevSid && ( sent.s?.length || sent.sy?.length || sent.rs ))
+                {
+                    const chainDict = cloneSessionDictionaryState( baseDict );
+
+                    if( sent.s )
+                    {
+                        const sb = sent.sb ?? 0;
+
+                        for( let i = 0; i < sent.s.length; i++ )
+                        {
+                            const str = sent.s[ i ]!;
+
+                            if( !chainDict.stringToId.has( str )){ chainDict.stringToId.set( str, sb + i ) }
+                        }
+
+                        if( sb + sent.s.length > chainDict.nextStringId ){ chainDict.nextStringId = sb + sent.s.length }
+                    }
+
+                    if( sent.sy )
+                    {
+                        for( const tuple of sent.sy )
+                        {
+                            const id = Array.isArray( tuple ) ? tuple[ 0 ] : undefined;
+
+                            if( typeof id === 'number' && id > 0 ){ chainDict.emittedStyleIds.add( id ) }
+                        }
+                    }
+
+                    return chainDict;
+                }
+
+                return d;
             };
 
             // A frame number whose request may have reached the server is never reused for different content

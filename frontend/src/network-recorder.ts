@@ -27,7 +27,15 @@ type XhrMeta
         };
 
 const DEFAULT_MAX_BUFFER = 200;
+const MAX_URL_LENGTH     = 4096;
+const MAX_METHOD_LENGTH  = 32;
+const MAX_ERROR_LENGTH   = 1024;
 const REDACTED_VALUE     = '[REDACTED]';
+
+function clipStr( value: string, maxLen: number ): string
+{
+    return value.length > maxLen ? value.slice( 0, maxLen ) : value;
+}
 const ABS_URL_RE         = /^[a-z][a-z0-9+.-]*:/i;
 
 const SENSITIVE_QUERY_KEYS = /* @__PURE__ */ new Set<string>([
@@ -160,31 +168,33 @@ function extractFetchMethod( input: RequestInfo | URL, init?: RequestInit ): str
     const raw = init?.method
         ?? ( input && typeof input === 'object' && 'method' in input ? ( input as Request ).method : undefined )
         ?? 'GET';
+    const norm = String( raw ).trim().toUpperCase();
 
-    return String( raw ).toUpperCase();
+    return norm ? clipStr( norm, MAX_METHOD_LENGTH ) : 'GET';
 }
 
 function formatNetworkError( err: unknown ): string
 {
+    let msg = 'Network request failed';
+
     if( err instanceof Error )
     {
-        if( err.message ){ return err.message }
-
-        if( err.name ){ return err.name }
+        if( err.message ){ msg = err.message }
+        else if( err.name ){ msg = err.name }
     }
-
-    if( err && typeof err === 'object' )
+    else if( err && typeof err === 'object' )
     {
         const e = err as { message? : unknown, name? : unknown };
 
-        if( typeof e.message === 'string' && e.message ){ return e.message }
-
-        if( typeof e.name === 'string' && e.name ){ return e.name }
+        if( typeof e.message === 'string' && e.message ){ msg = e.message }
+        else if( typeof e.name === 'string' && e.name ){ msg = e.name }
+    }
+    else if( typeof err === 'string' && err )
+    {
+        msg = err;
     }
 
-    if( typeof err === 'string' && err ){ return err }
-
-    return 'Network request failed';
+    return clipStr( msg, MAX_ERROR_LENGTH );
 }
 
 function matchesIgnorePrefix( candidate: string, prefix: string ): boolean
@@ -277,12 +287,21 @@ export class NetworkRecorder
 
     #record( entry: RecordedNetworkRequest ): void
     {
+        const safeMethod = ( entry.method || 'GET' ).trim().toUpperCase().slice( 0, MAX_METHOD_LENGTH ) || 'GET';
+        const safeEntry: RecordedNetworkRequest =
+        {
+            ...entry,
+            method : safeMethod,
+            url    : clipStr( entry.url, MAX_URL_LENGTH ),
+            ...( entry.error !== undefined ? { error : clipStr( entry.error, MAX_ERROR_LENGTH ) } : {})
+        };
+
         if( this.#buffer.length >= this.#maxBuffer )
         {
             this.#buffer.shift();
         }
 
-        this.#buffer.push( entry );
+        this.#buffer.push( safeEntry );
     }
 
     #patchFetch(): void

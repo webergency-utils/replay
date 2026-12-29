@@ -2076,6 +2076,83 @@ describe( 'Record facade SDK', () =>
             el.remove();
         }
     });
+
+    it( 'starts a new sessionId after stop()->start() without init(), preserves third-party history wrappers on stop(), and keeps failed in-flight logs in /session/end', async () =>
+    {
+        const origPush = history.pushState;
+        let rejectNextChunk: (( err: Error ) => void ) | null = null;
+        const calls: Array<{ url : string, body : string }> = [];
+        const origFetch = globalThis.fetch;
+        globalThis.fetch = vi.fn(( input: RequestInfo | URL, init?: RequestInit ) =>
+        {
+            const url  = String( input );
+            const body = typeof init?.body === 'string' ? init.body : '';
+            calls.push({ url : url, body : body });
+
+            if( url.endsWith( '/session/chunk' ) && rejectNextChunk )
+            {
+                const rej       = rejectNextChunk;
+                rejectNextChunk = null;
+
+                return new Promise<Response>(( _res, reject ) => { setTimeout(() => { rej( new Error( 'net down' )); reject( new Error( 'net down' )) }, 5 ) });
+            }
+
+            return Promise.resolve( new Response( JSON.stringify({ ok : true }), { status : 200 }));
+        }) as typeof fetch;
+
+        const rec = new ReplayRecord();
+
+        try
+        {
+            rec.init({
+                projectKey    : 'pk_phase1',
+                endPoint      : 'https://api.example.com/api/replay',
+                recordConsole : [ 'warn' ],
+                startStrategy : 'immediate'
+            });
+            rec.start();
+            const sid1 = rec.getSessionID();
+
+            // Wrap history.pushState externally after Record.start() (M3)
+            let extCalled = 0;
+            const afterWrap = history.pushState;
+            history.pushState = function ext( data: unknown, unused: string, url?: string | URL | null ): void
+            {
+                extCalled += 1;
+                afterWrap.call( this, data, unused, url );
+            };
+
+            // Stop and restart without init() (H5)
+            await rec.stop();
+            history.pushState( null, '', '/check-wrapper' );
+            expect( extCalled ).toBe( 1 );
+
+            rec.start();
+            const sid2 = rec.getSessionID();
+            expect( sid2 ).not.toBe( sid1 );
+
+            // Confirm console warn failed in-flight during stop() is drained into /session/end (M5)
+            console.warn( 'must-survive-stop' );
+            rejectNextChunk = () => undefined;
+            const el        = document.createElement( 'div' );
+            el.textContent  = 'trigger';
+            document.body.appendChild( el );
+            const stopP     = rec.stop();
+            await stopP;
+            el.remove();
+
+            const endCalls = calls.filter(( c ) => c.url.endsWith( '/session/end' ) && c.body.includes( sid2 ));
+            expect( endCalls.length ).toBe( 1 );
+            const endBody = JSON.parse( endCalls[ 0 ]!.body ) as { consoleLogs? : Array<{ message : string }> };
+            expect( endBody.consoleLogs?.some(( l ) => l.message === 'must-survive-stop' )).toBe( true );
+        }
+        finally
+        {
+            await rec.stop();
+            history.pushState = origPush;
+            globalThis.fetch  = origFetch;
+        }
+    });
 });
 
 describe( 'ConsoleRecorder', () =>
