@@ -2016,8 +2016,11 @@ function createWorkerClientCore( options: CompactorWorkerClientOptions ): Worker
         ackedSnapshot   = null;
         lastFallbackSeq = lastAckedSeq;
         syncConsumedSeq = max( lastAckedSeq, syncConsumedSeq );
-        ingestFallback( fallbackKernel, undefined, flushResolvers.size > 0 ? Infinity : syncConsumedSeq );
+        const collected = ingestFallback( fallbackKernel, undefined, flushResolvers.size > 0 ? Infinity : syncConsumedSeq );
         prunePending( lastFallbackSeq );
+
+        if( collected.length > 0 ){ onEvents?.( sortReplayEvents( collected )) }
+
         resolvePendingEncodesOnMainThread();
 
         if( pendingBySeq.size > 0 ){ scheduleFallback() }

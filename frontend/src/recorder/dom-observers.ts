@@ -1127,7 +1127,11 @@ export class DomObserverBridge
             if( prev )
             {
                 const beforeCount = removals.length + hidOut.length;
-                this.#boxStore.reconcileUnscannedBox( prevId, nowTs, hidCache, removals, hidOut, rectsById.get( prevId ));
+
+                if( this.#boxStore.reconcileUnscannedBox( prevId, nowTs, hidCache, removals, hidOut, rectsById.get( prevId )))
+                {
+                    this.scheduleIdleWork();
+                }
 
                 if( removals.length + hidOut.length > beforeCount && !prev.fixed && !prev.inline && ( prev.w > 0 || prev.h > 0 ))
                 {
@@ -1817,7 +1821,8 @@ export class DomObserverBridge
             }
 
             this.#boxStore.visibleIds.delete( id );
-            this.#boxStore.transitionBoxToDormant( id, evicted );
+
+            if( this.#boxStore.transitionBoxToDormant( id, evicted )){ this.scheduleIdleWork() }
         }
 
         for( const container of this.#nestedLeadProbe )
@@ -2486,7 +2491,11 @@ export class DomObserverBridge
                 }
 
                 const wasHidden = this.#boxStore.hiddenIds.has( prevId );
-                this.#boxStore.reconcileUnscannedBox( prevId, nowTs, hidCache, removals );
+
+                if( this.#boxStore.reconcileUnscannedBox( prevId, nowTs, hidCache, removals ))
+                {
+                    this.scheduleIdleWork();
+                }
 
                 // A preserveDormant snapshot keeps prior boxes as they were: the hide must travel inside it
                 const known = this.#boxStore.knownBoxes.get( prevId );
@@ -2631,7 +2640,13 @@ export class DomObserverBridge
     {
         const prep = this.prepareSnapshot();
 
-        return scanViewportSliced( this.#boxStore.root, this.#boxStore.scanOpts, this.#boxStore.scanCtx ).then(( scanned ) =>
+        return scanViewportSliced(
+            this.#boxStore.root,
+            this.#boxStore.scanOpts,
+            this.#boxStore.scanCtx,
+            6,
+            () => !this.#hooks.isRecording() || !isActiveBoot()
+        ).then(( scanned ) =>
         {
             if( !this.#hooks.isRecording() || !isActiveBoot()){ return }
 

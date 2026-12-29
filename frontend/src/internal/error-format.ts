@@ -11,12 +11,32 @@ export function truncateText( text: string, maxLen: number ): string
     return text.length > maxLen ? text.slice( 0, maxLen ) : text;
 }
 
+function safeString( value: unknown ): string
+{
+    try
+    {
+        return String( value );
+    }
+    catch
+    {
+        return '[Unserializable error]';
+    }
+}
+
 export function isErrorLike( val: unknown ): val is ErrorLike
 {
-    return val instanceof Error
-        || ( typeof val === 'object' && val !== null
-            && typeof ( val as ErrorLike ).message === 'string'
-            && typeof ( val as ErrorLike ).stack === 'string' );
+    if( val instanceof Error ){ return true }
+
+    if( typeof val !== 'object' || val === null ){ return false }
+
+    try
+    {
+        return typeof ( val as ErrorLike ).message === 'string' && typeof ( val as ErrorLike ).stack === 'string';
+    }
+    catch
+    {
+        return false;
+    }
 }
 
 export function formatErrorHeader( err: { name? : unknown, message? : unknown }, fallbackMessage?: string ): string
@@ -53,25 +73,42 @@ export function formatBoundedErrorStack( err: ErrorLike, maxFrames = 4 ): string
 
 export function extractStackIfPresent( candidate: unknown ): string | undefined
 {
-    const raw = ( candidate as { stack? : unknown } | null | undefined )?.stack;
+    try
+    {
+        const raw = ( candidate as { stack? : unknown } | null | undefined )?.stack;
 
-    return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
+        return typeof raw === 'string' && raw.length > 0 ? raw : undefined;
+    }
+    catch
+    {
+        return undefined;
+    }
 }
 
 export function formatUnknownErrorValue( value: unknown ): string
 {
-    if( isErrorLike( value )){ return formatErrorHeader( value ) }
+    if( isErrorLike( value ))
+    {
+        try
+        {
+            return formatErrorHeader( value );
+        }
+        catch
+        {
+            return '[Unserializable error]';
+        }
+    }
 
     if( typeof value === 'string' ){ return value }
 
-    if( value === undefined || value === null || typeof value !== 'object' ){ return String( value ) }
+    if( value === undefined || value === null || typeof value !== 'object' ){ return safeString( value ) }
 
     try
     {
-        return JSON.stringify( value ) ?? String( value );
+        return JSON.stringify( value ) ?? safeString( value );
     }
     catch
     {
-        return String( value );
+        return safeString( value );
     }
 }

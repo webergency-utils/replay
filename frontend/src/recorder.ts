@@ -360,7 +360,23 @@ export class ReplayRecorder
 
     #captureNormalizedError( input: NormalizeReplayErrorInput ): ReplayErrorEvent
     {
-        const rawErr = this.#flawDetector.normalizeError( input );
+        let rawErr: ReplayErrorEvent;
+
+        try
+        {
+            rawErr = this.#flawDetector.normalizeError( input );
+        }
+        catch
+        {
+            rawErr =
+            {
+                type      : 'error',
+                source    : input.source,
+                timestamp : input.timestamp ?? this.#dispatcher.now(),
+                message   : '[Unserializable error]'
+            };
+        }
+
         const errEvt = this.#maskErrorMessages ? redactErrorEvent( rawErr ) : rawErr;
         this.#errorCount += 1;
         this.#lookahead.pushEvent( errEvt );

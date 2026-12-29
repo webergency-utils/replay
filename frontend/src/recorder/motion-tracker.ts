@@ -700,10 +700,11 @@ export class MotionTracker
 
     diffKnownMotion(
         el: Element,
-        box: VisualBox
+        box: VisualBox,
+        allowHoverBaseline = false
     ): [ CompactorKeyframeProps, CompactorKeyframeProps, Set<keyof CompactorKeyframeProps> ]
     {
-        const useHover = box.hoverStyleId !== undefined && !this.#hooks.isElHovered( el, box );
+        const useHover = allowHoverBaseline && box.hoverStyleId !== undefined && !this.#hooks.isElHovered( el, box );
         const st       = this.#hooks.resolveStyle( useHover ? box.hoverStyleId! : box.styleId );
         let color      = st?.color;
 
@@ -1148,7 +1149,7 @@ export class MotionTracker
                     this.#hooks.enqueuePendingHoverIfNeeded( target, true );
                 }
 
-                const [ baseFull, targFull, dirty ] = this.diffKnownMotion( target, knownBox );
+                const [ baseFull, targFull, dirty ] = this.diffKnownMotion( target, knownBox, true );
 
                 if( dirty.size === 0 ){ continue }
 

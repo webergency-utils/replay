@@ -1940,10 +1940,11 @@ export async function scanViewportSliced(
     root: HTMLElement | null | undefined,
     options: ScanViewportOptions,
     incrementalContext?: IncrementalScanContext,
-    sliceBudgetMs = 6
+    sliceBudgetMs = 6,
+    shouldAbort?: () => boolean
 ): Promise<ScanViewportResult>
 {
-    if( !root ){ return emptyScanResult() }
+    if( !root || shouldAbort?.()){ return emptyScanResult() }
 
     const state       = prepareFullScan( root, options, incrementalContext );
     let totalDomNodes = 0;
@@ -1959,9 +1960,14 @@ export async function scanViewportSliced(
 
     while( stack.length > 0 )
     {
+        if( shouldAbort?.()){ return emptyScanResult() }
+
         if( ops > 0 && ( ops & 15 ) === 0 && shouldYieldSlice( sliceStartMs, sliceBudgetMs ))
         {
             await yieldMainThread();
+
+            if( shouldAbort?.()){ return emptyScanResult() }
+
             sliceStartMs = performance.now();
         }
 
@@ -1970,7 +1976,7 @@ export async function scanViewportSliced(
 
         if( item.kind === 'exit' )
         {
-            finishViewportElement( item.el, item.info, state );
+            if( item.el.isConnected ){ finishViewportElement( item.el, item.info, state ) }
 
             continue;
         }

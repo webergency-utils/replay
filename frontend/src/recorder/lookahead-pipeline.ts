@@ -297,7 +297,7 @@ export class LookaheadPipeline
             }
 
             // A chunk that already left cannot be amended, so the raised count rides the next one
-            if( !inUnsent )
+            if( !inUnsent && this.#mode === MODE_CONT )
             {
                 const carryTs = this.#rageCarry?.[ 0 ] === event.timestamp ? this.#rageCarry[ 1 ] : undefined;
                 const isCarry = ( ev: ReplayEvent ): ev is ReplayFlawEvent =>
@@ -953,7 +953,7 @@ export class LookaheadPipeline
         {
             const nowTs = this.#hooks.now();
 
-            if( this.#lookaheadWindowMs <= 0 ){ this.settleLookaheadUpTo( nowTs ) }
+            if( this.#lookaheadWindowMs <= 0 ){ this.settleLookaheadUpTo( this.#lookahead.at( -1 )![ 0 ].timestamp ) }
             else if( nowTs - this.#lookahead[ 0 ]![ 0 ].timestamp >= 2 * this.#lookaheadWindowMs )
             {
                 this.settleLookaheadUpTo( nowTs - this.#lookaheadWindowMs );

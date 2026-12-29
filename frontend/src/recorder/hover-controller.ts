@@ -161,7 +161,20 @@ export class HoverController
 
     addHoveredId( id: number ): void
     {
-        if( !this.#lastHoveredIds.includes( id )){ this.#lastHoveredIds.push( id ) }
+        if( !this.#lastHoveredIds.includes( id ))
+        {
+            const next           = [ ...this.#lastHoveredIds, id ];
+            const nowTs          = this.#hooks.now();
+            const ts             = this.#lastHoverTs >= 0 ? max( 0, this.#hooks.getWatermarkTs(), min( nowTs, this.#lastHoverTs )) : nowTs;
+            this.#lastHoveredIds = next;
+            this.#lastHoverTs    = ts;
+            this.#hooks.pushEvent({
+                type       : T_HOVER,
+                timestamp  : ts,
+                targetId   : next[ 0 ] ?? null,
+                hoveredIds : next
+            });
+        }
     }
 
     setScrollTainted( id: number, untilWall: number ): void

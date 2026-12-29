@@ -750,7 +750,7 @@ export class RecorderBoxStore
         removals: number[],
         hidOut?: number[],
         preRect?: DOMRect
-    ): void
+    ): boolean
     {
         const isInc = hidOut !== undefined;
         const el    = this.#knownElements.get( prevId );
@@ -761,7 +761,7 @@ export class RecorderBoxStore
             this.evictKnownBox( prevId );
             removals.push( prevId );
 
-            return;
+            return false;
         }
 
         if( !this.isConnectedInRoot( el ) || ( isInc && this.isIgnored( el )))
@@ -770,7 +770,7 @@ export class RecorderBoxStore
             this.evictKnownBox( prevId, removals );
             removals.push( prevId );
 
-            return;
+            return false;
         }
 
         if( !isInc ){ this.#visibleIds.delete( prevId ) }
@@ -836,7 +836,7 @@ export class RecorderBoxStore
         }
         catch
         {
-            if( isInc ){ return }
+            if( isInc ){ return false }
 
             state = 0;
         }
@@ -845,7 +845,7 @@ export class RecorderBoxStore
         {
             if( this.#hooks.isInFlightMotion( prevId )){ this.#hooks.finalizeMotionBeforeRemoval( prevId, nowTs, el ) }
 
-            if( isInc && ( this.#hiddenIds.has( prevId ) || this.#ancHiddenIds.has( prevId ))){ return }
+            if( isInc && ( this.#hiddenIds.has( prevId ) || this.#ancHiddenIds.has( prevId ))){ return false }
 
             this.#visibleIds.delete( prevId );
             this.#dormantIds.delete( prevId );
@@ -864,10 +864,10 @@ export class RecorderBoxStore
                 }
             }
 
-            return;
+            return false;
         }
 
-        if( this.#hooks.isInFlightMotion( prevId )){ return }
+        if( this.#hooks.isInFlightMotion( prevId )){ return false }
 
         if( isInc && preRect )
         {
@@ -885,11 +885,11 @@ export class RecorderBoxStore
                 this.evictKnownBox( prevId, removals );
                 removals.push( prevId );
 
-                return;
+                return false;
             }
         }
 
-        this.transitionBoxToDormant( prevId, removals );
+        return this.transitionBoxToDormant( prevId, removals );
     }
 
     // Moves cannot encode "parent removed" (absent fields are skipped on fold), so a real DOM re-root, an evicted/unretained
