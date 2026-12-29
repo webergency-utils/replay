@@ -219,6 +219,20 @@ function resolveSegmentForProperty<K extends keyof ReplayAnimationKeyframe>(
         return [ val, val, 0 ];
     }
 
+    if( defs[ 0 ]!.offset > 0 && easedProgress <= defs[ 0 ]!.offset )
+    {
+        const val = defs[ 0 ]![ prop ] as NonNullable<ReplayAnimationKeyframe[ K ]>;
+
+        return [ val, val, 0 ];
+    }
+
+    if( defs[ len - 1 ]!.offset < 1 && easedProgress >= defs[ len - 1 ]!.offset )
+    {
+        const val = defs[ len - 1 ]![ prop ] as NonNullable<ReplayAnimationKeyframe[ K ]>;
+
+        return [ val, val, 1 ];
+    }
+
     let idx = 1;
 
     if( easedProgress >= defs[ len - 1 ]!.offset && easedProgress > defs[ 0 ]!.offset )
@@ -237,7 +251,7 @@ function resolveSegmentForProperty<K extends keyof ReplayAnimationKeyframe>(
     return [
         prevKf[ prop ] as NonNullable<ReplayAnimationKeyframe[ K ]>,
         nextKf[ prop ] as NonNullable<ReplayAnimationKeyframe[ K ]>,
-        span <= 0 ? 1 : ( easedProgress - prevKf.offset ) / span
+        span <= 0 ? ( easedProgress < prevKf.offset ? 0 : 1 ) : ( easedProgress - prevKf.offset ) / span
     ];
 }
 

@@ -148,7 +148,7 @@ function adjustRefCount( map: Map<number, number>, id: number, delta: 1 | -1 ): 
 
 function createRingBufferCore( rawWindowMs: number )
 {
-    const windowMs   = max( 1, rawWindowMs );
+    const windowMs   = Number.isFinite( rawWindowMs ) && rawWindowMs > 0 ? max( 1, rawWindowMs ) : DEFAULT_RING_BUFFER_MS;
     const eventBytes = new WeakMap<ReplayEvent, number>();
     const boxRefs    = new Map<number, number>();
     const styleRefs  = new Map<number, number>();
@@ -265,7 +265,7 @@ function createRingBufferCore( rawWindowMs: number )
             return;
         }
 
-        if( anchor !== null && cloned.timestamp <= anchor.timestamp )
+        if( anchor !== null && cloned.timestamp < anchor.timestamp )
         {
             if( cloned.type === T_ANIM && endTs > anchor.timestamp )
             {

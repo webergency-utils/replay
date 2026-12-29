@@ -520,6 +520,23 @@ function stepStageEvent(
     }
 }
 
+function applyActiveAnimationsToView( view: FoldedViewportState, targetTimeMs: number ): void
+{
+    if( view.activeAnimations.length === 0 ){ return }
+
+    const owned = new Set<number>();
+
+    for( const anim of view.activeAnimations )
+    {
+        applyKeyframeGeometryToBox(
+            view.boxes.get( anim.targetId ),
+            interpolateAnimationKeyframeAt( anim, targetTimeMs ),
+            view.boxes,
+            owned
+        );
+    }
+}
+
 function advanceFoldedState(
     state: FoldedViewportState,
     events: readonly ReplayEvent[],
@@ -546,20 +563,7 @@ function advanceFoldedState(
     }
 
     flushCompletedAnimationsUpTo( anims, state.boxes, targetTimeMs, owned );
-
-    retainInPlace( anims, ( anim ) =>
-    {
-        if( targetTimeMs >= anim.timestamp + anim.duration ){ return false }
-
-        applyKeyframeGeometryToBox(
-            state.boxes.get( anim.targetId ),
-            interpolateAnimationKeyframeAt( anim, targetTimeMs ),
-            state.boxes,
-            owned
-        );
-
-        return true;
-    });
+    retainInPlace( anims, ( anim ) => targetTimeMs < anim.timestamp + anim.duration );
 
     return idx;
 }
@@ -882,6 +886,7 @@ function foldEventsCore(
 {
     const [ state, nextIdx ] = seedFoldedState( anchorSnapshot, events, targetTimeMs, rawStartIndex, cp );
     const view               = cloneFoldedStateView( state );
+    applyActiveAnimationsToView( view, targetTimeMs );
     glidePointer( view, events, nextIdx, targetTimeMs, false );
     glideScroll( view, events, nextIdx, targetTimeMs, false );
 
@@ -1005,6 +1010,7 @@ function createStateFolderCore( events: readonly ReplayEvent[])
             const viewAt = ( idx: number ): FoldedViewportState =>
             {
                 const view = cloneFoldedStateView( curState! );
+                applyActiveAnimationsToView( view, targetTimeMs );
                 glidePointer( view, events, idx, targetTimeMs, streamSorted );
                 glideScroll( view, events, idx, targetTimeMs, streamSorted );
 

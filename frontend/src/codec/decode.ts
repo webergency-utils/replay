@@ -47,6 +47,7 @@ import type { StringResolver } from './constants';
 const UTF8_DECODER         = /* @__PURE__ */ new TextDecoder();
 const retiredSessionsByCtx = /* @__PURE__ */ new WeakMap<ReplayDecodeContext, Set<string>>();
 const stagedSessionsByCtx  = /* @__PURE__ */ new WeakMap<ReplayDecodeContext, Map<string, Map<number, ReplayRecording>>>();
+const standaloneSeenByCtx  = /* @__PURE__ */ new WeakSet<ReplayDecodeContext>();
 
 function failDict( detail: string ): never
 {
@@ -233,6 +234,7 @@ export function resetReplayDecodeContext( context: ReplayDecodeContext ): void
     clearContextData( context );
     retiredSessionsByCtx.delete( context );
     stagedSessionsByCtx.delete( context );
+    standaloneSeenByCtx.delete( context );
 }
 
 export function createReplayDecodeContext(): ReplayDecodeContext
@@ -744,6 +746,7 @@ function retireAndResetSession(
     if( nextSid !== undefined ){ stagedSessionsByCtx.get( context )?.delete( nextSid ) }
 
     clearContextData( context );
+    standaloneSeenByCtx.delete( context );
     context.sessionId = nextSid;
 }
 
@@ -770,13 +773,23 @@ export function ingestContiguousReplayFrame(
     {
         if( fn != null && !isSessionChange && ingested.has( fn )){ return [] }
 
+        const hadPrior = !isSessionChange && (
+            standaloneSeenByCtx.has( decodeContext )
+            || decodeContext.strings.length > 0
+            || Object.keys( decodeContext.styles ).length > 0
+            || decodeContext.nextExpectedFrameNumber > 1
+        );
         const decoded = decodeReplayFrame( validated );
+
+        if( hadPrior ){ decoded.dictReset = true }
 
         if( isSessionChange ){ retireAndResetSession( decodeContext, retiredSessions, validated.sid ) }
         else if( decodeContext.sessionId == null && validated.sid !== undefined )
         {
             decodeContext.sessionId = validated.sid;
         }
+
+        standaloneSeenByCtx.add( decodeContext );
 
         if( fn != null )
         {

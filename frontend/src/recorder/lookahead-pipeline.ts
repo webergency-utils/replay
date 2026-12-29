@@ -152,8 +152,9 @@ export class LookaheadPipeline
         this.#maxDurationMs     = rawMaxDur && rawMaxDur > 0 ? rawMaxDur : 0;
         this.#rageWindowMs      = options.flawThresholds?.repeatedClickWindowMs ?? DEFAULT_R11_WINDOW_MS;
         const rawRing           = options.ringBufferMs ?? ( rawMaxDur !== undefined && rawMaxDur >= 0 ? rawMaxDur : DEFAULT_RING_BUFFER_MS );
+        const ringMs            = isFin( rawRing ) && rawRing >= 0 ? ( rawRing === 0 ? Number.MAX_SAFE_INTEGER : rawRing ) : DEFAULT_RING_BUFFER_MS;
         this.#keyframer         = new AdaptiveKeyframer( options.keyframeBudget );
-        this.#ringBuffer        = new RollingRingBuffer( rawRing === 0 ? Number.MAX_SAFE_INTEGER : rawRing );
+        this.#ringBuffer        = new RollingRingBuffer( ringMs );
     }
 
     get lookaheadWindowMs(): number { return this.#lookaheadWindowMs }

@@ -818,13 +818,44 @@ export class StageReconciler
             }
 
             const coordOffset = this.#boxCoordOffsets.get( targetId );
-            setBoxPos(
-                el,
-                kx !== undefined ? kx + ( coordOffset?.[ 0 ] ?? 0 ) : undefined,
-                ky !== undefined ? ky + ( coordOffset?.[ 1 ] ?? 0 ) : undefined,
-                kw,
-                kh
-            );
+            const ox          = coordOffset?.[ 0 ] ?? 0;
+            const oy          = coordOffset?.[ 1 ] ?? 0;
+            const box         = state.boxes.get( targetId );
+            const isInline    = getAttr( el, ATTR_INLINE ) === '1';
+            const isSized     = getAttr( el, ATTR_SIZED ) === '1';
+
+            if( !isInline && box )
+            {
+                setBoxPos( el, ( kx ?? box.x ) + ox, ( ky ?? box.y ) + oy, kw ?? box.w, kh ?? box.h );
+            }
+            else if( isInline && box )
+            {
+                if( kx === undefined ){ el.style.left = '' }
+
+                if( ky === undefined ){ el.style.top = '' }
+
+                setBoxPos(
+                    el,
+                    kx !== undefined ? kx + ox : undefined,
+                    ky !== undefined ? ky + oy : undefined,
+                    kw ?? ( isSized ? box.w : undefined ),
+                    kh ?? ( isSized ? box.h : undefined )
+                );
+
+                if( !isSized && kw === undefined ){ el.style.width = '' }
+
+                if( !isSized && kh === undefined ){ el.style.height = '' }
+            }
+            else
+            {
+                setBoxPos(
+                    el,
+                    kx !== undefined ? kx + ox : undefined,
+                    ky !== undefined ? ky + oy : undefined,
+                    kw,
+                    kh
+                );
+            }
             setAnimStyles( el, styleVals );
 
             if( playing && typeof el.animate === 'function' )

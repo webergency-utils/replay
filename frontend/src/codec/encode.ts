@@ -196,7 +196,7 @@ function safeStringifyMeta( meta: Record<string, unknown> ): string
     {
         const json = JSON.stringify( meta );
 
-        return typeof json === 'string' ? json : '{}';
+        return typeof json === 'string' && json[ 0 ] === '{' ? json : '{}';
     }
     catch
     {
@@ -209,19 +209,23 @@ export function encodeReplayFrame(
     sessionDict?: SessionDictionaryState
 ): ReplayRecording
 {
-    const dict                           = sessionDict ?? createSessionDictionaryState();
+    const dict                            = sessionDict ?? createSessionDictionaryState();
     const { stringToId, emittedStyleIds } = dict;
-    const stringBase                     = dict.nextStringId;
-    const addedStrings: string[]         = [];
+    const stringBase                      = dict.nextStringId;
+    const stagedStrings                   = new Map<string, number>();
+    const stagedStyleIds                  = new Set<number>();
+    let stagedNextStringId                = stringBase;
+    let nextRootStyleKey                  = dict.emittedRootStyleKey;
+    const addedStrings: string[]          = [];
 
     const intern: StringInterner = ( value: string ): number =>
     {
-        const existing = stringToId.get( value );
+        const existing = stringToId.get( value ) ?? stagedStrings.get( value );
 
         if( existing != null ){ return existing }
 
-        const id = dict.nextStringId++;
-        stringToId.set( value, id );
+        const id = stagedNextStringId++;
+        stagedStrings.set( value, id );
         addedStrings.push( value );
 
         return id;
@@ -243,12 +247,12 @@ export function encodeReplayFrame(
 
     for( const id of styleIds )
     {
-        const rec = id <= 0 || emittedStyleIds.has( id ) ? undefined : decoded.styles[ id ];
+        const rec = id <= 0 || emittedStyleIds.has( id ) || stagedStyleIds.has( id ) ? undefined : decoded.styles[ id ];
 
         if( !rec ){ continue }
 
         sy.push([ id, packStyleExt( rec.ext ), ...packStyle( rec ) ]);
-        emittedStyleIds.add( id );
+        stagedStyleIds.add( id );
     }
 
     let rs: CompactRootStyleTuple | undefined;
@@ -266,16 +270,16 @@ export function encodeReplayFrame(
     {
         const rKey = keyParts.join( '\u0000' );
 
-        if( !sessionDict || dict.emittedRootStyleKey !== rKey )
+        if( !sessionDict || nextRootStyleKey !== rKey )
         {
-            rs = packStyle( decoded.rootStyle! );
-            dict.emittedRootStyleKey = rKey;
+            rs               = packStyle( decoded.rootStyle! );
+            nextRootStyleKey = rKey;
         }
     }
-    else if( sessionDict && dict.emittedRootStyleKey !== null && dict.emittedRootStyleKey !== '' )
+    else if( sessionDict && nextRootStyleKey !== null && nextRootStyleKey !== '' )
     {
-        rs = [];
-        dict.emittedRootStyleKey = '';
+        rs               = [];
+        nextRootStyleKey = '';
     }
 
     const e: CompactEventTuple[] = [];
@@ -463,6 +467,17 @@ export function encodeReplayFrame(
 
     const baseLen = measureJsonValBytes( frame ) - 1;
     frame.st[ 6 ] = baseLen + String( baseLen + String( baseLen + 1 ).length ).length;
+
+    if( sessionDict )
+    {
+        for( const [ value, id ] of stagedStrings ){ stringToId.set( value, id ) }
+
+        dict.nextStringId = stagedNextStringId;
+
+        for( const id of stagedStyleIds ){ emittedStyleIds.add( id ) }
+
+        dict.emittedRootStyleKey = nextRootStyleKey;
+    }
 
     return frame;
 }

@@ -91,9 +91,9 @@ export function parseTransformMatrix( tf: string, refW: number, refH: number ): 
         }
         else if( /^scale(?:3d|[xy])?$/.test( fn ))
         {
-            const a   = isY ? 1 : num( 0, 0, 1 );
+            const a   = isY ? 1 : num( 0, 1, 1 );
             step[ 0 ] = a;
-            step[ 3 ] = isX ? 1 : num( isY ? 0 : 1, 0, a );
+            step[ 3 ] = isX ? 1 : num( isY ? 0 : 1, 1, a );
         }
         else if( fn === 'rotate' || fn === 'rotatez' )
         {
@@ -226,7 +226,7 @@ function buildIdentityTransformFns( template: ParsedTransformFn[]): ParsedTransf
             args.map(([ , unit ], j ): [ number, string ] => [
                 isMat
                     ? ( j === 0 || j === 3 ? 1 : 0 )
-                    : ( isMat3d ? ( j === 0 || j === 5 || j === 10 || j === 15 ? 1 : 0 ) : ( isScale ? 1 : 0 )),
+                    : ( isMat3d ? ( j === 0 || j === 5 || j === 10 || j === 15 ? 1 : 0 ) : ( isScale ? ( unit === '%' ? 100 : 1 ) : 0 )),
                 unit
             ])
         ];
@@ -360,7 +360,7 @@ export function parseTransformTranslateOffsets(
 
 export function isWarpingTransform( tf: string ): boolean
 {
-    const m = /^matrix\(([^,]+),([^,]+),([^,]+),([^,]+),/.exec( tf.replace( /\s+/g, '' ));
+    const m = /^matrix\(([^,]+),([^,]+),([^,]+),([^,]+),[^,)]+,[^,)]+\)$/.exec( tf.replace( /\s+/g, '' ));
 
     return m
         ? +m[ 1 ]! !== 1 || +m[ 2 ]! !== 0 || +m[ 3 ]! !== 0 || +m[ 4 ]! !== 1

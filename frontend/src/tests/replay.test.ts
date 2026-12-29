@@ -72,11 +72,11 @@ const V1_DIST_GLOBAL_MIN_BYTES = 230043;
 const V1_RECORDER_ONLY_MIN_GZ  = 47871;
 
 const MAX_RECORDER_ONLY_MIN_GZ_GROWTH = 42 * 1024; // + Phase R1, R2 & R3 modular recorder split + H/M/L fixes
-const MAX_V3_ESM_MIN_BYTES            = V1_DIST_ESM_MIN_BYTES + 127500; // + Record facade SDK, Phase R1-R3 & audit phases
-const MAX_V3_GLOBAL_MIN_BYTES         = V1_DIST_GLOBAL_MIN_BYTES + 127500; // + Record facade SDK, Phase R1-R3 & audit phases
-const MAX_V3_ESM_MIN_GZ_BYTES         = 126500; // + Record facade SDK, Phase R1-R3 & audit phases
-const MAX_V3_GLOBAL_MIN_GZ_BYTES      = 127000; // + Record facade SDK, Phase R1-R3 & audit phases
-const V2_INSPECTABLE_ESM_MIN_GZ_CAP   = 126500; // updated for Phase R1-R3 & audit phases
+const MAX_V3_ESM_MIN_BYTES            = V1_DIST_ESM_MIN_BYTES + 129000; // + Record facade SDK, Phase R1-R3 & audit phases
+const MAX_V3_GLOBAL_MIN_BYTES         = V1_DIST_GLOBAL_MIN_BYTES + 129000; // + Record facade SDK, Phase R1-R3 & audit phases
+const MAX_V3_ESM_MIN_GZ_BYTES         = 127000; // + Record facade SDK, Phase R1-R3 & audit phases
+const MAX_V3_GLOBAL_MIN_GZ_BYTES      = 127500; // + Record facade SDK, Phase R1-R3 & audit phases
+const V2_INSPECTABLE_ESM_MIN_GZ_CAP   = 127000; // updated for Phase R1-R3 & audit phases
 
 function assertNoPassiveBoxIdentity( box: VisualBox ): void
 {

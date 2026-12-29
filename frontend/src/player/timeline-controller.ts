@@ -713,7 +713,9 @@ export class TimelineController
         }
 
         const offsetDelta   = rawOffset - this.#baseSessionOffsetMs;
-        const styleIdOffset = this.#stylesheets.resolveStyleIdOffset( chunk.dictReset );
+        const styleIdOffset = this.#stylesheets.resolveStyleIdOffset(
+            chunk.dictReset || ( chunk.mode === 'ring-buffer' && this.#mergedEvents.length > 0 )
+        );
 
         this.#stylesheets.mergeStyles( chunk.styles, styleIdOffset );
 
