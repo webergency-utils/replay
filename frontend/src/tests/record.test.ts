@@ -2352,4 +2352,69 @@ describe( 'ConsoleRecorder', () =>
             console.error = origError;
         }
     });
+
+    it( 'guards re-wrapped console wrappers, caps recursive/throwing toJSON, handles fake Dates and throwing Array getters, and validates maxEntries', () =>
+    {
+        const origLog = console.log;
+        const baseLog = vi.fn();
+        console.log   = baseLog;
+
+        const recorder = new ConsoleRecorder({ levels : [ 'log' ], maxEntries : 0.5 });
+
+        try
+        {
+            // maxEntries: 0.5 falls back to default (should retain entries)
+            recorder.start();
+            console.log( 'keep-me' );
+            expect( recorder.drain()).toHaveLength( 1 );
+
+            // Simulate third-party wrapper around our patched console.log across stop() -> start()
+            const ourFirstPatch = console.log;
+            const thirdParty    = ( ...args: unknown[] ): void => { ourFirstPatch( ...args ) };
+            console.log         = thirdParty;
+            recorder.stop();
+            recorder.start();
+            console.log( 'single-capture' );
+            expect( recorder.drain()).toHaveLength( 1 );
+
+            // Recursive toJSON (depth cap), throwing toJSON getter, Object.create(Date.prototype), throwing Array element
+            const recursive = { toJSON() { return { next : { toJSON() { return { next : { toJSON() { return { next : { toJSON() { return 'deep' } } } } } } } } } } };
+            const badGetter = Object.defineProperty({}, 'toJSON', { get() { throw new Error( 'nope' ) } });
+            const fakeDate  = Object.create( Date.prototype ) as Date;
+            const badArr    = [ 'ok' ] as unknown[];
+            Object.defineProperty( badArr, 1, { enumerable : true, get() { throw new Error( 'boom' ) } });
+            badArr.length = 2;
+
+            console.log( recursive, badGetter, fakeDate, badArr );
+            const [ entry ] = recorder.drain();
+            expect( entry?.args?.[ 0 ] ).toContain( '[Object]' );
+            expect( entry?.args?.[ 1 ] ).toBe( '"[Unserializable]"' );
+            expect( entry?.args?.[ 2 ] ).toBe( '"Invalid Date"' );
+            expect( entry?.args?.[ 3 ] ).toBe( '["ok","[Thrown]"]' );
+        }
+        finally
+        {
+            recorder.stop();
+            console.log = origLog;
+        }
+
+        // maxEntries: NaN and Infinity also fall back to default
+        for( const badMax of [ NaN, Infinity ])
+        {
+            const rec = new ConsoleRecorder({ levels : [ 'log' ], maxEntries : badMax });
+            console.log = baseLog;
+
+            try
+            {
+                rec.start();
+                console.log( 'ok' );
+                expect( rec.drain()).toHaveLength( 1 );
+            }
+            finally
+            {
+                rec.stop();
+                console.log = origLog;
+            }
+        }
+    });
 });

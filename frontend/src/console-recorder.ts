@@ -199,8 +199,15 @@ function serializeBoundedValue( val: unknown, depth: number, seen: WeakSet<objec
 
     if( isDateLike( obj ))
     {
-        const ms = obj.getTime();
-        appendBounded( state, Number.isNaN( ms ) ? '"Invalid Date"' : JSON.stringify( obj.toISOString()));
+        try
+        {
+            const ms = obj.getTime();
+            appendBounded( state, Number.isNaN( ms ) ? '"Invalid Date"' : JSON.stringify( obj.toISOString()));
+        }
+        catch
+        {
+            appendBounded( state, '"Invalid Date"' );
+        }
 
         return;
     }
@@ -226,16 +233,34 @@ function serializeBoundedValue( val: unknown, depth: number, seen: WeakSet<objec
         return;
     }
 
-    const toJson = ( obj as { toJSON? : unknown }).toJSON;
+    let toJson: unknown;
+
+    try
+    {
+        toJson = ( obj as { toJSON? : unknown }).toJSON;
+    }
+    catch
+    {
+        appendBounded( state, '"[Unserializable]"' );
+
+        return;
+    }
 
     if( typeof toJson === 'function' )
     {
+        if( depth >= MAX_SERIALIZE_DEPTH )
+        {
+            appendBounded( state, '"[Object]"' );
+
+            return;
+        }
+
         seen.add( obj );
 
         try
         {
             const converted = ( toJson as ( this: object ) => unknown ).call( obj );
-            serializeBoundedValue( converted, depth, seen, state );
+            serializeBoundedValue( converted, depth + 1, seen, state );
         }
         catch
         {
@@ -355,7 +380,19 @@ function serializeBoundedValue( val: unknown, depth: number, seen: WeakSet<objec
             {
                 if( i > 0 ){ appendBounded( state, ',' ) }
 
-                const item = obj[ i ];
+                let item: unknown;
+
+                try
+                {
+                    item = obj[ i ];
+                }
+                catch
+                {
+                    appendBounded( state, '"[Thrown]"' );
+
+                    continue;
+                }
+
                 serializeBoundedValue( item === undefined ? null : item, depth + 1, seen, state );
             }
 
@@ -482,7 +519,7 @@ export class ConsoleRecorder
 
     constructor( options: ConsoleRecorderOptions = {})
     {
-        this.#maxEntries = options.maxEntries !== undefined && options.maxEntries > 0
+        this.#maxEntries = options.maxEntries !== undefined && Number.isFinite( options.maxEntries ) && options.maxEntries >= 1
             ? Math.floor( options.maxEntries )
             : DEFAULT_MAX_ENTRIES;
         this.#now        = options.now ?? (() => Date.now());
@@ -511,7 +548,7 @@ export class ConsoleRecorder
 
             const patched: ConsoleMethod = function patchedConsole( ...args: unknown[] ): void
             {
-                if( self.#active && !self.#inCapture )
+                if( self.#active && self.#patched[ level ] === patched && !self.#inCapture )
                 {
                     self.#inCapture = true;
 
