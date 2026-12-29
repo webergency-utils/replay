@@ -89,6 +89,7 @@ const STYLE_CSS_PROPS = /* @__PURE__ */ STYLE_PROP_KEYS.map(
 const DISALLOWED_AT_RULE_RE  = /@(?:import|charset|namespace)\b|@[A-Za-z0-9_-]*\\|@\s*\\/i;
 const UNSAFE_CSS_VALUE_RE    = /[{}]|expression\s*\(|url\s*\(\s*['"]?\s*(?:javascript|vbscript|data:(?!image\/(?:png|jpeg|gif|webp|avif);base64,|image\/svg\+xml))/i;
 const SAFE_DATA_IMAGE_URL_RE = /url\(\s*(?:"data:image\/[^"]*"|'data:image\/[^']*'|data:image\/[^)"'\s]*)\s*\)/gi;
+const SAFE_DATA_IMAGE_STR_RE = /(?:"data:image\/[^"]*"|'data:image\/[^']*')/gi;
 const IMAGE_SET_RE           = /(?:-webkit-)?image-set\s*\(/i;
 const IMAGE_SET_SPACE_RE     = /(?:-webkit-)?image-set\s+\(/i;
 const SAFE_IMAGE_TYPE_RE     = /\btype\(\s*(?:"image\/[a-z0-9.+-]+"|'image\/[a-z0-9.+-]+')\s*\)/gi;
@@ -275,7 +276,7 @@ function cleanCss( raw: string, svgMode = false ): string
 }
 
 const isBadCssVal = ( v: string ): boolean =>
-    !v || DISALLOWED_AT_RULE_RE.test( v ) || UNSAFE_CSS_VALUE_RE.test( v ) || /;/.test( v.replace( SAFE_DATA_IMAGE_URL_RE, '' ));
+    !v || DISALLOWED_AT_RULE_RE.test( v ) || UNSAFE_CSS_VALUE_RE.test( v ) || /;/.test( v.replace( SAFE_DATA_IMAGE_URL_RE, '' ).replace( SAFE_DATA_IMAGE_STR_RE, '' ));
 
 function hasValidImageSets( value: string ): boolean
 {

@@ -159,7 +159,7 @@ const ACTIONABLE_INPUT_TYPES    = /* @__PURE__ */ new Set( 'button,submit,reset,
 const TEXT_ENTRY_ROLES          = /* @__PURE__ */ new Set( 'textbox,searchbox,spinbutton'.split( ',' ));
 const EXCLUDED_LINK_PROTOCOLS   = /* @__PURE__ */ new Set( 'mailto:,tel:,sms:,blob:,data:'.split( ',' ));
 const NON_STYLE_BOX_KEYS        = /* @__PURE__ */ (
-    'tag,x,y,w,h,order,parentId,interactive,clip,scrollable,hidden,placeholderLabel,scrollLeft,scrollTop,fixed,inline,text,value,placeholder,inputType,checked,disabled,src,svg'
+    'tag,x,y,w,h,order,parentId,interactive,clip,clipX,clipY,scrollable,hidden,placeholderLabel,scrollLeft,scrollTop,fixed,inline,text,value,placeholder,inputType,checked,disabled,multiple,rangeBounds,src,svg'
 ).split( ',' ) as ReadonlyArray<keyof VisualBox>;
 
 function getCurrentHref(): string
@@ -490,9 +490,11 @@ export class FlawDetector
 
         for( const [ checkId, pending ] of this.#pendingR12Checks )
         {
-            const affected = mounted || this.#isTouched( touched, pending.targetId, pending.clickedEl );
+            const touchedUpserts = effectiveUpserts.filter(( box ) => this.#isTouched([ box.id ], pending.targetId, pending.clickedEl ));
+            const moveTouched    = patch.moves.some(( move ) => this.#isTouched([ move.id ], pending.targetId, pending.clickedEl ));
+            const affected       = mounted || touchedUpserts.length > 0 || moveTouched;
 
-            if( affected && ( patch.moves.length || !this.#isSelfFocusRingOnlyPatch( pending, effectiveUpserts, context )))
+            if( affected && ( moveTouched || !this.#isSelfFocusRingOnlyPatch( pending, touchedUpserts, context )))
             {
                 this.#dropPending( checkId, pending );
             }

@@ -389,7 +389,7 @@ export function serializeSanitizedSvg(
                 lc.startsWith( 'on' ) ||
                 ( elMasked && ( lc === 'id' || lc === 'class' || lc.startsWith( 'data-' ) || MASKED_URL_ATTRS.has( lc ))) ||
                 ( SVG_URL_ATTRS.has( lc ) && /^(?:javascript:|vbscript:|data:(?!image\/(?:png|jpeg|gif|webp|avif);base64,))/i.test( compactVal )) ||
-                ( SVG_PAINT_URL_ATTRS.has( lc ) && /url\(/i.test( compactVal ) && ( elMasked || !/^url\(['"]?#/i.test( compactVal )))
+                ( SVG_PAINT_URL_ATTRS.has( lc ) && /url\(/i.test( compactVal ) && ( elMasked || Array.from( compactVal.matchAll( /url\(([^)]*)\)/gi )).some(( m ) => !/^['"]?#/.test( m[ 1 ] ?? '' ))))
             )
             {
                 cloneEl.removeAttribute( name );

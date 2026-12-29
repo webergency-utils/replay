@@ -957,7 +957,7 @@
 
                 const urlSpan = document.createElement('span');
                 urlSpan.className = 'timeline-url';
-                urlSpan.textContent = p.url || p.path || '—';
+                urlSpan.textContent = p.toUrl || p.url || p.path || '—';
 
                 left.appendChild(trigger);
                 left.appendChild(urlSpan);
@@ -1369,7 +1369,10 @@
             }
         }
 
+        let loadEpoch = 0;
+
         async function loadAndPlaySession(sessionId) {
+            const myEpoch = ++loadEpoch;
             const endPoint = getNormalizedEndpoint();
             const projectKey = cfgProjectKeyEl.value.trim();
             const url = `${endPoint}/sessions/${encodeURIComponent(sessionId)}?projectKey=${encodeURIComponent(projectKey)}`;
@@ -1380,12 +1383,14 @@
 
             try {
                 const res = await fetch(url);
+                if (myEpoch !== loadEpoch) return;
                 if (!res.ok) {
                     const errText = await res.text();
                     throw new Error(`HTTP ${res.status}: ${errText}`);
                 }
 
                 const payload = await res.json();
+                if (myEpoch !== loadEpoch) return;
                 const session = payload.session || {};
                 const chunks = Array.isArray(payload.chunks) ? payload.chunks : [];
 
@@ -1443,6 +1448,7 @@
 
                     try {
                         const rawJson = await decompressReplayFrame(gzBytes);
+                        if (myEpoch !== loadEpoch) return;
 
                         if (
                             i === 0
@@ -1499,7 +1505,9 @@
                 });
 
                 await activePlayer.ready;
+                if (myEpoch !== loadEpoch) return;
             } catch (err) {
+                if (myEpoch !== loadEpoch) return;
                 const msg = err instanceof Error ? err.message : String(err);
                 activeChunksLabelEl.textContent = 'Error';
                 setStageMessage('Failed to load session', msg);

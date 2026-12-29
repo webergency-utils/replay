@@ -110,14 +110,35 @@ function estMetaBytes( value: unknown, depth = 0 ): number
 
     if( isArr( value ))
     {
-        return value.reduce(( sum, item ) => sum + 1 + estMetaBytes( item, depth + 1 ), 2 );
+        let sum = 2;
+
+        for( let i = 0; i < value.length; i++ )
+        {
+            try
+            {
+                sum += 1 + estMetaBytes( value[ i ], depth + 1 );
+            }
+            catch
+            {
+                sum += 8;
+            }
+        }
+
+        return sum;
     }
 
     let bytes = 2;
 
-    for( const [ k, v ] of Object.entries( value as Record<string, unknown> ))
+    try
     {
-        bytes += 4 + utf8( k ) + estMetaBytes( v, depth + 1 );
+        for( const [ k, v ] of Object.entries( value as Record<string, unknown> ))
+        {
+            bytes += 4 + utf8( k ) + estMetaBytes( v, depth + 1 );
+        }
+    }
+    catch
+    {
+        return bytes + 8;
     }
 
     return bytes;

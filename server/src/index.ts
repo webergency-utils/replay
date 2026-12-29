@@ -173,7 +173,7 @@ const REPLAY_ROUTES: ReadonlyArray<{
     }
 ];
 
-function buildCorsOptions( corsOrigin: string ): CorsOptions
+function buildCorsOptions( corsOrigin: string, allowedHeaders: string[] ): CorsOptions
 {
     const origin = corsOrigin === '*'
         ? '*'
@@ -182,7 +182,7 @@ function buildCorsOptions( corsOrigin: string ): CorsOptions
     return {
         origin         : origin,
         methods        : [ 'GET', 'HEAD', 'POST', 'OPTIONS' ],
-        allowedHeaders : [ 'Content-Type', 'Content-Encoding', 'Authorization', 'Accept' ]
+        allowedHeaders : allowedHeaders
     };
 }
 
@@ -190,7 +190,7 @@ export function createReplayServer( cfg: ServerConfig, models: ReplayModels ): S
 {
     const server = new Server({
         port     : cfg.port,
-        cors     : buildCorsOptions( cfg.corsOrigin ),
+        cors     : buildCorsOptions( cfg.corsOrigin, cfg.corsAllowedHeaders ),
         security :
         {
             maxBodySize : cfg.maxChunkBytes

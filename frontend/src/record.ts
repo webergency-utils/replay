@@ -791,11 +791,16 @@ export class Record
 
     getSessionID(): string
     {
-        if( !this.#sid && this.#prerenderDeferred && this.#cfg?.persistSession )
+        if( !this.#sid && this.#prerenderDeferred )
         {
-            const peeked = peekPersistedSessionId( this.#cfg.projectKey, this.#cfg.sessionTimeoutMs );
+            if( this.#cfg?.persistSession )
+            {
+                const peeked = peekPersistedSessionId( this.#cfg.projectKey, this.#cfg.sessionTimeoutMs );
 
-            if( peeked ){ return peeked }
+                if( peeked ){ return peeked }
+            }
+
+            return '';
         }
 
         if( !this.#sid ){ this.#sid = generateSessionId() }
@@ -809,8 +814,6 @@ export class Record
 
         if( this.#prerenderDeferred || this.#prerenderStartQueued )
         {
-            this.#cancelPendingPrerender();
-            this.#prerenderDeferred    = false;
             this.#prerenderStartQueued = false;
         }
 
@@ -1089,18 +1092,20 @@ export class Record
         catch {}
     }
 
-    #clearHandoffTimer(): void
+    #clearHandoffTimer( resetHandoff = true ): void
     {
         if( this.#handoffTimer !== null )
         {
             clearTimeout( this.#handoffTimer );
             this.#handoffTimer = null;
+
+            if( resetHandoff && !this.#pageHidden ){ this.#handoffAt = 0 }
         }
     }
 
-    #clearSaveTimer(): void
+    #clearSaveTimer( preserveHandoff = false ): void
     {
-        this.#clearHandoffTimer();
+        this.#clearHandoffTimer( !preserveHandoff );
 
         if( this.#saveTimer !== null )
         {
@@ -1126,7 +1131,7 @@ export class Record
         });
     }
 
-    #save( lastFrameNumber?: number, immediate = false ): void
+    #save( lastFrameNumber?: number, immediate = false, preserveHandoff = false ): void
     {
         if( !this.#cfg?.persistSession ){ return }
 
@@ -1134,7 +1139,7 @@ export class Record
 
         if( immediate )
         {
-            this.#clearSaveTimer();
+            this.#clearSaveTimer( preserveHandoff );
             this.#writeSaved();
 
             return;
@@ -1543,8 +1548,8 @@ export class Record
                 if( !this.#on || !this.#cfg ){ return }
 
                 this.#handoffAt = Date.now();
-                this.#save( undefined, true );
-                this.#clearHandoffTimer();
+                this.#save( undefined, true, true );
+                this.#clearHandoffTimer( false );
                 this.#handoffTimer = setTimeout(() =>
                 {
                     this.#handoffTimer = null;

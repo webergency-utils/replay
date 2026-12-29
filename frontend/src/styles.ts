@@ -257,6 +257,21 @@ function stripSvgCssExternalUrls( cssText: string ): string
 
                 return compact.startsWith( '#' ) || SAFE_RASTER_DATA_URL_RE.test( compact ) ? full : 'none';
             }
+        )
+        .replace(
+            /(?:-webkit-)?image-set\s*\(([^)]*)\)/gi,
+            ( full: string, inner: string ): string =>
+            {
+                const safe = inner.replace( /"([^"]*)"|'([^']*)'/g, ( q: string, dq?: string, sq?: string ): string =>
+                {
+                    const raw     = ( dq ?? sq ?? '' ).trim();
+                    const compact = raw.replace( /[\u0000-\u0020]+/g, '' );
+
+                    return compact.startsWith( '#' ) || SAFE_RASTER_DATA_URL_RE.test( compact ) ? q : '""';
+                });
+
+                return /""/.test( safe ) ? 'none' : full;
+            }
         );
 }
 
@@ -345,7 +360,7 @@ function sanitizeSvgDataUrl( rawUrl: string ): string
             if(
                 lc.startsWith( 'on' ) ||
                 ( SVG_URL_ATTR_RE.test( lc ) && !compactVal.startsWith( '#' ) && !SAFE_RASTER_DATA_URL_RE.test( compactVal )) ||
-                ( SVG_PAINT_ATTR_RE.test( lc ) && /url\s*\(/i.test( compactVal ) && !/^url\(\s*['"]?#/i.test( compactVal ))
+                ( SVG_PAINT_ATTR_RE.test( lc ) && /url\s*\(/i.test( compactVal ) && Array.from( compactVal.matchAll( /url\s*\(([^)]*)\)/gi )).some(( m ) => !/^['"]?#/.test( m[ 1 ] ?? '' )))
             )
             {
                 el.removeAttribute( attr.name );

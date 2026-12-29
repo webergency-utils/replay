@@ -55,7 +55,9 @@ export function formatBoundedErrorStack( err: ErrorLike, maxFrames = 4 ): string
     if( typeof err.stack !== 'string' || !err.stack ){ return header }
 
     const lines            = err.stack.split( '\n' );
+    const headerLines      = header.split( '\n' );
     const frames: string[] = [];
+    let skippedHeader      = false;
 
     for( let i = 0; i < lines.length && frames.length < maxFrames; i++ )
     {
@@ -63,7 +65,17 @@ export function formatBoundedErrorStack( err: ErrorLike, maxFrames = 4 ): string
 
         if( !line ){ continue }
 
-        if( i === 0 && ( line === header || line === err.message || line.startsWith( `${ name }:` ))){ continue }
+        if( !skippedHeader )
+        {
+            if( i < headerLines.length && ( line === headerLines[ i ]!.trimEnd() || ( i === 0 && ( line === err.message || line.startsWith( `${ name }:` )))))
+            {
+                if( i === headerLines.length - 1 ){ skippedHeader = true }
+
+                continue;
+            }
+
+            skippedHeader = true;
+        }
 
         frames.push( line );
     }

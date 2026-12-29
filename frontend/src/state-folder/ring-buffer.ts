@@ -344,13 +344,14 @@ function createRingBufferCore( rawWindowMs: number )
 
         if( anchor === null || cutoffMs <= anchor.timestamp ){ return }
 
-        let splitIdx    = 0;
-        let hasMutation = false;
-        let domNodes    = anchor.totalDomNodes;
-        let skipped     = anchor.skippedNodes;
-        let ptrX        = null as number | null;
-        let ptrY        = null as number | null;
-        let hoverIds    = [] as readonly number[];
+        let splitIdx                 = 0;
+        let hasMutation              = false;
+        let domNodes                 = anchor.totalDomNodes;
+        let skipped                  = anchor.skippedNodes;
+        let ptrX                     = null as number | null;
+        let ptrY                     = null as number | null;
+        let hoverIds                 = [] as readonly number[];
+        const keepAtCutoff: ReplayEvent[] = [];
 
         while( splitIdx < events.length && events[ splitIdx ]!.timestamp <= cutoffMs )
         {
@@ -371,6 +372,7 @@ function createRingBufferCore( rawWindowMs: number )
                 if( real ){ carriedSrc[ 1 ] = ev.timestamp }
             }
             else if( ev.type !== T_FLAW && ev.type !== T_ERR ){ hasMutation = true }
+            else if( ev.timestamp >= cutoffMs ){ keepAtCutoff.push( ev ) }
 
             if( ev.type === T_SNAP )
             {
@@ -382,9 +384,11 @@ function createRingBufferCore( rawWindowMs: number )
             splitIdx += 1;
         }
 
+        for( const ev of keepAtCutoff ){ adjustQueued( ev, 1 ) }
+
         if( !hasMutation )
         {
-            if( splitIdx > 0 ){ events.splice( 0, splitIdx, ...carryInteraction( cutoffMs, hoverIds, ptrX, ptrY )) }
+            if( splitIdx > 0 ){ events.splice( 0, splitIdx, ...carryInteraction( cutoffMs, hoverIds, ptrX, ptrY ), ...keepAtCutoff ) }
 
             anchor.timestamp = cutoffMs;
         }
@@ -402,6 +406,8 @@ function createRingBufferCore( rawWindowMs: number )
                 adjustQueued( next, 1 );
                 preserved.push( next );
             }
+
+            for( const ev of keepAtCutoff ){ preserved.push( ev ) }
 
             setAnchor( buildSnapshotFromFolded( folded, cutoffMs, domNodes, skipped ));
             events = preserved.length > 0 ? [ ...preserved, ...events.slice( splitIdx ) ] : events.slice( splitIdx );

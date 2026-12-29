@@ -58,16 +58,33 @@ export function evaluateCssEasing( easing: string, progress: number ): number
 {
     const clamped = clamp01( progress );
 
-    if( clamped <= 0 || clamped >= 1 ){ return clamped }
+    if( clamped >= 1 ){ return 1 }
 
     const norm = ( easing || 'linear' ).trim().toLowerCase();
 
-    if( norm === 'linear' ){ return clamped }
+    if( norm === 'step-start' ){ return 1 }
 
-    if( norm === 'step-start' || norm === 'step-end' )
+    if( norm === 'step-end' ){ return 0 }
+
+    const stepMatch = /^steps\(\s*(\d+)(?:\s*,\s*(start|end|jump-start|jump-end|jump-none|jump-both))?\s*\)$/.exec( norm );
+
+    if( stepMatch )
     {
-        return norm === 'step-start' ? 1 : 0;
+        const steps = Number( stepMatch[ 1 ]);
+        const jump  = stepMatch[ 2 ] ?? 'end';
+
+        if( isFin( steps ) && steps >= 1 && ( jump !== 'jump-none' || steps >= 2 ))
+        {
+            const denom = jump === 'jump-none' ? steps - 1 : ( jump === 'jump-both' ? steps + 1 : steps );
+            const bump  = jump === 'start' || jump === 'jump-start' || jump === 'jump-both' ? 1 : 0;
+
+            return clamp01(( Math.floor( clamped * steps ) + bump ) / denom );
+        }
     }
+
+    if( clamped <= 0 ){ return 0 }
+
+    if( norm === 'linear' ){ return clamped }
 
     const bez = EASING_PRESETS[ norm ] ?? /^cubic-bezier\(([^)]+)\)$/.exec( norm )?.[ 1 ];
 
