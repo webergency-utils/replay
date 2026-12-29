@@ -272,7 +272,7 @@ export function hasDisplayNoneAncestor(
     hiddenSet?: ReadonlySet<Element>
 ): boolean
 {
-    for( let anc = parentElementOrHost( element ); anc && anc !== stopEl; anc = parentElementOrHost( anc ))
+    for( let anc = parentElementOrHost( element ) ?? frameElementOf( element ); anc && anc !== stopEl; anc = parentElementOrHost( anc ) ?? frameElementOf( anc ))
     {
         const st = getStyle( anc );
 
@@ -325,11 +325,21 @@ export function walkCssRules( rules: CSSRuleList, maxDepth: number, onRule: ( ru
         {
             if( onRule( rule as CSSStyleRule )){ return true }
         }
-        else if( depth < maxDepth )
-        {
-            const nested = ( rule as CSSGroupingRule ).cssRules ?? ( rule as CSSImportRule ).styleSheet?.cssRules;
 
-            if( nested && walkCssRules( nested, maxDepth, onRule, depth + 1 )){ return true }
+        if( depth < maxDepth )
+        {
+            let nested: CSSRuleList | undefined;
+
+            try
+            {
+                nested = ( rule as CSSGroupingRule ).cssRules ?? ( rule as CSSImportRule ).styleSheet?.cssRules;
+            }
+            catch
+            {
+                // Cross-origin @import rules throw SecurityError on cssRules access
+            }
+
+            if( nested && nested.length > 0 && walkCssRules( nested, maxDepth, onRule, depth + 1 )){ return true }
         }
     }
 
@@ -720,7 +730,7 @@ export function fixedPositionSelectors( includeAbsolute = false ): string[]
                         {
                             const pos = style ? ( style.position || style.getPropertyValue?.( 'position' )) : '';
 
-                            if(( pos === 'fixed' || ( includeAbsolute && pos === 'absolute' )) && /[.#[]/.test( sel ))
+                            if(( pos === 'fixed' || ( includeAbsolute && pos === 'absolute' )) && !sel.includes( '&' ) && /[.#[]/.test( sel ))
                             {
                                 sheetSels.push( sel );
                             }
@@ -840,19 +850,28 @@ export function projectUntransformedBoxGeometry(
 
     if( refBox.parentId !== undefined && parentElement )
     {
-        let ancSx = 1;
-        let ancSy = 1;
-
-        for( let anc = parentElementOrHost( parentElement ); anc && anc !== parentElement.ownerDocument.body; anc = parentElementOrHost( anc ))
+        if( tagOf( parentElement ) === 'iframe' && parentElement.ownerDocument !== element.ownerDocument )
         {
-            const [ a, b, c, d ] = parseTransformMatrix( readCombinedTransform( getStyle( anc )), 0, 0 );
-            ancSx               *= hypot( a, b ) || 1;
-            ancSy               *= hypot( c, d ) || 1;
+            const ib  = tryReadIframeBody( parentElement );
+            const win = ib?.ownerDocument?.defaultView;
+            parentCtx = [ refBox.parentId, ib ?? parentElement, 0, 0, round( win?.scrollX || 0 ), round( win?.scrollY || 0 ), 1, 1 ];
         }
+        else
+        {
+            let ancSx = 1;
+            let ancSy = 1;
 
-        const pComp    = getStyle( parentElement );
-        const pDomRect = parentElement.getBoundingClientRect();
-        parentCtx      = buildParentContextFromMetrics( refBox.parentId, parentElement, pComp, pDomRect, toUntf( parentElement, pComp, pDomRect ), ancSx, ancSy );
+            for( let anc = parentElementOrHost( parentElement ); anc && anc !== parentElement.ownerDocument.body; anc = parentElementOrHost( anc ))
+            {
+                const [ a, b, c, d ] = parseTransformMatrix( readCombinedTransform( getStyle( anc )), 0, 0 );
+                ancSx               *= hypot( a, b ) || 1;
+                ancSy               *= hypot( c, d ) || 1;
+            }
+
+            const pComp    = getStyle( parentElement );
+            const pDomRect = parentElement.getBoundingClientRect();
+            parentCtx      = buildParentContextFromMetrics( refBox.parentId, parentElement, pComp, pDomRect, toUntf( parentElement, pComp, pDomRect ), ancSx, ancSy );
+        }
     }
 
     if( refBox.parentId === undefined || parentCtx )

@@ -268,7 +268,7 @@ export function makePopulatedBox(
                     ? fromIter( ctrl.selectedOptions ?? [] ).map(( o ) => o.text ).filter( Boolean ).join( ', ' )
                     : ( ctrl.selectedOptions?.[ 0 ]?.text ?? ctrl.options?.[ ctrl.selectedIndex ]?.text ?? ctrl.value ?? '' )
             )
-            : ( ctrl.value || ( tag === 'textarea' ? ( element.textContent ?? '' ) : '' ));
+            : ( ctrl.value ?? ( tag === 'textarea' ? ( element.textContent ?? '' ) : '' ));
 
         if( rawVal ){ box.value = masked ? maskValue( rawVal ) : rawVal }
 
@@ -603,8 +603,31 @@ export function sampleElementHoverStyle( element: Element, context: IncrementalS
     const parentId        = retainedParent ? context.idByElement.get( retainedParent ) : undefined;
     const activeInherited = ( parentId !== undefined ? context.inheritedByBoxId.get( parentId ) : undefined ) ?? context.rootStyle;
 
-    const knownBox        = context.boxById.get( id );
-    const text            = readBoxText( element, tagOf( element ), context.options );
+    const knownBox            = context.boxById.get( id );
+    const text                = readBoxText( element, tagOf( element ), context.options );
+    let hasRetainedChildren   = false;
+
+    for( const otherBox of context.boxById.values())
+    {
+        if( otherBox.parentId === id ){ hasRetainedChildren = true; break }
+    }
+
+    let topLayerDepth = -1;
+
+    if( isTopLayerElement( element ))
+    {
+        topLayerDepth = 0;
+
+        for( let anc = parentElementOrHost( element ) ?? frameElementOf( element ); anc && anc !== context.root; anc = parentElementOrHost( anc ) ?? frameElementOf( anc ))
+        {
+            if( isTopLayerElement( anc )){ topLayerDepth += 1 }
+        }
+    }
+
+    const rawAdopted = context.options.inheritedCache?.get( id ) ?? context.inheritedByBoxId.get( id );
+    const adopted    = rawAdopted && hasRetainedChildren && effectiveComputed.color && rawAdopted.color && rawAdopted.color !== effectiveComputed.color
+        ? { ...rawAdopted, color : undefined }
+        : rawAdopted;
 
     return registerStyledElement(
         element,
@@ -613,8 +636,10 @@ export function sampleElementHoverStyle( element: Element, context: IncrementalS
         shouldMaskElement( element, { ...context.options, nodeId : id }),
         activeInherited,
         context.options,
-        context.options.inheritedCache?.get( id ) ?? context.inheritedByBoxId.get( id ),
-        Boolean( knownBox && !knownBox.inline && isSingleLineLeafText( element, effectiveComputed, text, knownBox.h ))
+        adopted,
+        Boolean( knownBox && !knownBox.inline && isSingleLineLeafText( element, effectiveComputed, text, knownBox.h )),
+        hasRetainedChildren,
+        topLayerDepth
     )[ 0 ];
 }
 

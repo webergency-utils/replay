@@ -88,6 +88,22 @@ function hasDivergentInlineStyle(
 
     if( isNonNone( childDec ) && childDec !== baseDec ){ return true }
 
+    const childPos = child.position;
+
+    if( childPos && childPos !== 'static' ){ return true }
+
+    const childFloat = child.cssFloat || child.getPropertyValue?.( 'float' ) || '';
+
+    if( childFloat && childFloat !== 'none' ){ return true }
+
+    if( child.display && !child.display.startsWith( 'inline' )){ return true }
+
+    if( child.opacity !== '' && parseFloat( child.opacity ) < 1 ){ return true }
+
+    if( isNonNone( readCombinedTransform( child )) || hasActiveAnimation( child ) || child.cursor === 'pointer' ){ return true }
+
+    if( hasVisualSurface( child )){ return true }
+
     return !isTransparentColor( child.backgroundColor ) && child.backgroundColor !== base.backgroundColor;
 }
 

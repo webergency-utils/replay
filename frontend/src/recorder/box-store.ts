@@ -14,6 +14,7 @@ import
     createIncrementalScanContext,
     createsFixedContainingBlock,
     extractRootInheritedStyle,
+    frameElementOf,
     getElementRect,
     isIgnoredNode,
     isInRootOrShadow,
@@ -320,7 +321,7 @@ export class RecorderBoxStore
 
     walkToRoot( start: Element | null, visit: ( el: Element, id: number | undefined ) => boolean | void ): void
     {
-        for( let cur = start; cur; cur = cur === this.#root ? null : parentElementOrHost( cur ))
+        for( let cur = start; cur; cur = cur === this.#root ? null : ( parentElementOrHost( cur ) ?? frameElementOf( cur )))
         {
             if( visit( cur, this.#nodeToId.get( cur ))){ return }
         }
@@ -397,11 +398,11 @@ export class RecorderBoxStore
 
                 if( iframeBody ){ stack.push( iframeBody ) }
             }
-            else if( cur.firstElementChild )
+            else if( cur.firstElementChild || tagOfEl( cur ) === 'slot' )
             {
-                for( const c of fromIter( cur.children ))
+                for( const c of childElementsOf( cur ))
                 {
-                    if( c.shadowRoot || tagOfEl( c ) === 'iframe' || c.firstElementChild ){ stack.push( c ) }
+                    if( c.shadowRoot || tagOfEl( c ) === 'iframe' || tagOfEl( c ) === 'slot' || c.firstElementChild ){ stack.push( c ) }
                     else if( isPasswordInput( c )){ this.#everPasswordNodeIds.add( this.getNodeId( c )) }
                 }
             }
@@ -732,7 +733,7 @@ export class RecorderBoxStore
     // Map-only lookup (no layout): IO callbacks must stay read-free
     hasScrollableKnownAncestor( el: Element ): boolean
     {
-        for( let anc = parentElementOrHost( el ); anc && anc !== this.#root; anc = parentElementOrHost( anc ))
+        for( let anc = parentElementOrHost( el ) ?? frameElementOf( el ); anc && anc !== this.#root; anc = parentElementOrHost( anc ) ?? frameElementOf( anc ))
         {
             const aid = this.#nodeToId.get( anc );
 
@@ -781,7 +782,7 @@ export class RecorderBoxStore
         {
             let isFixedEscaped = Boolean( prevBox?.fixed );
 
-            for( let cur: Element | null = el; cur && cur !== this.#root && cur !== document.documentElement; cur = parentElementOrHost( cur ))
+            for( let cur: Element | null = el; cur && cur !== this.#root && cur !== document.documentElement; cur = parentElementOrHost( cur ) ?? frameElementOf( cur ))
             {
                 let flags = hidCache.get( cur );
 
@@ -912,7 +913,7 @@ export class RecorderBoxStore
     {
         if( !isVisibleComputed( comp )){ return true }
 
-        for( let cur = parentElementOrHost( el ); cur && cur !== this.#root && cur !== document.documentElement; cur = parentElementOrHost( cur ))
+        for( let cur = parentElementOrHost( el ) ?? frameElementOf( el ); cur && cur !== this.#root && cur !== document.documentElement; cur = parentElementOrHost( cur ) ?? frameElementOf( cur ))
         {
             const c = readComputed( cur );
 

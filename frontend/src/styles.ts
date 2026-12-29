@@ -792,8 +792,15 @@ export function collectFontFaceCss( opts: FontFaceSanitizeOptions = {}): string
 
                 if( media && typeof window !== 'undefined' && typeof window.matchMedia === 'function' && !window.matchMedia( media ).matches ){ continue }
 
-                if( nested?.cssRules ){ visit( nested.cssRules, nested.href ?? baseHref, depth + 1 ) }
-                else if(( rule as CSSGroupingRule ).cssRules ){ visit(( rule as CSSGroupingRule ).cssRules, baseHref, depth + 1 ) }
+                try
+                {
+                    if( nested?.cssRules ){ visit( nested.cssRules, nested.href ?? baseHref, depth + 1 ) }
+                    else if(( rule as CSSGroupingRule ).cssRules ){ visit(( rule as CSSGroupingRule ).cssRules, baseHref, depth + 1 ) }
+                }
+                catch
+                {
+                    // Cross-origin @import rules throw SecurityError on cssRules access
+                }
             }
         }
     };

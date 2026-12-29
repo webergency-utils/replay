@@ -352,7 +352,20 @@ export function extractRootInheritedStyle(
 
         if( computed )
         {
-            record = mergeInheritedKeys( record, extractInheritedStyleFromComputed( computed ));
+            const merged = extractInheritedStyleFromComputed( computed );
+
+        if( el !== docEl )
+        {
+            if( record.direction && computed.direction === 'ltr' ){ delete record.direction }
+
+            if( record.colorScheme && ( computed.colorScheme || '' ).trim() === 'normal' ){ delete record.colorScheme }
+
+            if( record.fontWeight && ( computed.fontWeight === '400' || computed.fontWeight === 'normal' )){ delete record.fontWeight }
+
+            if( record.textTransform && computed.textTransform === 'none' ){ delete record.textTransform }
+        }
+
+        record = mergeInheritedKeys( record, merged );
 
             if( computed.direction && computed.direction !== 'ltr' ){ record.direction = computed.direction }
 
@@ -471,7 +484,7 @@ export function extractVisualStyle(
 
         for( const key of INH_KEYS )
         {
-            const inheritedVal = isCtrl && /font/i.test( key ) ? undefined : inheritedContext?.[ key ];
+            const inheritedVal = isCtrl && /font/i.test( key ) && key !== 'fontWeight' ? undefined : inheritedContext?.[ key ];
             const childVal     = rawInherited[ key ] ?? (
                 inheritedVal !== undefined ? INHERITABLE_DEFAULTS[ key ]?.[ 0 ] : undefined
             );

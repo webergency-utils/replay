@@ -321,13 +321,15 @@ export function serializeSanitizedSvg(
     };
 
     // Class / stylesheet driven fill & stroke are lost once the clone leaves the page, so bake computed paint onto unpainted leaf shapes
-    const bakePaint = ( liveEl: Element, cloneEl: Element, elMasked: boolean ): void =>
+    const bakePaint = ( liveEl: Element, cloneEl: Element, elMasked: boolean, skipMask: number ): void =>
     {
         const inlineStyle = cloneEl.getAttribute( 'style' ) ?? '';
 
         for( const prop of SVG_PAINT_PROPS )
         {
-            if( cloneEl.hasAttribute( prop ) || new RegExp( `(?:^|[;\\s])${prop}\\s*:`, 'i' ).test( inlineStyle )){ continue }
+            const bit = prop === 'fill' ? 1 : 2;
+
+            if(( skipMask & bit ) !== 0 || cloneEl.hasAttribute( prop ) || new RegExp( `(?:^|[;\\s])${prop}\\s*:`, 'i' ).test( inlineStyle )){ continue }
 
             const val = readPaint( liveEl, prop );
 
@@ -354,12 +356,17 @@ export function serializeSanitizedSvg(
         }
     };
 
-    const sanitizeNode = ( liveEl: Element, cloneEl: Element, elMasked: boolean, painted = false ): void =>
+    const sanitizeNode = ( liveEl: Element, cloneEl: Element, elMasked: boolean, paintMask = 0 ): void =>
     {
-        const selfPainted = painted || cloneEl.hasAttribute( 'fill' ) || cloneEl.hasAttribute( 'stroke' ) ||
-            /(?:^|[;\s])(?:fill|stroke)\s*:/i.test( cloneEl.getAttribute( 'style' ) ?? '' );
+        const inlineStyle = cloneEl.getAttribute( 'style' ) ?? '';
+        const fillMatch   = cloneEl.getAttribute( 'fill' )?.trim().toLowerCase() ?? ( /(?:^|[;\s])fill\s*:\s*([^;]+)/i.exec( inlineStyle )?.[ 1 ]?.trim().toLowerCase() ?? '' );
+        const strokeMatch = cloneEl.getAttribute( 'stroke' )?.trim().toLowerCase() ?? ( /(?:^|[;\s])stroke\s*:\s*([^;]+)/i.exec( inlineStyle )?.[ 1 ]?.trim().toLowerCase() ?? '' );
+        const isPainted   = Boolean(( fillMatch && fillMatch !== 'none' ) || ( strokeMatch && strokeMatch !== 'none' ));
+        const nextMask    = isPainted
+            ? 3
+            : ( paintMask | ( fillMatch === 'none' ? 1 : 0 ) | ( strokeMatch === 'none' ? 2 : 0 ));
 
-        if( !selfPainted && SVG_PAINT_SHAPES.has( tagOf( cloneEl ))){ bakePaint( liveEl, cloneEl, elMasked ) }
+        if( nextMask !== 3 && SVG_PAINT_SHAPES.has( tagOf( cloneEl ))){ bakePaint( liveEl, cloneEl, elMasked, nextMask ) }
 
         const animAttrTarget = /^(?:animate|set|animatemotion|animatetransform)$/i.test( tagOf( cloneEl ))
             ? low(( cloneEl.getAttribute( 'attributeName' ) ?? '' ).trim())
@@ -439,7 +446,7 @@ export function serializeSanitizedSvg(
                         lEl,
                         cEl,
                         elMasked || shouldMaskElement( lEl, { ...maskOpts, nodeId : getNodeId?.( lEl ) }),
-                        selfPainted
+                        nextMask
                     );
                 }
             }
